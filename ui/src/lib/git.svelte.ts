@@ -1,6 +1,6 @@
 // Git status of an agent's directory, derived from its project's `git` summary (kept current by
-// the daemon's .git watcher and after every turn): the one place that decides what the header
-// chip, the warning bar above the composer and the agent rows show.
+// the daemon's .git watcher, after every turn and when the git popover opens): the one place that
+// decides what the header chip, the warning bar above the composer and the agent rows show.
 
 import { openExternal } from './external';
 import { fleet, key } from './fleet.svelte';
@@ -360,6 +360,27 @@ export async function refreshPr(g: AgentGit): Promise<void> {
     prErrors[k] = err instanceof Error ? err.message : String(err);
   } finally {
     delete prLoading[k];
+  }
+}
+
+/** Projects (`host:id`) with a `projects.refresh` in flight. */
+const refreshing = new Set<string>();
+
+/**
+ * Re-reads the project's git state. The watcher only sees `.git`, so edits in a working tree
+ * (`changed`, and with it "merged") stay unknown until the next commit or turn end; the popover
+ * calls this on open. Fire-and-forget: a change arrives with `project.updated`.
+ */
+export async function refreshGit(project: Project): Promise<void> {
+  const k = key(project.hostId, project.id);
+  if (refreshing.has(k)) return;
+  refreshing.add(k);
+  try {
+    await fleet.call('projects.refresh', { id: project.id }, project.hostId);
+  } catch (err) {
+    ui.error(`Git refresh failed: ${project.name}`, err);
+  } finally {
+    refreshing.delete(k);
   }
 }
 

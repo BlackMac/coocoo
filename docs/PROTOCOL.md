@@ -86,8 +86,10 @@ is configured but its remote branch was deleted and pruned by a fetch; `ahead`/`
 main worktree's branch (the target of `git.merge`) plus `changesInBase`: the branch has commits
 ahead, but all their changes are in the base already (same tree, or `git merge-tree --write-tree`
 of base and HEAD yields the base's tree, git ≥ 2.38), as after a squash or rebase merge. It is
-recomputed when a watched git file changes (HEAD, index, refs, `FETCH_HEAD` of every worktree) and
-after each agent turn; Coocoo itself never fetches.
+recomputed when a watched git file changes (HEAD, index, refs, `FETCH_HEAD` of every worktree),
+after each agent turn and on `projects.refresh`, which the UI calls when the git popover opens:
+edits in a working tree touch no git file, so `changed` is otherwise only as new as the last of
+these. Coocoo itself never fetches.
 
 `GitInfo.remote` is the default remote for pushing a branch without upstream (`origin`, else the
 only remote; absent when there is none or it is ambiguous). When its URL points to github.com,

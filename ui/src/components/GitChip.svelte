@@ -35,6 +35,7 @@
     pushHint,
     pushing,
     isWorking,
+    refreshGit,
     refreshPr,
     rememberMergeMethod,
     resetToBase,
@@ -165,6 +166,7 @@
     method = mergeMethodFor(g.project, methods);
     deleteBranch = g.github?.deleteBranchOnMerge ?? false;
     methodsOpen = false;
+    void refreshGit(g.project);
     if (wantsPrStatus(g, Date.now())) void refreshPr(g);
     await tick();
     position();
