@@ -42,7 +42,9 @@ pub(crate) unsafe fn import() {
 
 fn login_path(shell: &OsStr) -> Result<OsString, String> {
     let mut child = Command::new(shell)
-        .args(["-l", "-c", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+        // `printenv`, not `$PATH`: fish keeps PATH as a list that `"$PATH"` joins with spaces;
+        // the exported value is colon-separated in every shell.
+        .args(["-l", "-c", &format!("printf '{MARK}'; printenv PATH; printf '{MARK}'")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -84,7 +86,7 @@ fn login_path(shell: &OsStr) -> Result<OsString, String> {
         std::thread::sleep(Duration::from_millis(20));
     }
     let out = String::from_utf8_lossy(&out);
-    let value = out.split_once(MARK).and_then(|(_, rest)| rest.split_once(MARK)).map(|(value, _)| value);
+    let value = out.split_once(MARK).and_then(|(_, rest)| rest.split_once(MARK)).map(|(value, _)| value.trim_end_matches('\n'));
     value.filter(|v| !v.is_empty()).map(OsString::from).ok_or_else(|| "no PATH in its output".to_owned())
 }
 
