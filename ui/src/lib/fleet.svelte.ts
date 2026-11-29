@@ -205,6 +205,9 @@ export class Fleet {
   images = $state<Record<string, TimelineItem[]>>({});
   /** Tool items that started subagents (`agents.subagents`) per `host:agentId`, loaded by the Subagents tab, kept current by `agent.timeline`. */
   subagents = $state<Record<string, TimelineItem[]>>({});
+  /** Items upserted into `images`/`subagents` while that list (`<list>:host:agentId`) is in
+   *  flight; the fetched list may predate them, so they are applied on top of it. */
+  #listBacklog = new Map<string, TimelineItem[]>();
   /** The latest picture an agent produced while this client watched: a tool result image by
    *  `name`, or `''` for a refinement (its mocks land on the board). `n` counts arrivals. */
   imageArrived = $state<{ key: string; name: string; n: number } | null>(null);
@@ -367,28 +370,58 @@ export class Fleet {
   }
 
   /** Fetches (or refreshes) the items of an agent's timeline that carry images. */
-  async loadImages(host: string, id: string): Promise<void> {
-    this.images[key(host, id)] = await this.call('agents.images', { id }, host);
+  loadImages(host: string, id: string): Promise<void> {
+    return this.#loadList('images', key(host, id), () => this.call('agents.images', { id }, host));
   }
 
   /** Fetches (or refreshes) the tool items of an agent's timeline that started subagents. */
-  async loadSubagents(host: string, id: string): Promise<void> {
-    this.subagents[key(host, id)] = await this.call('agents.subagents', { id }, host);
+  loadSubagents(host: string, id: string): Promise<void> {
+    return this.#loadList('subagents', key(host, id), () => this.call('agents.subagents', { id }, host));
   }
 
-  /** Keeps a loaded list (`images`, `subagents`) current with an upserted item it holds. */
-  #upsertInto(list: TimelineItem[] | undefined, item: TimelineItem) {
-    if (!list) return;
-    const i = list.findIndex((x) => x.id === item.id);
-    if (i >= 0) list[i] = item;
-    else list.push(item);
+  /** Loads a list (`images`, `subagents`); the newest load wins. Items that arrive while it is in
+   *  flight are kept: the host may have read its list before them. */
+  async #loadList(list: 'images' | 'subagents', k: string, fetch: () => Promise<TimelineItem[]>) {
+    const lk = `${list}:${k}`;
+    const backlog: TimelineItem[] = [];
+    this.#listBacklog.set(lk, backlog);
+    try {
+      const items = await fetch();
+      if (this.#listBacklog.get(lk) !== backlog) return;
+      for (const item of backlog) upsertInto(items, item);
+      this[list][k] = items;
+    } finally {
+      if (this.#listBacklog.get(lk) === backlog) this.#listBacklog.delete(lk);
+    }
+  }
+
+  /** Keeps a loaded (or loading) list current with an upserted item it holds. */
+  #upsertInto(list: 'images' | 'subagents', k: string, item: TimelineItem) {
+    this.#listBacklog.get(`${list}:${k}`)?.push(item);
+    const items = this[list][k];
+    if (items) upsertInto(items, item);
+  }
+
+  /** Reloads the lists of a host's agents loaded so far: events may have been missed while offline. */
+  #reloadLists(host: string) {
+    for (const list of ['images', 'subagents'] as const) {
+      for (const k of Object.keys(this[list])) {
+        if (!k.startsWith(`${host}:`)) continue;
+        if (!this.agents[k]) {
+          delete this[list][k];
+          continue;
+        }
+        const [, id] = splitKey(k);
+        (list === 'images' ? this.loadImages(host, id) : this.loadSubagents(host, id)).catch(() => {});
+      }
+    }
   }
 
   /** Keeps a loaded image list current and announces pictures the agent (or its subagents) produced. */
   #noteImages(k: string, item: TimelineItem) {
     // A running task call gains its subagents' images while it is still partial.
     const n = item.images?.length ?? 0;
-    if (n) this.#upsertInto(this.images[k], item);
+    if (n) this.#upsertInto('images', k, item);
     const tool = item.tool;
     if (!tool || (item.partial && !n)) return;
     // A refinement counts when it attaches mocks (its arguments may be cut off before them).
@@ -685,6 +718,8 @@ export class Fleet {
       for (const a of agents) if (a.pendingRequests === 0) delete this.requests[key(host, a.id)];
       // Confirmations may have been missed while disconnected.
       for (const k of Object.keys(this.outbox)) if (k.startsWith(`${host}:`)) this.#sweepSoon(k);
+      // So may pictures and subagents of the lists the side panel shows.
+      this.#reloadLists(host);
     }
     if (profiles) this.#replace(this.profiles, host, profiles, (p) => p.id);
     if (terminals) this.#replace(this.terminals, host, terminals, (t) => t.id);
@@ -796,7 +831,7 @@ export class Fleet {
       this.#timelines.get(k)?.upsert(item);
       this.#settleItem(k, item);
       this.#noteImages(k, item);
-      if (item.tool?.subagents?.length) this.#upsertInto(this.subagents[k], item);
+      if (item.tool?.subagents?.length) this.#upsertInto('subagents', k, item);
     });
     c.on('agent.delta', ({ agentId, itemId, text }, host) => {
       this.#timelines.get(key(host, agentId))?.delta(itemId, text);
@@ -845,6 +880,13 @@ export class Fleet {
 export function splitKey(k: string): [string, string] {
   const i = k.indexOf(':');
   return [k.slice(0, i), k.slice(i + 1)];
+}
+
+/** Replaces the item with `item`'s id in `list`, or appends it. */
+function upsertInto(list: TimelineItem[], item: TimelineItem) {
+  const i = list.findIndex((x) => x.id === item.id);
+  if (i >= 0) list[i] = item;
+  else list.push(item);
 }
 
 export const fleet = new Fleet();
