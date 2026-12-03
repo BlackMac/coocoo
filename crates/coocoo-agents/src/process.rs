@@ -468,7 +468,15 @@ impl Agents {
     /// the `command_output` that arrives ahead of the response.
     pub(crate) async fn send_prompt(&self, agent: &Arc<Agent>, client: Arc<Client>, prompt: PendingPrompt) -> ApiResult<()> {
         let slash = prompt.message.trim_start().starts_with('/').then(|| (agent.timeline.lock().alloc(), prompt.message.trim().to_owned()));
-        let command = Prompt { message: prompt.message, images: prompt.images, delivery: prompt.delivery };
+        let message = match self.shorten_long_message(agent, prompt.message).await {
+            Ok(message) => message,
+            Err(err) => {
+                agent.state.lock().cancel_prompt();
+                self.changed(agent);
+                return Err(err);
+            }
+        };
+        let command = Prompt { message, images: prompt.images, delivery: prompt.delivery };
         let result = call(client, command).await;
         match &result {
             Ok(ack) if ack.agent_invoked == Some(false) => {

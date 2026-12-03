@@ -18,6 +18,7 @@ mod branch;
 mod coworkers;
 mod cron;
 mod image;
+mod long_message;
 mod mapper;
 mod process;
 mod restart;
