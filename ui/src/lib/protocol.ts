@@ -276,6 +276,10 @@ export interface FsEntry {
   path: string;
   isDir: boolean;
   isGit: boolean;
+  /** Bytes; files only. */
+  size?: number;
+  /** Last modification, Unix ms. */
+  modified?: number;
 }
 
 export interface DiffStat {
@@ -1316,7 +1320,14 @@ export interface Methods {
   'git.prMerge': [{ projectId: string; path: string; method: MergeMethod; deleteBranch: boolean }, { ok: boolean; output: string }];
   'git.worktreeCreate': [{ projectId: string; branch?: string; base?: string }, WorktreeRef];
   'git.worktreeRemove': [{ projectId: string; path: string; deleteBranch?: boolean }, Ok];
-  'fs.list': [{ path?: string }, { path: string; parent?: string; entries: FsEntry[] }];
+  /** `hidden`: include dot entries. */
+  'fs.list': [{ path?: string; hidden?: boolean }, { path: string; parent?: string; entries: FsEntry[] }];
+  /** Up to `length` (≤ 4 MiB, the default) bytes from `offset`, base64; `size` = the whole file now. */
+  'fs.read': [{ path: string; offset?: number; length?: number }, { data: string; size: number }];
+  /** One chunk (≤ 4 MiB decoded) into a partial file; `done` puts it at `path`. `conflict` when it exists without `overwrite`, or a chunk is missing. */
+  'fs.upload': [{ path: string; offset: number; data: string; done?: boolean; overwrite?: boolean }, { size: number }];
+  /** Removes the partial file of an upload that is given up. */
+  'fs.uploadCancel': [{ path: string }, Ok];
 
   'agents.list': [{ projectId?: string } | undefined, AgentSummary[]];
   'agents.get': [{ id: string }, AgentDetail];

@@ -571,6 +571,66 @@ async fn fs_list_orders_and_hides() {
     assert_eq!(err.code, "not_found");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn fs_upload_and_read_in_chunks() {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let e = env();
+    let dir = e.root.join("files");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".env"), "A=1").unwrap();
+    let target = dir.join("up.bin");
+    let upload = |offset: u64, data: &[u8], done: bool, overwrite: bool| {
+        e.ws.dispatch(
+            "fs.upload",
+            json!({ "path": target, "offset": offset, "data": b64.encode(data), "done": done, "overwrite": overwrite }),
+        )
+    };
+
+    // Two chunks; the file appears only with the last one.
+    upload(0, b"hello ", false, false).await.unwrap();
+    assert!(!target.exists());
+    // A chunk at the wrong offset means chunks got lost.
+    assert_eq!(upload(3, b"x", false, false).await.unwrap_err().code, "conflict");
+    let r = upload(6, b"world", true, false).await.unwrap();
+    assert_eq!(r["size"], 11);
+    assert_eq!(std::fs::read(&target).unwrap(), b"hello world");
+
+    // Existing files are replaced only with `overwrite`, keeping their permissions.
+    assert_eq!(upload(0, b"new", true, false).await.unwrap_err().code, "conflict");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+        upload(0, b"new", true, true).await.unwrap();
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    }
+
+    // A given-up upload leaves nothing behind.
+    upload(0, b"partial", false, false).await.unwrap_err(); // exists, no overwrite
+    upload(0, b"partial", false, true).await.unwrap();
+    let _: Value = call(&e.ws, "fs.uploadCancel", json!({ "path": dir.join("other.bin") })).await;
+    let _: Value = call(&e.ws, "fs.uploadCancel", json!({ "path": target })).await;
+    let listing: Value = call(&e.ws, "fs.list", json!({ "path": dir, "hidden": true })).await;
+    let names: Vec<&str> = listing["entries"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert_eq!(names, [".env", "up.bin"]);
+    assert_eq!(listing["entries"][0]["size"], 3);
+    assert!(listing["entries"][0]["modified"].as_i64().unwrap() > 0);
+
+    // Reading in chunks: `size` is the whole file, an offset past the end reads nothing.
+    std::fs::write(&target, b"0123456789").unwrap();
+    let first: Value = call(&e.ws, "fs.read", json!({ "path": target, "length": 4 })).await;
+    assert_eq!(b64.decode(first["data"].as_str().unwrap()).unwrap(), b"0123");
+    assert_eq!(first["size"], 10);
+    let last: Value = call(&e.ws, "fs.read", json!({ "path": target, "offset": 8, "length": 4 })).await;
+    assert_eq!(b64.decode(last["data"].as_str().unwrap()).unwrap(), b"89");
+    let past: Value = call(&e.ws, "fs.read", json!({ "path": target, "offset": 20 })).await;
+    assert_eq!(past["data"], "");
+    assert_eq!(e.ws.dispatch("fs.read", json!({ "path": dir })).await.unwrap_err().code, "invalid_params");
+    assert_eq!(e.ws.dispatch("fs.read", json!({ "path": dir.join("nope") })).await.unwrap_err().code, "not_found");
+}
+
 fn dirs_home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap())
 }

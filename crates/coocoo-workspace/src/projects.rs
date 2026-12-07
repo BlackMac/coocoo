@@ -167,6 +167,21 @@ struct WorktreeRemoveParams {
 #[derive(Deserialize)]
 struct FsListParams {
     path: Option<String>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+#[derive(Deserialize)]
+struct FsReadParams {
+    path: String,
+    #[serde(default)]
+    offset: u64,
+    length: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct FsPathParams {
+    path: String,
 }
 
 /// Emit `project.updated` only when something visible changed, or always.
@@ -275,7 +290,19 @@ impl Workspace {
                 self.worktree_remove(&p.project_id, &p.path, p.delete_branch).await?;
                 ok(json!({}))
             }
-            "fs.list" => ok(fs::list(params::<FsListParams>(p)?.path.as_deref()).await?),
+            "fs.list" => {
+                let p: FsListParams = params(p)?;
+                ok(fs::list(p.path.as_deref(), p.hidden).await?)
+            }
+            "fs.read" => {
+                let p: FsReadParams = params(p)?;
+                ok(fs::read(&p.path, p.offset, p.length).await?)
+            }
+            "fs.upload" => ok(fs::upload(params(p)?).await?),
+            "fs.uploadCancel" => {
+                fs::upload_cancel(&params::<FsPathParams>(p)?.path).await?;
+                ok(json!({}))
+            }
             _ => Err(ApiError::unknown_method(method)),
         }
     }

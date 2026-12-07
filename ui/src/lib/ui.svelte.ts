@@ -4,7 +4,7 @@ import type { ImageInput, InspectResult } from './protocol';
 import { track, type TrackRef } from './track';
 
 export type ThemePref = 'system' | 'dark' | 'light';
-export type PanelTab = 'changes' | 'browser' | 'terminal' | 'images' | 'subagents' | 'board' | 'plan' | 'info';
+export type PanelTab = 'changes' | 'files' | 'browser' | 'terminal' | 'images' | 'subagents' | 'board' | 'plan' | 'info';
 
 export interface Toast {
   id: number;

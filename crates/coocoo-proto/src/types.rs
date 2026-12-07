@@ -488,6 +488,12 @@ pub struct FsEntry {
     pub is_dir: bool,
     /// Directory contains `.git`.
     pub is_git: bool,
+    /// Bytes; files only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Last modification, Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

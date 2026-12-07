@@ -4,6 +4,7 @@
   let browserMod: Promise<typeof import('../panels/BrowserPanel.svelte')> | undefined;
   let terminalMod: Promise<typeof import('../panels/TerminalPanel.svelte')> | undefined;
   let imagesMod: Promise<typeof import('../panels/ImagesPanel.svelte')> | undefined;
+  let filesMod: Promise<typeof import('../panels/FilesPanel.svelte')> | undefined;
 </script>
 
 <script lang="ts">
@@ -15,7 +16,7 @@
   import { ui, type PanelTab } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import { errorInTimeline, parseError } from '../lib/providerError';
-  import { Ellipsis, FileDiff, Globe, Image, Info, ListChecks, PanelRight, SquareKanban, Terminal, MessageSquareText, Users } from '../lib/icons';
+  import { Ellipsis, FileDiff, FolderOpen, Globe, Image, Info, ListChecks, PanelRight, SquareKanban, Terminal, MessageSquareText, Users } from '../lib/icons';
   import StatusDot from '../components/StatusDot.svelte';
   import InlineEdit from '../components/InlineEdit.svelte';
   import Menu from '../components/Menu.svelte';
@@ -74,6 +75,7 @@
 
   const TABS: { id: PanelTab; label: string; icon: typeof FileDiff }[] = [
     { id: 'changes', label: 'Changes', icon: FileDiff },
+    { id: 'files', label: 'Files', icon: FolderOpen },
     { id: 'browser', label: 'Browser', icon: Globe },
     { id: 'terminal', label: 'Terminal', icon: Terminal },
     { id: 'images', label: 'Images', icon: Image },
@@ -89,6 +91,7 @@
   const loadBrowser = () => (browserMod ??= import('../panels/BrowserPanel.svelte'));
   const loadTerminal = () => (terminalMod ??= import('../panels/TerminalPanel.svelte'));
   const loadImages = () => (imagesMod ??= import('../panels/ImagesPanel.svelte'));
+  const loadFiles = () => (filesMod ??= import('../panels/FilesPanel.svelte'));
   const by = $derived({ agentId: id, projectId: a?.projectId ?? undefined });
 
   function togglePanel() {
@@ -199,6 +202,8 @@
         <div class="pbody">
           {#if ui.panel.tab === 'changes'}
             {#await loadChanges() then m}<m.default agent={a} {project} />{/await}
+          {:else if ui.panel.tab === 'files'}
+            {#await loadFiles() then m}<m.default agent={a} />{/await}
           {:else if ui.panel.tab === 'browser'}
             {#await loadBrowser() then m}<m.default agent={a} {project} />{/await}
           {:else if ui.panel.tab === 'terminal'}

@@ -123,7 +123,12 @@ upstream, ≤ 8 in parallel) and `git.prStatus` — never on watcher or turn ref
 | `git.prMerge` | `{ projectId, path, method: "squash" \| "merge" \| "rebase", deleteBranch?: bool }` | `{ ok: bool, output: String }` — `gh pr merge <n> --<method>` for the branch's open pull request (never `--admin`, `--auto` or `-d`, which would switch branches in the worktree); then optionally `git push <remote> --delete <branch>`, then `git.fetch`. A merged PR makes the worktree removable in the UI even when a squash merge left it "ahead" |
 | `git.worktreeCreate` | `{ projectId, branch?, base? }` | `WorktreeRef` — new branch (default `coocoo/<id>`) from `base` (default current branch) under `<data_dir>/worktrees/<project-name>-<project-id>/<branch-slug>` |
 | `git.worktreeRemove` | `{ projectId, path, deleteBranch?: bool }` | `{}` |
-| `fs.list` | `{ path? }` (default home) | `{ path, parent?, entries: FsEntry[] }` — directories first, hidden entries omitted |
+| `fs.list` | `{ path?, hidden?: bool }` (default home) | `{ path, parent?, entries: FsEntry[] }` — directories first; dot entries only with `hidden`. `FsEntry`: `name`, `path`, `isDir`, `isGit`, `size?` (files), `modified?` (Unix ms) |
+| `fs.read` | `{ path, offset? (0), length? (4 MiB, at most) }` | `{ data: base64, size }` — up to `length` bytes from `offset` (empty at or past the end); `size` is the whole file now, so a client reading in chunks sees a file that changed meanwhile. `invalid_params` for a directory |
+| `fs.upload` | `{ path, offset, data: base64 (≤ 4 MiB decoded), done?: bool, overwrite?: bool }` | `{ size }` (bytes so far) — chunks go to the hidden partial file `.<name>.coocoo-upload` next to `path` (offset 0 starts it anew); `done` renames it to `path`, keeping the permissions of a file it replaces. `conflict` when `path` is a directory, exists without `overwrite` (checked at offset 0 and again with `done`), or `offset` is not the partial file's length (a chunk got lost) |
+| `fs.uploadCancel` | `{ path }` | `{}` — removes the partial file of an upload that is given up |
+
+Files move over the WebSocket in chunks rather than over HTTP, so a peer's files transfer through the home daemon like every other call. The UI's *Files* tab (agent side panel) uses 2 MiB chunks, one call at a time, and stays below the agent's directory.
 
 ### terminal — `coocoo-workspace` (Linux/macOS hosts)
 A terminal is a login shell (`$SHELL -l`, else `/bin/sh`, with `TERM=xterm-256color`) on a pty, or

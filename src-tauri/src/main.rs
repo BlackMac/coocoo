@@ -140,6 +140,9 @@ fn create_main_window(app: &AppHandle, backend: &Backend) -> tauri::Result<()> {
                 NewWindowResponse::Deny
             }
         })
+        // Downloads (the Files panel, event exports) go to the Downloads folder under a free
+        // name; without a handler macOS's WKWebView drops them.
+        .on_download(|_webview, _event| true)
         .build()?;
     // The UI is a single document fed over WebSocket: WebKit's page/resource caches only hold
     // memory. The document-viewer model disables them.
