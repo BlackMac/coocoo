@@ -10,6 +10,7 @@ pub mod config;
 mod conn;
 mod insights;
 mod ece_backend;
+mod openai;
 mod push;
 mod peer;
 mod server;

@@ -62,6 +62,21 @@
     <dd class="mono">{a.id}</dd>
   </dl>
 
+  {#if fleet.api}
+    {@const base = `${fleet.api.base}/agents/${a.id}/v1`}
+    {@const key = fleet.api.token}
+    <h3 class="section-title">OpenAI-compatible API</h3>
+    <p class="hint">
+      Tools that speak the Chat Completions API can prompt this agent. It gets only the last user message; the reply is the text of the turn it starts.
+      All agents of the fleet: <span class="mono">{fleet.api.base}/v1</span> with the agent id as <span class="mono">model</span>.
+    </p>
+    <dl>
+      {@render path('Base URL', base)}
+      <dt>API key</dt>
+      <dd><button class="pv mono" title="Copy the Coocoo token" onclick={() => copy(key)}><span>••••••••</span><Copy size={11} /></button></dd>
+    </dl>
+  {/if}
+
   {#if parent || children.length}
     <h3 class="section-title">Related agents</h3>
     <div class="rel">
@@ -144,5 +159,11 @@
   }
   .ra:hover {
     background: var(--bg-hover);
+  }
+  .hint {
+    margin: 0 0 12px;
+    color: var(--text-3);
+    font-size: var(--fs-sm);
+    line-height: 1.5;
   }
 </style>

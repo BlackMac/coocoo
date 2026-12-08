@@ -173,6 +173,8 @@ export interface AttentionItem {
 export class Fleet {
   client: Client | null = null;
   native = $state(false);
+  /** The home daemon over HTTP (`http://host:port`) and its token: the OpenAI-compatible agent API. */
+  api = $state<{ base: string; token: string } | null>(null);
   conn = $state<ConnState>('connecting');
   /** True once the first hello completed (initial data present). */
   ready = $state(false);
@@ -268,6 +270,7 @@ export class Fleet {
 
   start(wsUrl: string, token: string, native: boolean) {
     this.native = native;
+    this.api = { base: wsUrl.replace(/^ws/, 'http').replace(/\/ws(\?.*)?$/, ''), token };
     const c = new Client(wsUrl, token);
     this.client = c;
     c.onState((s) => {

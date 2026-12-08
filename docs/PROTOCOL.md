@@ -28,7 +28,8 @@ daemon → client   {"event": "agent.updated", "host": "<origin hostId>", "data"
 - Error codes: `invalid_params`, `not_found`, `unknown_method`, `conflict`, `unauthorized`,
   `unavailable`, `forbidden`, `internal`.
 - HTTP (same port): `GET /api/health` (no auth, CORS `*`) → `{ok, hostId, name, version}`; static
-  UI at `/` (web/phone access, SPA fallback to `index.html`).
+  UI at `/` (web/phone access, SPA fallback to `index.html`); the OpenAI-compatible agent API
+  (below).
 - CDP discovery: each browser profile gets its own loopback listener (`browser.cdpEndpoint`), whose
   root serves `GET /json/version`, `/json/list`, `/json`, `/json/protocol` (loopback `Host` header
   only, else 403; no token) → Chrome's discovery JSON unchanged, launching that profile's Chromium
@@ -452,6 +453,35 @@ agents stay in the statistics.
 | `terminal.exit` | `{ id, code? }` (`null` when killed by a signal) | attached connections only |
 | `terminal.updated` / `terminal.removed` | `TerminalInfo` (opened, or its process ended) / `{ id }` | all |
 | `system.resync` | `{}` | connection that lagged; refetch everything |
+
+## OpenAI-compatible agent API — `coocoo-core` (`openai.rs`)
+
+Plain HTTP on the daemon's port, for tools that speak OpenAI's Chat Completions API (Open WebUI,
+SDKs, curl). Every request needs `Authorization: Bearer <token>` (the daemon token, `coocoo
+token`); errors are OpenAI-shaped `{ error: { message, type, code } }` with the HTTP status of the
+error code (`invalid_params` 400, `unauthorized` 401, `not_found` 404, `conflict` 409,
+`unavailable` 503, else 500). Requests go through the same routing as WebSocket calls (as a
+user, without a device), so the home daemon reaches agents on every online peer.
+
+| Route | Result |
+|---|---|
+| `GET /v1/models` | `{ object: "list", data: [{ id, object: "model", created, owned_by, name }] }` — every agent of the fleet except archived ones: `id` = agent id, `owned_by` = host name, `name` = agent title |
+| `POST /v1/chat/completions` | `{ model, messages, stream? }` — `model` is the agent id |
+| `GET /agents/{id}/v1/models`, `POST /agents/{id}/v1/chat/completions` | The same for one agent as the base URL; `model` is ignored |
+
+A completion sends the **last `user` message** as `agents.prompt` (earlier messages and system
+prompts are ignored: the agent keeps its own conversation). Its content is a string or parts of
+type `text` and `image_url` (`data:image/…;base64,…` only; other URLs are refused); bodies up to
+16 MiB. An agent that is `running`, `starting` or `waiting` answers `409`; an archived one too.
+The answer is the assistant text of the turn the prompt starts — every assistant message of
+the turn, separated by a blank line; thinking and tool calls are left out — taken from the
+`agent.timeline`/`agent.delta` events (and the timeline after a lag) once the agent's status,
+read with `agents.output`, is no longer `running`/`starting`. A turn that ends `waiting` (a
+question for the user) or `error` ends the answer with a bracketed `[Coocoo: …]` note.
+`stream: true` sends `chat.completion.chunk` Server-Sent Events as the text streams (a role
+chunk first, a `finish_reason: "stop"` chunk, then `data: [DONE]`; keep-alive comments every
+15 s); otherwise one `chat.completion` with `finish_reason: "stop"` and no `usage`. A client that
+disconnects does not stop the turn.
 
 ## omp integration
 

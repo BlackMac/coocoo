@@ -315,6 +315,161 @@ async fn failed_refinement_clears_refining() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An omp stand-in that answers every prompt with streamed text: `You said: <message>`.
+const ECHO_OMP: &str = r#"#!/usr/bin/env python3
+import json, sys
+def send(frame):
+    sys.stdout.write(json.dumps(frame) + "\n")
+    sys.stdout.flush()
+send({"type": "ready"})
+n = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind, rid = msg.get("type"), msg.get("id")
+    data = {"toolNames": [t["name"] for t in msg.get("tools", [])]} if kind == "set_host_tools" else {}
+    if kind == "prompt":
+        data = {"agentInvoked": True}
+    send({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
+    if kind == "prompt":
+        n += 1
+        user = {"role": "user", "content": [{"type": "text", "text": msg["message"]}], "timestamp": 1}
+        text = "You said: " + msg["message"]
+        mid = "a%d" % n
+        send({"type": "agent_start"})
+        send({"type": "turn_start"})
+        send({"type": "message_start", "message": user, "messageId": "u%d" % n})
+        send({"type": "message_end", "message": user, "messageId": "u%d" % n})
+        send({"type": "message_start", "message": {"role": "assistant", "content": []}, "messageId": mid})
+        send({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}, "message": {"role": "assistant"}, "messageId": mid})
+        for part in ("You said: ", msg["message"]):
+            send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": part}, "message": {"role": "assistant"}, "messageId": mid})
+        final = {"role": "assistant", "content": [{"type": "text", "text": text}]}
+        send({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 0, "content": text}, "message": {"role": "assistant"}, "messageId": mid})
+        send({"type": "message_end", "message": final, "messageId": mid})
+        send({"type": "turn_end", "message": final})
+        send({"type": "agent_end", "messages": [user, final]})
+        send({"type": "prompt_result", "id": rid, "agentInvoked": True, "status": "completed", "sessionSettled": True})
+        send({"type": "session_settled"})
+"#;
+
+/// `METHOD path` with a bearer token and JSON body; the body de-chunked.
+fn http_json(addr: SocketAddr, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(STEP)).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, mut rest) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    if !head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        return (status, rest.to_owned());
+    }
+    let mut body = String::new();
+    while let Some((size, after)) = rest.split_once("\r\n") {
+        let size = usize::from_str_radix(size.trim(), 16).unwrap();
+        if size == 0 {
+            break;
+        }
+        body.push_str(&after[..size]);
+        rest = &after[size + 2..];
+    }
+    (status, body)
+}
+
+/// Waits until the agent's turn is over.
+async fn until_idle(client: &mut Client, host: Option<&str>, id: &str) {
+    let deadline = tokio::time::Instant::now() + STEP;
+    loop {
+        let out = client.call(host, "agents.output", json!({ "id": id })).await.unwrap();
+        if out["status"] == json!("idle") {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "agent still {}", out["status"]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The OpenAI-compatible API: models, a plain and a streamed completion of a local agent (only
+/// the new turn's text), and a completion of an agent on a peer through the home daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openai_api() {
+    let dir = std::env::temp_dir().join(format!("coocoo-test-omp-{}", util::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let omp = dir.join("omp");
+    std::fs::write(&omp, ECHO_OMP).unwrap();
+    std::fs::set_permissions(&omp, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let config = format!("[browser]\nchromePath = \"/nonexistent/coocoo-test-chrome\"\n[agents]\nompPath = {:?}\n", omp.to_str().unwrap());
+    let home_a = TempHome::with_config("oai-a", &config);
+    let home_b = TempHome::with_config("oai-b", &config);
+    let a = start(&home_a, "127.0.0.1:0").await;
+    let b = start(&home_b, "127.0.0.1:0").await;
+    let mut client = Client::connect(&a).await;
+    client.call(None, "hosts.add", json!({ "kind": "direct", "url": b.ws_url(), "token": b.token })).await.unwrap();
+
+    let local = client.call(None, "agents.create", json!({ "cwd": home_a.0, "prompt": "first" })).await.unwrap();
+    let local = local["id"].as_str().unwrap().to_owned();
+    let remote = client.call(Some(&b.host_id), "agents.create", json!({ "cwd": home_b.0, "prompt": "first" })).await.unwrap();
+    let remote = remote["id"].as_str().unwrap().to_owned();
+    until_idle(&mut client, None, &local).await;
+    until_idle(&mut client, Some(&b.host_id), &remote).await;
+
+    let addr = a.local_addr;
+    let token = a.token.clone();
+    let req = move |method: &'static str, path: String, token: String, body: String| {
+        tokio::task::spawn_blocking(move || http_json(addr, method, &path, &token, &body))
+    };
+
+    let (status, _) = req("GET", "/v1/models".into(), "nope".into(), String::new()).await.unwrap();
+    assert_eq!(status, 401);
+    let (status, body) = req("GET", "/v1/models".into(), token.clone(), String::new()).await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let models: Value = serde_json::from_str(&body).unwrap();
+    let ids: Vec<&str> = models["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&local.as_str()) && ids.contains(&remote.as_str()), "{body}");
+
+    // Only the last user message goes to the agent; the answer is that turn's text alone.
+    let chat = json!({ "model": local, "messages": [
+        { "role": "user", "content": "ignored" }, { "role": "assistant", "content": "x" }, { "role": "user", "content": "hello" }
+    ] });
+    let (status, body) = req("POST", "/v1/chat/completions".into(), token.clone(), chat.to_string()).await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let done: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(done["choices"][0]["message"]["content"], json!("You said: hello"), "{body}");
+    assert_eq!(done["object"], json!("chat.completion"));
+
+    // Streamed, through the agent's own base URL (`model` ignored).
+    let chat = json!({ "model": "whatever", "stream": true, "messages": [{ "role": "user", "content": "again" }] });
+    let (status, body) = req("POST", format!("/agents/{local}/v1/chat/completions"), token.clone(), chat.to_string()).await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let data: Vec<&str> = body.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+    assert_eq!(data.last(), Some(&"[DONE]"), "{body}");
+    let chunks: Vec<Value> = data[..data.len() - 1].iter().map(|d| serde_json::from_str(d).unwrap()).collect();
+    let text: String = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect();
+    assert_eq!(text, "You said: again", "{body}");
+    assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], json!("stop"));
+
+    // An agent on the peer, through the home daemon.
+    let chat = json!({ "model": remote, "messages": [{ "role": "user", "content": "over there" }] });
+    let (status, body) = req("POST", "/v1/chat/completions".into(), token.clone(), chat.to_string()).await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let done: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(done["choices"][0]["message"]["content"], json!("You said: over there"), "{body}");
+
+    let chat = json!({ "model": "no-such-agent", "messages": [{ "role": "user", "content": "hi" }] });
+    let (status, body) = req("POST", "/v1/chat/completions".into(), token.clone(), chat.to_string()).await.unwrap();
+    assert_eq!(status, 404, "{body}");
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["error"]["message"].is_string());
+
+    a.shutdown().await;
+    b.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_daemon_fleet() {
     let home_a = TempHome::new("a");

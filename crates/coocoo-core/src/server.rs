@@ -1,4 +1,4 @@
-//! HTTP routes: `/ws`, `/api/health`, static UI.
+//! HTTP routes: `/ws`, `/api/health`, the OpenAI-compatible agent API (`openai`), static UI.
 
 use std::sync::Arc;
 
@@ -19,6 +19,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/ws", get(ws))
         .route("/api/health", get(health))
+        .merge(crate::openai::routes())
         .fallback(crate::ui::serve)
         .with_state(app)
 }
