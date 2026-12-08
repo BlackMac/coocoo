@@ -13,6 +13,7 @@
 //!   ([`restart`]).
 
 mod api;
+mod attachment;
 mod board;
 mod branch;
 mod coworkers;

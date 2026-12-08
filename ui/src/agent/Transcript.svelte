@@ -46,7 +46,7 @@
     agent.status === 'error'
       ? {
           model: () => (ui.modelPicker = agentKey),
-          retry: () => fleet.sendPrompt(agent.hostId, agent.id, { message: '/retry', images: [], draft: { text: '/retry', images: [], elements: [] } }, 'auto'),
+          retry: () => fleet.sendPrompt(agent.hostId, agent.id, { message: '/retry', images: [], draft: { text: '/retry', images: [], elements: [], files: [] } }, 'auto'),
         }
       : undefined,
   );

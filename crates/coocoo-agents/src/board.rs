@@ -348,7 +348,7 @@ fn image_dir(boards_dir: &Path, card_id: &str) -> PathBuf {
 
 /// A safe file name for an attachment, unique among `taken`: the file's name with anything but
 /// letters, digits, `.`, `-` and `_` replaced, prefixed with a counter when it is taken.
-fn attachment_name<'a>(path: &Path, taken: impl Iterator<Item = &'a str> + Clone) -> String {
+pub(crate) fn attachment_name<'a>(path: &Path, taken: impl Iterator<Item = &'a str> + Clone) -> String {
     let raw = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let base: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect();
     let base = if base.trim_start_matches('.').is_empty() { "attachment".to_owned() } else { base };

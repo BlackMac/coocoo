@@ -4,10 +4,12 @@
   import { ui, type Draft } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import type { AgentDetail, AgentSummary, ImageInput, ModelInfo } from '../lib/protocol';
-  import { ArrowUp, Image, MousePointerClick, Paperclip, Square, X } from '../lib/icons';
+  import { ArrowUp, File as FileIcon, MousePointerClick, Paperclip, Square, X } from '../lib/icons';
   import { slashMenu } from '../lib/slash';
   import UsageMeter from './UsageMeter.svelte';
-  import { imageFiles, onImagePaste, readImage, type PickedImage } from '../lib/images';
+  import { readImage, type PickedImage } from '../lib/images';
+  import { bytes } from '../lib/format';
+  import { droppedFiles, hasFiles, uploadFile } from '../lib/upload';
   import ModelPicker from '../components/ModelPicker.svelte';
   import SlashMenu from './SlashMenu.svelte';
 
@@ -122,16 +124,59 @@
     return { message: parts.filter(Boolean).join('\n\n'), images };
   }
 
-  const canSend = $derived(!readonly && (!!draft.text.trim() || draft.images.length > 0 || draft.elements.length > 0));
+  /** Attached files being uploaded before the message goes out: bytes sent of all. */
+  let uploading = $state<{ sent: number; total: number } | null>(null);
+
+  const canSend = $derived(!readonly && !uploading && (!!draft.text.trim() || draft.images.length > 0 || draft.elements.length > 0 || draft.files.length > 0));
+
+  /**
+   * Uploads the attached files to the agent's directory on its host (`agents.attachmentPath`,
+   * then `fs.upload`) and returns the lines that tell the agent where they are; `null` when an
+   * upload failed (the draft stays as it is).
+   */
+  async function uploadAttachments(): Promise<string | null> {
+    const files = draft.files.map((f) => f.file);
+    if (!files.length) return '';
+    const total = files.reduce((n, f) => n + f.size, 0);
+    uploading = { sent: 0, total };
+    const lines: string[] = [];
+    let before = 0;
+    try {
+      for (const f of files) {
+        const { path } = await fleet.call('agents.attachmentPath', { id: a.id, name: f.name }, a.hostId);
+        // The path is new and reserved for this file.
+        await uploadFile(a.hostId, path, f, { overwrite: true, progress: (n) => (uploading = { sent: before + n, total }) });
+        before += f.size;
+        lines.push(`- ${path} (${f.name}, ${bytes(f.size)})`);
+      }
+    } catch (err) {
+      ui.error('Could not attach the files', err);
+      return null;
+    } finally {
+      uploading = null;
+    }
+    return `[Attached ${files.length === 1 ? 'file' : 'files'}, saved on this host; read ${files.length === 1 ? 'it' : 'them'} from ${files.length === 1 ? 'this path' : 'these paths'}:]\n${lines.join('\n')}`;
+  }
 
   /** Hands the prompt to the fleet outbox (shown at once, confirmed later) and clears the draft. */
-  function send() {
+  async function send() {
     if (!canSend) return;
-    const { message, images } = buildMessage();
-    fleet.sendPrompt(a.hostId, a.id, { message, images, draft: $state.snapshot(draft) }, running ? mode : 'auto');
+    const attached = await uploadAttachments();
+    if (attached === null) return;
+    const built = buildMessage();
+    const message = [built.message, attached].filter(Boolean).join('\n\n');
+    // Edit restores the text with the paths: the files are on the host already.
+    const restore = {
+      text: [draft.text.trim(), attached].filter(Boolean).join('\n\n'),
+      images: $state.snapshot(draft.images),
+      elements: $state.snapshot(draft.elements),
+      files: [],
+    };
+    fleet.sendPrompt(a.hostId, a.id, { message, images: built.images, draft: restore }, running ? mode : 'auto');
     draft.text = '';
     draft.images = [];
     draft.elements = [];
+    draft.files = [];
   }
 
   function edit(e: Outgoing) {
@@ -200,13 +245,30 @@
   }
 
   const attach = (im: PickedImage) => ui.attachImage(k, im.name, im.image);
-  const readFile = (file: File) => void readImage(file).then((im) => im && attach(im));
-  const onpaste = (e: ClipboardEvent) => onImagePaste(e, attach);
+
+  let nextFile = 1;
+  /** Images go along inline (the model sees them); any other file is uploaded as an attachment. */
+  function addFiles(files: File[]) {
+    for (const f of files) {
+      if (f.type.startsWith('image/')) void readImage(f).then((im) => im && attach(im));
+      else draft.files.push({ id: nextFile++, file: f });
+    }
+  }
+
+  function onpaste(e: ClipboardEvent) {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files);
+  }
 
   function ondrop(e: DragEvent) {
-    e.preventDefault();
     dragOver = false;
-    imageFiles(e.dataTransfer?.files).forEach(readFile);
+    if (!hasFiles(e) || !e.dataTransfer) return;
+    e.preventDefault();
+    const { files, folders } = droppedFiles(e.dataTransfer);
+    if (folders.length) ui.toast('info', 'Folders cannot be attached', folders.join(', '));
+    addFiles(files);
   }
 
   async function setModel(model: string) {
@@ -284,7 +346,7 @@
     ondragleave={() => (dragOver = false)}
     {ondrop}
   >
-    {#if draft.images.length || draft.elements.length}
+    {#if draft.images.length || draft.elements.length || draft.files.length}
       <div class="attach">
         {#each draft.elements as el (el.id)}
           <div class="chip-el" title={el.inspect.selector}>
@@ -300,12 +362,26 @@
             <button aria-label="Remove image" onclick={() => (draft.images = draft.images.filter((x) => x.id !== im.id))}><X size={12} /></button>
           </div>
         {/each}
+        {#each draft.files as f (f.id)}
+          <div class="chip-el" title="{f.file.name} ({bytes(f.file.size)}): uploaded to the agent's host when you send">
+            <span class="fic"><FileIcon size={13} /></span>
+            <span class="ellipsis">{f.file.name}</span>
+            <span class="faint num">{bytes(f.file.size)}</span>
+            <button aria-label="Remove file" disabled={!!uploading} onclick={() => (draft.files = draft.files.filter((x) => x.id !== f.id))}><X size={12} /></button>
+          </div>
+        {/each}
+        {#if uploading}
+          <div class="upl" role="status">
+            <span class="spinner"></span>Uploading {bytes(uploading.sent)} / {bytes(uploading.total)}
+          </div>
+        {/if}
       </div>
     {/if}
     {#if menuOpen}<SlashMenu {menu} active={slashActive} loading={commandsLoading} onpick={pick} />{/if}
     <textarea
       bind:this={ta}
       bind:value={draft.text}
+      readonly={!!uploading}
       rows="1"
       placeholder={running ? (mode === 'steer' ? 'Steer the agent mid-turn…' : 'Queue a follow-up for after this turn…') : 'Message the agent…  (/ for commands, Enter to send, Shift+Enter for a newline)'}
       role="combobox"
@@ -317,8 +393,17 @@
       {onpaste}
     ></textarea>
     <div class="bar">
-      <button class="btn ghost icon sm" title="Attach image" aria-label="Attach image" onclick={() => fileInput?.click()}><Paperclip size={14} /></button>
-      <input type="file" accept="image/*" multiple hidden bind:this={fileInput} onchange={(e) => [...(e.currentTarget.files ?? [])].forEach(readFile)} />
+      <button class="btn ghost icon sm" title="Attach files (or drop or paste them)" aria-label="Attach files" onclick={() => fileInput?.click()}><Paperclip size={14} /></button>
+      <input
+        type="file"
+        multiple
+        hidden
+        bind:this={fileInput}
+        onchange={(e) => {
+          addFiles([...(e.currentTarget.files ?? [])]);
+          e.currentTarget.value = '';
+        }}
+      />
       <ModelPicker bind:this={picker} {models} value={a.model ?? ''} onselect={setModel} loading={!models.length} />
       <select class="mini think" value={a.thinking ?? ''} onchange={(e) => setThinking(e.currentTarget.value)} title="Thinking level" aria-label="Thinking level">
         {#if !a.thinking}<option value="">Thinking: default</option>{/if}
@@ -337,7 +422,7 @@
         <ArrowUp size={15} />
       </button>
     </div>
-    {#if dragOver}<div class="dropzone"><Image size={18} /> Drop images to attach</div>{/if}
+    {#if dragOver}<div class="dropzone"><Paperclip size={18} /> Drop files to attach</div>{/if}
   </div>
 {/if}
 
@@ -540,6 +625,24 @@
   .chip-el button:hover {
     background: var(--bg-hover);
     color: var(--text);
+  }
+  .fic {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    flex: none;
+    border-radius: 3px;
+    background: var(--bg-3);
+    color: var(--text-3);
+  }
+  .upl {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    color: var(--text-3);
+    font-size: var(--fs-xs);
   }
   .dropzone {
     position: absolute;

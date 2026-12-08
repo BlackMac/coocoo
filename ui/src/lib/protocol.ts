@@ -1364,6 +1364,8 @@ export interface Methods {
   /** Tool items are keyed by their call id (`TimelineImage.toolCall`). */
   'agents.subagentTimeline': [{ id: string; sessionFile: string; live?: boolean }, TimelinePage];
   'agents.image': [{ id: string; name: string }, { mime: string; data: string }];
+  /** A new, empty file in the agent's `files/` directory, named after `name`: upload an attachment there with `fs.upload`. */
+  'agents.attachmentPath': [{ id: string; name: string }, { path: string }];
   /** Every item with `images`, oldest first; tool items without `args`/`output`/`subagents`. */
   'agents.images': [{ id: string }, TimelineItem[]];
   /** Every tool item that started subagents, oldest first, without `args`/`output`. */

@@ -11,13 +11,9 @@
   import { ago, bytes } from '../lib/format';
   import type { AgentSummary, FsEntry } from '../lib/protocol';
   import { ArrowUp, Download, Eye, EyeOff, File as FileIcon, Folder, FolderGit2, RefreshCw, Upload, X } from '../lib/icons';
+  import { CALL_TIMEOUT, CHUNK, droppedFiles, hasFiles, uploadFile } from '../lib/upload';
 
   let { agent: a }: { agent: AgentSummary } = $props();
-
-  /** Bytes per `fs.read`/`fs.upload` call: big enough for few round trips, small enough not to hold up other messages on the socket. */
-  const CHUNK = 2 << 20;
-  /** Per chunk; a slow peer link moves 2 MiB well within it. */
-  const CALL_TIMEOUT = 60_000;
 
   interface Transfer {
     id: number;
@@ -109,16 +105,16 @@
     return out;
   }
 
-  function encode(blob: Blob): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const url = String(reader.result);
-        resolve(url.slice(url.indexOf(',') + 1));
-      };
-      reader.onerror = () => reject(reader.error ?? new Error('Could not read the file'));
-      reader.readAsDataURL(blob);
-    });
+  async function upload(file: File, folder: string, overwrite: boolean): Promise<boolean> {
+    const t = addTransfer(true, file.name, file.size);
+    try {
+      return await uploadFile(a.hostId, `${folder}/${file.name}`, file, { overwrite, progress: (n) => (t.done = n), cancelled: () => t.cancelled });
+    } catch (err) {
+      ui.error(`Could not upload ${file.name}`, err);
+      return false;
+    } finally {
+      removeTransfer(t);
+    }
   }
 
   async function download(e: FsEntry) {
@@ -148,33 +144,6 @@
       if (fleet.native) ui.toast('success', `Downloaded ${e.name}`, 'Saved in your Downloads folder.');
     } catch (err) {
       ui.error(`Could not download ${e.name}`, err);
-    } finally {
-      removeTransfer(t);
-    }
-  }
-
-  async function upload(file: File, folder: string, overwrite: boolean): Promise<boolean> {
-    const path = `${folder}/${file.name}`;
-    const t = addTransfer(true, file.name, file.size);
-    try {
-      let offset = 0;
-      do {
-        if (t.cancelled) {
-          await fleet.call('fs.uploadCancel', { path }, a.hostId).catch(() => {});
-          return false;
-        }
-        const piece = file.slice(offset, offset + CHUNK);
-        const data = await encode(piece);
-        const done = offset + piece.size >= file.size;
-        await fleet.call('fs.upload', { path, offset, data, done, overwrite }, a.hostId, CALL_TIMEOUT);
-        offset += piece.size;
-        t.done = offset;
-      } while (offset < file.size);
-      return true;
-    } catch (err) {
-      ui.error(`Could not upload ${file.name}`, err);
-      await fleet.call('fs.uploadCancel', { path }, a.hostId).catch(() => {});
-      return false;
     } finally {
       removeTransfer(t);
     }
@@ -211,19 +180,13 @@
     };
   }
 
-  function hasFiles(e: DragEvent) {
-    return !!e.dataTransfer?.types.includes('Files');
-  }
   function drop(e: DragEvent) {
     dragging = false;
     if (!hasFiles(e) || !e.dataTransfer) return;
     e.preventDefault();
-    const items = [...e.dataTransfer.items];
-    const files = [...e.dataTransfer.files];
-    // Folders arrive as files that cannot be read.
-    const folders = new Set(items.map((it, i) => (it.webkitGetAsEntry?.()?.isDirectory ? files[i]?.name : undefined)).filter(Boolean));
-    if (folders.size) ui.toast('info', 'Folders are not uploaded', [...folders].join(', '));
-    uploadAll(files.filter((f) => !folders.has(f.name)));
+    const { files, folders } = droppedFiles(e.dataTransfer);
+    if (folders.length) ui.toast('info', 'Folders are not uploaded', folders.join(', '));
+    uploadAll(files);
   }
 </script>
 

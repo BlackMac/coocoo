@@ -447,7 +447,7 @@ export class Fleet {
   /** Records the first prompt of an agent `agents.create` started (already accepted). */
   noteSent(host: string, agentId: string, message: string, images: ImageChip[] = []) {
     const k = key(host, agentId);
-    const draft = { text: message, images, elements: [] };
+    const draft = { text: message, images, elements: [], files: [] };
     this.#addOutgoing(k, { message, images: images.map((i) => i.image), draft, mode: 'auto', state: 'sent' });
     this.#sweepSoon(k);
   }

@@ -33,10 +33,17 @@ export interface ImageChip {
   image: ImageInput;
 }
 
+/** A file of the user's to attach (uploaded to the agent's host when the message is sent). */
+export interface FileChip {
+  id: number;
+  file: File;
+}
+
 export interface Draft {
   text: string;
   images: ImageChip[];
   elements: ElementChip[];
+  files: FileChip[];
 }
 
 export type Dialog =
@@ -178,7 +185,7 @@ class Ui {
 
   draft(key: string): Draft {
     // Read back through the store so callers get the reactive proxy, not the raw literal.
-    if (!this.drafts[key]) this.drafts[key] = { text: '', images: [], elements: [] };
+    if (!this.drafts[key]) this.drafts[key] = { text: '', images: [], elements: [], files: [] };
     return this.drafts[key];
   }
 
@@ -196,6 +203,7 @@ class Ui {
     d.text = [d.text.trimEnd(), from.text].filter(Boolean).join('\n\n');
     for (const im of from.images) d.images.push({ ...im, id: seq++ });
     for (const el of from.elements) d.elements.push({ ...el, id: seq++ });
+    for (const f of from.files) d.files.push({ ...f, id: seq++ });
   }
 
   /** Opens a side panel; `by` (the agent/project it is opened in) marks a user's choice for the usage log. */

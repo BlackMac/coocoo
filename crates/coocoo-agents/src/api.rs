@@ -172,9 +172,9 @@ struct SubagentTimelineParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ImageParams {
+struct NameParams {
     id: String,
-    /// `TimelineImage.name`.
+    /// `TimelineImage.name` (`agents.image`), or the attached file's name (`agents.attachmentPath`).
     name: String,
 }
 
@@ -281,6 +281,10 @@ impl Agents {
             "agents.usage" => ok(self.usage(params(p)?).await?),
             "agents.subagentTimeline" => self.subagent_timeline(params(p)?).await,
             "agents.image" => self.image(params(p)?).await,
+            "agents.attachmentPath" => {
+                let NameParams { id, name } = params(p)?;
+                ok(json!({ "path": self.attachment_path(&id, &name).await? }))
+            }
             "agents.images" => {
                 let IdParams { id } = params(p)?;
                 let (path, tail) = self.timeline_source(&id)?;
@@ -768,7 +772,7 @@ impl Agents {
     }
 
     /// `agents.image`: one image of a user message or tool result as `{ mime, data }` (base64).
-    async fn image(&self, p: ImageParams) -> ApiResult<Value> {
+    async fn image(&self, p: NameParams) -> ApiResult<Value> {
         use base64::Engine as _;
         let mime = message_image_mime(&p.name).ok_or_else(|| ApiError::invalid(format!("invalid image name `{}`", p.name)))?;
         let path = self.get(&p.id)?.dir.join(crate::image::DIR).join(&p.name);

@@ -301,7 +301,7 @@
     if (!a) return;
     if (purpose === 'prompt') {
       const running = a.status === 'running' || a.status === 'starting' || a.status === 'waiting';
-      fleet.sendPrompt(a.hostId, a.id, { message: text, images: [], draft: { text, images: [], elements: [] } }, running ? 'steer' : 'auto');
+      fleet.sendPrompt(a.hostId, a.id, { message: text, images: [], draft: { text, images: [], elements: [], files: [] } }, running ? 'steer' : 'auto');
       track('vibe', { agentId: a.id, meta: { action: 'prompt', voice } });
       flash(running ? 'Sent as steering' : 'Sent');
       return;
