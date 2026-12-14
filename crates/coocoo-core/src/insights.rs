@@ -38,6 +38,7 @@ const ACTIONS: &[&str] = &[
     "boards.cardRefine",
     "boards.cardDone",
     "boards.cardDelete",
+    "boards.triage",
     "boards.cardPublish",
     "boards.update",
     "boards.sourceAdd",
@@ -196,7 +197,7 @@ impl Action {
                 }
                 "projects.add" => self.event.project_id = s("id"),
                 "boards.cardAdd" => self.event.card_id = s("id"),
-                "insights.analyze" => self.event.agent_id = s("id"),
+                "insights.analyze" | "boards.triage" => self.event.agent_id = s("id"),
                 _ => {}
             }
         }

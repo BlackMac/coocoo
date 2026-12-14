@@ -27,6 +27,7 @@ use crate::{Agents, sandbox};
 
 const MAX_TITLE: usize = 300;
 const MAX_BODY: usize = 8 * 1024;
+const MAX_TOPIC: usize = 100;
 /// Remembered entry keys per source.
 const MAX_SEEN: usize = 1000;
 /// A newly added source imports only its newest entries; older ones are marked seen.
@@ -77,6 +78,8 @@ struct CardAddParams {
     images: Vec<ImageUpload>,
     /// The agent adding it (`kanban_add`); recorded as `addedBy`.
     agent_id: Option<String>,
+    /// Recurring kind of card: it replaces the inbox card with the same topic (`Card.topic`).
+    topic: Option<String>,
 }
 
 /// An image the client sends with a card.
@@ -117,6 +120,14 @@ struct CardUpdateParams {
 struct CardParams {
     project_id: String,
     card_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TriageParams {
+    project_id: String,
+    /// `provider/modelId`; default: the host's default model.
+    model: Option<String>,
 }
 
 /// `boards.cardStart` and `boards.cardRefine`.
@@ -229,6 +240,8 @@ struct Entry {
     title: String,
     body: Option<String>,
     url: Option<String>,
+    /// A JSON line's `topic` (`Card.topic`).
+    topic: Option<String>,
 }
 
 fn clean_title(title: &str) -> ApiResult<String> {
@@ -243,6 +256,11 @@ fn clean_body(body: Option<String>) -> Option<String> {
     body.map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()).map(|b| truncate(&b, MAX_BODY))
 }
 
+/// A topic as stored: trimmed, empty means none.
+fn clean_topic(topic: Option<&str>) -> Option<String> {
+    topic.map(str::trim).filter(|t| !t.is_empty()).map(|t| truncate(t, MAX_TOPIC))
+}
+
 fn new_card(title: String, body: Option<String>, column: CardColumn) -> Card {
     let now = now_ms();
     Card {
@@ -252,6 +270,7 @@ fn new_card(title: String, body: Option<String>, column: CardColumn) -> Card {
         column,
         url: None,
         source: None,
+        topic: None,
         created_at: now,
         updated_at: now,
         done_at: None,
@@ -441,6 +460,32 @@ fn insert_at(cards: &[Card], column: CardColumn, index: usize) -> usize {
         Some(&at) => at,
         None => positions.last().map_or(cards.len(), |&last| last + 1),
     }
+}
+
+/// Insert `card` at `index` of its column. An inbox card with a topic replaces the inbox cards
+/// with that topic and takes the place of the first; returns the ids of the replaced cards.
+fn file_card(board: &mut Board, card: Card, index: usize) -> Vec<String> {
+    let mut index = index;
+    let mut replaced = Vec::new();
+    if card.column == CardColumn::Inbox
+        && let Some(topic) = card.topic.as_deref()
+    {
+        let same = |c: &Card| c.column == CardColumn::Inbox && c.topic.as_deref() == Some(topic);
+        // Cards before the first match stay, so its position is still right after the removal.
+        if let Some(at) = board.cards.iter().filter(|c| c.column == CardColumn::Inbox).position(same) {
+            index = at;
+        }
+        board.cards.retain(|c| {
+            let hit = same(c);
+            if hit {
+                replaced.push(c.id.clone());
+            }
+            !hit
+        });
+    }
+    let at = insert_at(&board.cards, card.column, index);
+    board.cards.insert(at, card);
+    replaced
 }
 
 fn card_mut<'a>(board: &'a mut Board, card_id: &str) -> ApiResult<&'a mut Card> {
@@ -652,6 +697,25 @@ fn refine_prompt(card: &Card, boards_dir: &Path) -> String {
     text
 }
 
+/// Prompt for tidying up an inbox (`boards.triage`).
+fn triage_prompt(inbox: usize) -> String {
+    format!(
+        "Tidy up the inbox of this project's Kanban board. It holds {inbox} cards (importer entries and suggestions \
+         from agents); more than anyone sorts by hand, so good suggestions get lost and work happens outside the \
+         board. The goal is an inbox with only what is still worth doing, most valuable first, so the user can take \
+         cards from the top.\n\n\
+         Delete (`kanban_delete`) cards that are already done (check the code, git history and the done column), \
+         superseded (an older report, release check or approval request of the same kind as a newer one) or no \
+         longer apply. Merge duplicates: put what is useful from the others into the card you keep (`kanban_edit`), \
+         then delete them. When you cannot tell whether a card still matters, keep it. Order what stays by value \
+         for the project (`kanban_move` within the inbox, index 0 = top).\n\n\
+         Cards in todo, doing and done are the user's queue and history: leave them as they are. Change no code \
+         and commit nothing.\n\n\
+         Close with a short report: what you deleted, grouped by reason (one line per card or group), and the top \
+         five cards of the inbox now."
+    )
+}
+
 /// Merge legacy per-agent boards (`<agent dir>/board.json`) into their projects' boards. Cards
 /// in doing/done keep the agent that had them. A migrated file is renamed, not deleted.
 pub(crate) fn migrate_agent_boards(agents_root: &Path, boards_dir: &Path, project_of: impl Fn(&str) -> Option<(String, String)>) {
@@ -726,18 +790,20 @@ impl Agents {
                 let column = p.column.unwrap_or(CardColumn::Todo);
                 let mut card = new_card(title, body, column);
                 (card.start_url, card.done_url, card.added_by) = (start_url, done_url, added_by);
+                card.topic = clean_topic(p.topic.as_deref());
                 let dir = image_dir(&self.boards_dir, &card.id);
                 write_images(&dir, &images).await?;
                 card.images = images.into_iter().map(|(a, _)| a).collect();
                 let added = self.edit_board(&p.project_id, |b| {
-                    let at = insert_at(&b.cards, column, if p.top { 0 } else { usize::MAX });
-                    b.cards.insert(at, card.clone());
-                    Ok((card, true))
+                    let replaced = file_card(b, card.clone(), if p.top { 0 } else { usize::MAX });
+                    Ok(((card, replaced), true))
                 });
                 if added.is_err() {
                     remove_dir(&dir).await?;
                 }
-                ok(added?)
+                let (card, replaced) = added?;
+                self.remove_card_files(&replaced).await;
+                ok(card)
             }
             "boards.cardUpdate" => {
                 let p: CardUpdateParams = params(p)?;
@@ -809,6 +875,7 @@ impl Agents {
                 remove_dir(&image_dir(&self.boards_dir, &p.card_id)).await?;
                 Ok(json!({}))
             }
+            "boards.triage" => self.triage(params(p)?).await,
             "boards.cardStart" => self.card_start(params(p)?, false).await,
             "boards.cardRefine" => self.card_start(params(p)?, true).await,
             "boards.refinementSave" => self.refinement_save(params(p)?).await,
@@ -937,6 +1004,27 @@ impl Agents {
     /// Working and state directory of a script importer (its files persist between runs).
     fn importer_dir(&self, source_id: &str) -> PathBuf {
         self.boards_dir.join("importers").join(source_id)
+    }
+
+    /// Delete the images and refinement attachments of cards that are gone (replaced by topic).
+    async fn remove_card_files(&self, card_ids: &[String]) {
+        for id in card_ids {
+            for dir in [self.attachment_dir(id), image_dir(&self.boards_dir, id)] {
+                if let Err(err) = remove_dir(&dir).await {
+                    tracing::warn!(card = %id, "cannot remove {}: {err}", dir.display());
+                }
+            }
+        }
+    }
+
+    /// Start an agent that tidies up the project's inbox (see [`triage_prompt`]).
+    async fn triage(self: &Arc<Self>, p: TriageParams) -> ApiResult<Value> {
+        self.project(&p.project_id).await?;
+        let inbox = self.edit_board(&p.project_id, |b| Ok((b.cards.iter().filter(|c| c.column == CardColumn::Inbox).count(), false)))?;
+        if inbox == 0 {
+            return Err(ApiError::invalid("the inbox is empty"));
+        }
+        ok(self.create_started(&p.project_id, "Tidy up the inbox", triage_prompt(inbox), false, p.model, "triage", None).await?)
     }
 
     /// Result of adding/changing/running a source: `{ source, imported }` (`source.error` says
@@ -1311,42 +1399,51 @@ impl Agents {
                 Err(err) => Err(err.message),
             },
         };
-        self.edit_board(project_id, |b| {
-            let Some(source) = b.sources.iter_mut().find(|s| s.id == source_id) else { return Ok((0, false)) };
-            source.checked_at = Some(now_ms());
-            if sandboxed.is_some() {
-                source.sandboxed = sandboxed;
-            }
-            let entries = match fetched {
-                Ok(entries) => {
-                    source.error = None;
-                    entries
+        let (imported, replaced) = self
+            .edit_board(project_id, |b| {
+                let Some(source) = b.sources.iter_mut().find(|s| s.id == source_id) else { return Ok(((0, Vec::new()), false)) };
+                source.checked_at = Some(now_ms());
+                if sandboxed.is_some() {
+                    source.sandboxed = sandboxed;
                 }
-                Err(err) => {
-                    source.error = Some(err);
-                    return Ok((0, true));
+                let entries = match fetched {
+                    Ok(entries) => {
+                        source.error = None;
+                        entries
+                    }
+                    Err(err) => {
+                        source.error = Some(err);
+                        return Ok(((0, Vec::new()), true));
+                    }
+                };
+                let first = source.seen.is_empty();
+                let fresh: Vec<Entry> = entries.into_iter().filter(|e| !source.seen.contains(&e.key)).collect();
+                source.seen.extend(fresh.iter().map(|e| e.key.clone()));
+                let excess = source.seen.len().saturating_sub(MAX_SEEN);
+                source.seen.drain(..excess);
+                let take = if first { FIRST_IMPORT } else { usize::MAX };
+                let source_id = source.id.clone();
+                let (mut imported, mut replaced) = (0, Vec::new());
+                // Entries come newest first: of several with one topic, only the newest is filed.
+                let mut topics = HashSet::new();
+                for entry in fresh.into_iter().take(take) {
+                    let Ok(title) = clean_title(&entry.title) else { continue };
+                    let topic = clean_topic(entry.topic.as_deref());
+                    if let Some(topic) = &topic
+                        && !topics.insert(topic.clone())
+                    {
+                        continue;
+                    }
+                    let mut card = new_card(title, clean_body(entry.body), CardColumn::Inbox);
+                    (card.url, card.source, card.topic) = (entry.url, Some(source_id.clone()), topic);
+                    replaced.extend(file_card(b, card, imported));
+                    imported += 1;
                 }
-            };
-            let first = source.seen.is_empty();
-            let fresh: Vec<Entry> = entries.into_iter().filter(|e| !source.seen.contains(&e.key)).collect();
-            source.seen.extend(fresh.iter().map(|e| e.key.clone()));
-            let excess = source.seen.len().saturating_sub(MAX_SEEN);
-            source.seen.drain(..excess);
-            let take = if first { FIRST_IMPORT } else { usize::MAX };
-            let source_id = source.id.clone();
-            let mut imported = 0;
-            for entry in fresh.into_iter().take(take) {
-                let Ok(title) = clean_title(&entry.title) else { continue };
-                let mut card = new_card(title, clean_body(entry.body), CardColumn::Inbox);
-                card.url = entry.url;
-                card.source = Some(source_id.clone());
-                let at = insert_at(&b.cards, CardColumn::Inbox, imported);
-                b.cards.insert(at, card);
-                imported += 1;
-            }
-            Ok((imported, true))
-        })
-        .unwrap_or(0)
+                Ok(((imported, replaced), true))
+            })
+            .unwrap_or_default();
+        self.remove_card_files(&replaced).await;
+        imported
     }
 
     /// Check due sources of every board every [`POLL_TICK`] while the daemon runs.
@@ -1521,13 +1618,13 @@ fn parse_lines(out: &str) -> Vec<Entry> {
         .filter_map(|line| {
             let object = line.starts_with('{').then(|| serde_json::from_str::<serde_json::Map<String, Value>>(line).ok()).flatten();
             let Some(object) = object else {
-                return Some(Entry { key: line.to_owned(), title: line.to_owned(), body: None, url: None });
+                return Some(Entry { key: line.to_owned(), title: line.to_owned(), body: None, url: None, topic: None });
             };
             let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
             let title = text("title")?;
             let url = text("url").filter(|u| u.starts_with("http://") || u.starts_with("https://"));
             let id = object.get("id").and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_number().map(ToString::to_string)));
-            Some(Entry { key: id.or_else(|| url.clone()).unwrap_or_else(|| title.clone()), title, body: text("body"), url })
+            Some(Entry { key: id.or_else(|| url.clone()).unwrap_or_else(|| title.clone()), title, body: text("body"), url, topic: text("topic") })
         })
         .collect()
 }
@@ -1610,7 +1707,7 @@ fn parse_feed(xml: &str) -> Result<Vec<Entry>, String> {
                 {
                     let key = it.id.clone().or_else(|| it.link.clone()).unwrap_or_else(|| it.title.clone());
                     if !it.title.is_empty() && !key.is_empty() {
-                        entries.push(Entry { key, title: it.title, body: Some(it.body).filter(|b| !b.is_empty()), url: it.link });
+                        entries.push(Entry { key, title: it.title, body: Some(it.body).filter(|b| !b.is_empty()), url: it.link, topic: None });
                     }
                 }
             }
@@ -1744,6 +1841,22 @@ mod tests {
     }
 
     #[test]
+    fn a_topic_replaces_its_inbox_card_in_place() {
+        let with_topic = |id: &str, column: CardColumn, topic: &str| Card { topic: Some(topic.into()), ..card(id, column) };
+        let mut b = Board {
+            cards: vec![card("a", CardColumn::Inbox), with_topic("old", CardColumn::Inbox, "release"), card("b", CardColumn::Inbox), with_topic("kept", CardColumn::Todo, "release")],
+            ..Board::default()
+        };
+        // Asked for the top, it takes the replaced card's place instead.
+        assert_eq!(file_card(&mut b, with_topic("new", CardColumn::Inbox, "release"), 0), ["old"]);
+        assert_eq!(columns(&b, CardColumn::Inbox), ["a", "new", "b"]);
+        // An accepted card with the topic is the user's: it stays.
+        assert_eq!(columns(&b, CardColumn::Todo), ["kept"]);
+        assert!(file_card(&mut b, with_topic("other", CardColumn::Inbox, "scorecard"), 0).is_empty());
+        assert_eq!(columns(&b, CardColumn::Inbox), ["other", "a", "new", "b"]);
+    }
+
+    #[test]
     fn done_at_follows_the_done_column() {
         let mut b = Board { cards: vec![card("a", CardColumn::Doing), card("x", CardColumn::Done)], ..Board::default() };
         let done_at = move_card(&mut b, "a", CardColumn::Done, 0).unwrap().done_at;
@@ -1792,11 +1905,11 @@ mod tests {
 
     #[test]
     fn output_lines_become_entries() {
-        let out = "plain line\n\n{\"title\": \"v2.1\", \"body\": \"notes\", \"url\": \"https://x.y/2.1\", \"id\": 21}\n{\"title\": \"no id\", \"url\": \"javascript:alert(1)\"}\n{\"body\": \"no title\"}\n{not json";
+        let out = "plain line\n\n{\"title\": \"v2.1\", \"body\": \"notes\", \"url\": \"https://x.y/2.1\", \"id\": 21, \"topic\": \" release \"}\n{\"title\": \"no id\", \"url\": \"javascript:alert(1)\"}\n{\"body\": \"no title\"}\n{not json";
         let entries = parse_lines(out);
         let keys: Vec<(&str, &str, Option<&str>)> = entries.iter().map(|e| (e.key.as_str(), e.title.as_str(), e.url.as_deref())).collect();
         assert_eq!(keys, [("plain line", "plain line", None), ("21", "v2.1", Some("https://x.y/2.1")), ("no id", "no id", None), ("{not json", "{not json", None)]);
-        assert_eq!(entries[1].body.as_deref(), Some("notes"));
+        assert_eq!((entries[1].body.as_deref(), entries[1].topic.as_deref()), (Some("notes"), Some("release")));
     }
 
     #[test]
@@ -1831,8 +1944,8 @@ mod tests {
         assert_eq!(
             items,
             [
-                Entry { key: "g1".into(), title: "First & best".into(), body: Some("Hello world !".into()), url: Some("https://e.x/1".into()) },
-                Entry { key: "https://e.x/2".into(), title: "Second".into(), body: None, url: Some("https://e.x/2".into()) },
+                Entry { key: "g1".into(), title: "First & best".into(), body: Some("Hello world !".into()), url: Some("https://e.x/1".into()), topic: None },
+                Entry { key: "https://e.x/2".into(), title: "Second".into(), body: None, url: Some("https://e.x/2".into()), topic: None },
             ]
         );
         let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title>
@@ -1840,7 +1953,7 @@ mod tests {
               <link rel="replies" href="https://e.x/4/comments"/><link href="https://e.x/4"/>
               <summary>Fix it</summary></entry></feed>"#;
         let items = parse_feed(atom).unwrap();
-        assert_eq!(items, [Entry { key: "tag:e.x,4".into(), title: "Issue #4".into(), body: Some("Fix it".into()), url: Some("https://e.x/4".into()) }]);
+        assert_eq!(items, [Entry { key: "tag:e.x,4".into(), title: "Issue #4".into(), body: Some("Fix it".into()), url: Some("https://e.x/4".into()), topic: None }]);
         assert!(parse_feed("<html><body>nope</body></html>").is_err());
         assert!(parse_feed("not xml <<<").is_err());
     }

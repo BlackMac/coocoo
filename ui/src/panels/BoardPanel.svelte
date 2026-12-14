@@ -3,10 +3,10 @@
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
   import { ui } from '../lib/ui.svelte';
-  import { href } from '../lib/router.svelte';
+  import { href, router } from '../lib/router.svelte';
   import { agentState } from '../lib/status';
   import { IMPORT_INTERVALS, type AgentSummary, type BoardSource, type Card, type CardColumn, type DoneAction, type PullRequestInfo } from '../lib/protocol';
-  import { ArrowUp, ExternalLink, FileCode, Image, NotebookPen, GitCommitHorizontal, Inbox, Plus, RotateCw, Rss, ShieldCheck, ShieldOff, Terminal, Trash2, Webhook, X } from '../lib/icons';
+  import { ArrowUp, ExternalLink, FileCode, Image, NotebookPen, GitCommitHorizontal, Inbox, ListChecks, Plus, RotateCw, Rss, ShieldCheck, ShieldOff, Terminal, Trash2, Webhook, X } from '../lib/icons';
   import StartCard from '../agent/StartCard.svelte';
   import RefinementView from '../agent/RefinementView.svelte';
   import CardFields, { type EditImage } from './CardFields.svelte';
@@ -138,6 +138,21 @@
   const move = (card: Card, column: CardColumn, index?: number) =>
     run('Could not move the card', () => fleet.call('boards.cardUpdate', { projectId, cardId: card.id, column, index }, host));
   const remove = (card: Card) => run('Could not delete the card', () => fleet.call('boards.cardDelete', { projectId, cardId: card.id }, host));
+
+  // An agent deletes done, superseded and duplicate inbox cards and orders the rest by value.
+  let triaging = $state(false);
+  async function triage() {
+    if (triaging) return;
+    triaging = true;
+    const a = await run('Could not start tidying up the inbox', () => fleet.call('boards.triage', { projectId }, host, 120_000));
+    triaging = false;
+    if (!a) return;
+    fleet.agents[key(a.hostId, a.id)] = a;
+    ui.toast('success', 'Tidying up the inbox', 'An agent deletes done, superseded and duplicate cards and orders the rest by value.', {
+      label: 'Open',
+      run: () => router.go({ name: 'agent', host: a.hostId, id: a.id }),
+    });
+  }
 
   // Opened card: the same editor in place.
   let openId = $state<string | null>(null);
@@ -289,6 +304,16 @@
             <h3>
               {#if col.id === 'inbox'}<Inbox size={12} />{/if}
               {col.label}<span class="count num">{cards.length}</span>
+              {#if col.id === 'inbox' && cards.length > 1}
+                <button
+                  class="btn sm tidy"
+                  title="An agent deletes done, superseded and duplicate cards and orders the rest by value"
+                  disabled={triaging}
+                  onclick={triage}
+                >
+                  {#if triaging}<span class="spinner"></span>{:else}<ListChecks size={12} />{/if}Tidy up
+                </button>
+              {/if}
             </h3>
             {#if col.id === 'todo'}
               {#if creating}
@@ -558,6 +583,12 @@
   }
   .count {
     color: var(--text-3);
+    font-weight: 500;
+  }
+  .tidy {
+    margin-left: auto;
+    text-transform: none;
+    letter-spacing: normal;
     font-weight: 500;
   }
   .newbtn {

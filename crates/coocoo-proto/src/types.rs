@@ -906,6 +906,10 @@ pub struct Card {
     /// `BoardSource.id` the card came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Recurring kind of card (a weekly report, the latest release): a new inbox card with the
+    /// same topic replaces this one, in its place, while it is still in the inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     /// When the card last entered done (cleared when it moves back). Cards finished before this

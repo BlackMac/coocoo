@@ -484,6 +484,8 @@ export interface Card {
   url?: string;
   /** `BoardSource.id` it came from. */
   source?: string;
+  /** Recurring kind of card: a new inbox card with the same topic replaces it while it is in the inbox. */
+  topic?: string;
   createdAt: number;
   updatedAt: number;
   /** When it last entered done (cleared when moved back); absent on cards finished before Coocoo recorded it. */
@@ -1371,9 +1373,11 @@ export interface Methods {
   /** Every tool item that started subagents, oldest first, without `args`/`output`. */
   'agents.subagents': [{ id: string }, TimelineItem[]];
   'boards.get': [{ projectId: string }, Board];
-  'boards.cardAdd': [{ projectId: string; title: string; body?: string; column?: CardColumn; top?: boolean; startUrl?: string; doneUrl?: string; images?: ImageUpload[] }, Card];
+  'boards.cardAdd': [{ projectId: string; title: string; body?: string; column?: CardColumn; top?: boolean; startUrl?: string; doneUrl?: string; images?: ImageUpload[]; topic?: string }, Card];
   'boards.cardUpdate': [{ projectId: string; cardId: string; title?: string; body?: string; column?: CardColumn; index?: number; startUrl?: string; doneUrl?: string; addImages?: ImageUpload[]; removeImages?: string[] }, Card];
   'boards.cardDelete': [{ projectId: string; cardId: string }, Ok];
+  /** Starts a new agent that tidies up the inbox (deletes done, superseded and duplicate cards, orders the rest). */
+  'boards.triage': [{ projectId: string; model?: string }, AgentSummary];
   /** Without `agentId` a new agent is created for the card (optionally in a worktree). */
   'boards.cardStart': [{ projectId: string; cardId: string; agentId?: string; worktree?: boolean; model?: string }, Card];
   'boards.cardRefine': [{ projectId: string; cardId: string; agentId?: string; worktree?: boolean; model?: string }, Card];

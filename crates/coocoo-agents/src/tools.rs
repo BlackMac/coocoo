@@ -348,6 +348,9 @@ impl ToolEnv {
                 .filter(|c| c["column"] == *column)
                 .map(|c| {
                     let mut card = json!({ "id": c["id"], "title": c["title"], "body": c.get("body"), "url": c.get("url") });
+                    if let Some(topic) = c.get("topic").filter(|t| t.is_string()) {
+                        card["topic"] = topic.clone();
+                    }
                     if let Some(agent) = c.get("agentId").and_then(Value::as_str) {
                         card["agent"] = if agent == self.agent_id { json!("you") } else { c.get("agentTitle").cloned().unwrap_or(json!(agent)) };
                     }
@@ -380,7 +383,7 @@ impl ToolEnv {
 
     fn kanban_add(&self, args: Map<String, Value>) -> ToolResult {
         let mut params = json!({ "projectId": self.project_id()?, "title": required(&args, "title")?, "agentId": self.agent_id });
-        for key in ["body", "column"] {
+        for key in ["body", "column", "topic"] {
             if let Some(value) = str_arg(&args, key) {
                 params[key] = Value::String(value);
             }
@@ -1029,13 +1032,16 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
         tool(
             "kanban_add",
             "Add card",
-            "Add a card to your project's Kanban board. Suggestions the user did not ask for (follow-ups, ideas, problems you noticed outside your task) go to the inbox (column: inbox, newest on top), where the user moves them to todo or deletes them. Without a column the card goes to the bottom of todo: use that only for work the user asked you to queue.",
+            "Add a card to your project's Kanban board. Suggestions the user did not ask for (follow-ups, ideas, problems you noticed outside your task; in unattended runs also problems with your task or environment, such as a missing file, a credential that does not work or a tool that fails silently) go to the inbox (column: inbox, newest on top), where the user moves them to todo or deletes them. \
+An inbox helps only while someone can still read it: when kanban_list shows a card on the same matter, extend that one with kanban_edit instead. Reports that recur (a weekly scorecard, the latest release, a run's approval request) get a `topic`, so each replaces the previous one instead of piling up. \
+Without a column the card goes to the bottom of todo: use that only for work the user asked you to queue.",
             json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "body": { "type": "string", "description": "Details." },
-                    "column": { "type": "string", "enum": COLUMNS }
+                    "column": { "type": "string", "enum": COLUMNS },
+                    "topic": { "type": "string", "description": "Name of a recurring kind of card, e.g. \"weekly-scorecard\": the new inbox card replaces the inbox card with the same topic, in its place." }
                 },
                 "required": ["title"],
                 "additionalProperties": false
@@ -1273,14 +1279,16 @@ fn kanban_done_doc(done_action: DoneAction) -> String {
 
 const IMPORTER_SAVE_DOC: &str = "Create or change an importer that fills your project's Kanban inbox on a schedule, e.g. \"take every new entry of X's changelog\". \
 Usually a script: a small program whose first line picks the interpreter (`#!/usr/bin/env python3`; `sh` without one) and that prints one item per line to stdout, newest first: \
-plain text (the card title) or a JSON object {\"title\", \"body\"?, \"url\"?, \"id\"?}. Each item becomes an inbox card once (deduped by id, else url, else title; the first run imports at most 20). \
+plain text (the card title) or a JSON object {\"title\", \"body\"?, \"url\"?, \"id\"?, \"topic\"?}. Each item becomes an inbox card once (deduped by id, else url, else title; the first run imports at most 20). \
+Give items that supersede each other (releases, status reports) one `topic`: a new card then replaces the inbox card with that topic, so the inbox holds the latest one instead of one card per item. \
 It runs with a 60 s timeout in its own state directory (cwd, $HOME and $COOCOO_STATE_DIR; files there persist between runs), may read the project ($COOCOO_PROJECT_DIR) and use the network, but does not inherit your environment; \
 on Linux it is sandboxed: it can read the system (/usr, /etc, …) but not the rest of the home directory, and can write only its state directory, so use system interpreters and tools (python3, curl, …). \
 Saving runs it once right away and reports how many cards it imported or its error (stderr tail), so fix and save again until it works. With `id` and nothing else it just runs again.";
 
 const SCHEDULE_SAVE_DOC: &str = "Create or change a scheduled agent run in your project: at the given times Coocoo starts a new agent with `prompt`, or sends it to an existing agent of the project (`agentId`, \"self\" for yourself). \
 Examples: \"every weekday at 08:00 review yesterday's commits\" (cron \"0 8 * * 1-5\"), \"tomorrow at 09:00 continue this task\" (`at`, `agentId: \"self\"`). \
-Give `cron` for recurring runs (at least 5 minutes apart) or `at` for a single run. A new agent does not see this conversation, so the prompt must say everything it needs. \
+Give `cron` for recurring runs (at least 5 minutes apart) or `at` for a single run. A new agent does not see this conversation, so the prompt must say everything it needs, \
+including a `topic` for cards the run files every time (reports, approval requests), so each replaces the last one in the inbox. \
 Runs happen only while Coocoo runs on this host; a run missed while it was down happens once when it is back. An existing agent that is busy at run time is skipped, not queued. \
 With `id`, only the given fields change. Ask the user before scheduling recurring runs they did not ask for.";
 

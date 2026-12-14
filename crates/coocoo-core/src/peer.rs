@@ -797,6 +797,7 @@ fn request_timeout(method: &str) -> Duration {
         "boards.cardImage",
         "boards.cardStart",
         "boards.cardRefine",
+        "boards.triage",
         "boards.cardDone",
         "boards.cardPublish",
         "boards.sourceAdd",
