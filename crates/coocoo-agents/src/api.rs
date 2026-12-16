@@ -13,10 +13,9 @@ use coocoo_proto::{
 };
 use omp_rpc::{
     AbortCommand, Client, ClientOptions, ConfiguredThinkingLevel, ExtensionUiResponse, GetAvailableCommandsCommand,
-    GetAvailableModelsCommand, ImageContent, LitImage, QueuedMessageQueue, RemoveQueuedMessageCommand, RpcInbound, SetModelCommand,
-    SetThinkingLevelCommand,
+    ImageContent, LitImage, QueuedMessageQueue, RemoveQueuedMessageCommand, RpcInbound, SetModelCommand, SetThinkingLevelCommand,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::process::{call, client_error};
@@ -29,6 +28,31 @@ const MODELS_TTL: Duration = Duration::from_secs(600);
 const TITLE_CHARS: usize = 60;
 const DEFAULT_PAGE: usize = 200;
 const MAX_PAGE: usize = 2000;
+
+/// `get_available_models`, decoded into the fields Coocoo uses, one model at a time. The vendored
+/// client's `GetAvailableModelsCommand` rejects the whole list when one model carries a value newer
+/// than the client (omp 19.6 added the thinking effort `persistent`); here that model is skipped.
+#[derive(Serialize)]
+struct ListModels {}
+
+impl omp_rpc::Command for ListModels {
+    const NAME: &'static str = "get_available_models";
+    const TIMEOUT_MS: Option<u64> = None;
+    type Output = Vec<ModelInfo>;
+
+    fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Models {
+            models: Vec<Value>,
+        }
+        let Models { models } = serde_json::from_value(data.unwrap_or(Value::Null))?;
+        Ok(models
+            .into_iter()
+            .filter_map(|m| serde_json::from_value::<ModelInfo>(m).ok())
+            .map(|m| ModelInfo { name: m.name.filter(|n| !n.is_empty()), ..m })
+            .collect())
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -705,20 +729,10 @@ impl Agents {
             return Ok(models.clone());
         }
         let live = self.agents.read().values().find_map(|a| a.client());
-        let raw = match live {
-            Some(client) => call(client, GetAvailableModelsCommand {}).await?,
-            None => self.one_shot(self.root.clone(), GetAvailableModelsCommand {}).await?,
+        let models = match live {
+            Some(client) => call(client, ListModels {}).await?,
+            None => self.one_shot(self.root.clone(), ListModels {}).await?,
         };
-        let models: Vec<ModelInfo> = raw
-            .into_iter()
-            .map(|m| ModelInfo {
-                provider: m.provider,
-                id: m.id,
-                name: Some(m.name).filter(|n| !n.is_empty()),
-                context_window: m.context_window.and_then(|w| u64::try_from(w).ok()),
-                reasoning: m.reasoning,
-            })
-            .collect();
         *cache = Some((Instant::now(), models.clone()));
         Ok(models)
     }
@@ -850,6 +864,20 @@ mod tests {
         for bad in ["../x", "a/b.png", "../1-0.png", "1-0/../../x.png", "1-0.svg", "1-0.png.png", "x-0.png", "1-.jpg", "-0.gif", "10.png", "1-0", "", "1-s.png", "1-ss0.png", "s1-0.png"] {
             assert_eq!(message_image_mime(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_model_newer_than_the_client_does_not_hide_the_others() {
+        use omp_rpc::Command;
+        let data = json!({ "models": [
+            { "provider": "anthropic", "id": "claude", "name": "Claude", "contextWindow": 1_000_000, "reasoning": true, "api": "x", "cost": {} },
+            { "provider": "openai-codex", "id": "astra", "name": "", "contextWindow": null, "reasoning": true,
+              "thinking": { "mode": "effort", "efforts": ["low", "persistent"] } },
+            { "provider": "broken" },
+        ]});
+        let models = ListModels::decode(Some(data)).unwrap();
+        let got: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.name.as_deref(), m.context_window, m.reasoning)).collect();
+        assert_eq!(got, [("claude", Some("Claude"), Some(1_000_000), true), ("astra", None, None, true)]);
     }
 
     #[test]
