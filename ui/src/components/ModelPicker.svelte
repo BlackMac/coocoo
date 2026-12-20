@@ -43,6 +43,7 @@
     defaultLabel,
     variant = 'mini',
     loading = false,
+    error = '',
   }: {
     models: ModelInfo[];
     /** `provider/id`, or `''` for the default. */
@@ -53,6 +54,8 @@
     /** `mini`: compact composer button; `field`: full-width like a select. */
     variant?: 'mini' | 'field';
     loading?: boolean;
+    /** Why the models could not be loaded; shown instead of the list. */
+    error?: string;
   } = $props();
 
   type Row = { value: string; name: string; id: string; provider: string; ctx?: string; reasoning: boolean };
@@ -248,7 +251,9 @@
         {/each}
       {/each}
       {#if !flat.length}
-        <div class="empty">{loading ? 'Loading models…' : query ? `No model matches “${query}”` : 'No models available'}</div>
+        <div class="empty">
+          {error ? `Could not load models: ${error}` : loading ? 'Loading models…' : query ? `No model matches “${query}”` : 'No models available'}
+        </div>
       {/if}
     </div>
   </div>

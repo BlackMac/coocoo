@@ -46,11 +46,13 @@
     void picker.show();
   });
 
+  let modelsError = $state('');
   $effect(() => {
+    modelsError = '';
     fleet
       .loadModels(a.hostId)
       .then((m) => (models = m))
-      .catch(() => {});
+      .catch((e) => (modelsError = e instanceof Error ? e.message : String(e)));
   });
 
   // ─── Slash commands: omp's catalog for this agent, loaded when the first `/` is typed ──────
@@ -404,7 +406,7 @@
           e.currentTarget.value = '';
         }}
       />
-      <ModelPicker bind:this={picker} {models} value={a.model ?? ''} onselect={setModel} loading={!models.length} />
+      <ModelPicker bind:this={picker} {models} value={a.model ?? ''} onselect={setModel} loading={!models.length} error={modelsError} />
       <select class="mini think" value={a.thinking ?? ''} onchange={(e) => setThinking(e.currentTarget.value)} title="Thinking level" aria-label="Thinking level">
         {#if !a.thinking}<option value="">Thinking: default</option>{/if}
         {#each THINKING as t (t)}<option value={t}>Thinking: {t}</option>{/each}
