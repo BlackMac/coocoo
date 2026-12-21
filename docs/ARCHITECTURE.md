@@ -75,6 +75,14 @@ driven by the official Rust client (vendored in `crates/omp-rpc`):
 - **Lifecycle:** status follows `prompt_result`/`session_settled`, not just `agent_end`. Idle
   agents hibernate (process exits, session kept) and resume with `--resume <sessionFile>` on the
   next prompt. A crashing omp process only marks its own agent as errored.
+- **Fresh context:** a chat is not tied to one omp session. For a new task (`agents.prompt` with
+  `context: "fresh"`; the composer offers it once the context is large) the daemon stops the
+  process, sets the session aside and starts a new one with a handoff note it builds itself from
+  the timeline (earlier tasks with the last answers), the open todos and the uncommitted changes:
+  no model call, since on a large context with a cold prompt cache that call is the expensive
+  request the fresh session avoids. Agent, timeline, title and directory stay; the earlier
+  session stays on disk for lookups and for the way back (`agents.keepContext`). Details in
+  `PROTOCOL.md` (“Fresh context”).
 - **Restarts:** SIGTERM/Ctrl+C to `coocoo serve` (a redeploy, e.g. from an agent working on
   Coocoo itself) first drains: agents in a turn are steered to pause and end their turn, new
   prompts and agents are refused, and the daemon waits until those turns ended (at most

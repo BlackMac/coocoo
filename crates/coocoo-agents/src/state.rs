@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::time::{Duration, Instant};
 
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, SlashCommand, TodoPhase, TodoSummary, UiRequest};
+use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, ApiError, ApiResult, SlashCommand, TodoPhase, TodoSummary, UiRequest};
 use omp_rpc::{Client, ImageContent, PromptStatus};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,40 @@ pub(crate) enum RestartMark {
     Interrupted,
 }
 
+/// What a prompt asks for when it may start a new task (`agents.prompt.context`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextMode {
+    /// Go on in the agent's omp session.
+    Keep,
+    /// A fresh session once [`AgentSummary::fresh_after`] has passed.
+    Auto,
+    /// A fresh session.
+    Fresh,
+}
+
+/// An omp session the agent left for a fresh one (`meta.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PastSession {
+    pub file: String,
+    /// What it cost and the tokens it used, as omp last reported them.
+    pub cost_usd: f64,
+    pub tokens: u64,
+    pub ended_at: i64,
+}
+
+/// A fresh start `agents.keepContext` can still take back (`meta.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Cut {
+    /// `seq` of its `contextCut` timeline item.
+    pub seq: u64,
+    /// The prompt that started the fresh session; the way back sends it to the earlier one.
+    pub prompt: String,
+    /// The session file the agent left.
+    pub previous: String,
+}
+
 /// `meta.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +150,14 @@ pub(crate) struct Meta {
     /// Set by a draining shutdown; consumed by the next start ([`crate::Agents::resume_after_restart`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartMark>,
+    /// Sessions left for a fresh one, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past_sessions: Vec<PastSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
+    /// Handoff note the current session has not got yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<String>,
 }
 
 /// Error of an agent whose process died with the daemon in the middle of a turn.
@@ -161,6 +203,17 @@ pub(crate) struct State {
     /// Secrets saved for this agent that its process does not have yet: it is restarted once
     /// it is idle ([`crate::Agents::restart_for_secrets_when_idle`]).
     pub secret_restart: Vec<String>,
+    /// Sessions left for a fresh one, oldest first. `summary.cost_usd` and `summary.tokens`
+    /// count them and the current session.
+    pub past_sessions: Vec<PastSession>,
+    /// The latest fresh start, while it can be taken back.
+    pub cut: Option<Cut>,
+    /// The images of `cut.prompt` (memory only: after a daemon restart the way back sends the
+    /// text alone).
+    pub cut_images: Option<Vec<ImageContent>>,
+    /// Handoff note for the current session, sent in front of its first prompt
+    /// ([`crate::Agents::send_prompt`]).
+    pub handoff: Option<String>,
 }
 
 impl State {
@@ -190,6 +243,10 @@ impl State {
             fallback_pending: false,
             spawn_versions: HashMap::new(),
             secret_restart: Vec::new(),
+            past_sessions: Vec::new(),
+            cut: None,
+            cut_images: None,
+            handoff: None,
         };
         state.sync();
         state
@@ -212,6 +269,15 @@ impl State {
         state.context_window = meta.context_window;
         state.commands = meta.commands;
         state.restart = meta.restart;
+        state.past_sessions = meta.past_sessions;
+        state.cut = meta.cut;
+        state.handoff = meta.handoff;
+        if state.summary.context_tokens.is_none()
+            && let (Some(percent), Some(window)) = (state.summary.context_percent, state.context_window)
+        {
+            // Written before the summary had the token count.
+            state.summary.context_tokens = Some((f64::from(percent) / 100.0 * window as f64) as u64);
+        }
         if cut {
             state.summary.error = Some(CUT_OFF.to_owned());
             state.summary.unread = true;
@@ -228,7 +294,78 @@ impl State {
             context_window: self.context_window,
             commands: self.commands.clone(),
             restart: self.restart,
+            past_sessions: self.past_sessions.clone(),
+            cut: self.cut.clone(),
+            handoff: self.handoff.clone(),
         }
+    }
+
+    /// What the sessions the agent left cost and used: `summary.cost_usd` and `summary.tokens`
+    /// are these plus the current session's.
+    pub fn past_totals(&self) -> (f64, u64) {
+        self.past_sessions.iter().fold((0.0, 0), |(cost, tokens), s| (cost + s.cost_usd, tokens + s.tokens))
+    }
+
+    /// Whether a prompt asking for `mode` starts a fresh session now. Never while the agent is
+    /// in a turn, has a dialog open or runs subagents (asking for it then is an error), never
+    /// for a slash command, and never before the agent has a session to leave.
+    pub fn fresh_start(&self, mode: ContextMode, slash: bool, now: i64) -> ApiResult<bool> {
+        let quiet = !self.busy()
+            && self.requests.is_empty()
+            && self.subagents.is_empty()
+            && self.pending.is_empty()
+            && self.life != Life::Starting;
+        let possible = self.summary.session_file.is_some() && !slash;
+        match mode {
+            ContextMode::Keep => Ok(false),
+            ContextMode::Auto => Ok(possible && quiet && self.summary.fresh_after.is_some_and(|at| at <= now)),
+            ContextMode::Fresh if !quiet => Err(ApiError::conflict("the agent is in a turn; a fresh context starts between turns")),
+            ContextMode::Fresh => Ok(possible),
+        }
+    }
+
+    /// Leave the current omp session for a fresh one: the next start begins a new session.
+    /// Returns the file of the session left; `None` when the agent has none.
+    pub fn leave_session(&mut self, now: i64) -> Option<String> {
+        let file = self.summary.session_file.take()?;
+        self.archive_session(file.clone(), now);
+        self.summary.context_percent = None;
+        self.summary.context_tokens = None;
+        self.summary.fresh_after = None;
+        self.todos.clear();
+        self.sync();
+        Some(file)
+    }
+
+    /// Record the session `file` that just stopped being the current one with what it cost.
+    fn archive_session(&mut self, file: String, now: i64) {
+        let (past_cost, past_tokens) = self.past_totals();
+        let cost_usd = (self.summary.cost_usd.unwrap_or(past_cost) - past_cost).max(0.0);
+        let tokens = self.summary.tokens.unwrap_or(past_tokens).saturating_sub(past_tokens);
+        self.past_sessions.push(PastSession { file, cost_usd, tokens, ended_at: now });
+    }
+
+    /// Take the latest fresh start back: the session it left is the current one again, and the
+    /// fresh one is kept as a past session (its cost stays counted). Returns the cut; `None`
+    /// when there is none to take back.
+    pub fn rejoin_session(&mut self, now: i64) -> Option<Cut> {
+        let cut = self.cut.take()?;
+        self.cut_images = None;
+        self.summary.fresh_undo = None;
+        let at = self.past_sessions.iter().rposition(|s| s.file == cut.previous)?;
+        if let Some(fresh) = self.summary.session_file.take() {
+            self.archive_session(fresh, now);
+        }
+        // Current again: no longer past, so its cost counts once.
+        let previous = self.past_sessions.remove(at);
+        self.summary.session_file = Some(previous.file);
+        self.summary.context_percent = None;
+        self.summary.context_tokens = None;
+        self.summary.fresh_after = None;
+        self.handoff = None;
+        self.todos.clear();
+        self.sync();
+        Some(cut)
     }
 
     pub fn detail(&self) -> AgentDetail {
@@ -411,6 +548,9 @@ pub(crate) struct Agent {
     pub timeline: Mutex<Timeline>,
     /// Serializes spawn / hibernate / archive / delete.
     pub lifecycle: tokio::sync::Mutex<()>,
+    /// Held while a prompt is accepted, and through a switch to a fresh session, so no other
+    /// prompt lands between the sessions.
+    pub prompt_gate: tokio::sync::Mutex<()>,
     /// An `agent.updated` emit + `meta.json` write is scheduled.
     pub flush_scheduled: AtomicBool,
     /// Serializes `meta.json` writes against each other and against deletion.
@@ -429,6 +569,7 @@ impl Agent {
             dir,
             state: Mutex::new(state),
             lifecycle: tokio::sync::Mutex::new(()),
+            prompt_gate: tokio::sync::Mutex::new(()),
             flush_scheduled: AtomicBool::new(false),
             meta_write: Mutex::new(()),
             refresh_running: AtomicBool::new(false),
@@ -446,12 +587,12 @@ impl Agent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use coocoo_proto::TodoTask;
 
     use super::*;
 
-    fn summary(status: AgentStatus) -> AgentSummary {
+    pub(crate) fn summary(status: AgentStatus) -> AgentSummary {
         AgentSummary {
             pinned_at: None,
             id: "a1".into(),
@@ -468,6 +609,9 @@ mod tests {
             preview: None,
             unread: false,
             context_percent: None,
+            context_tokens: None,
+            fresh_after: None,
+            fresh_undo: None,
             cost_usd: None,
             tokens: None,
             pending_requests: 0,
@@ -478,6 +622,20 @@ mod tests {
             session_file: None,
             diff: None,
             subagents: 0,
+        }
+    }
+
+    fn meta(summary: AgentSummary) -> Meta {
+        Meta {
+            summary,
+            last_output: None,
+            todos: Vec::new(),
+            context_window: None,
+            commands: None,
+            restart: None,
+            past_sessions: Vec::new(),
+            cut: None,
+            handoff: None,
         }
     }
 
@@ -586,7 +744,7 @@ mod tests {
         ] {
             let mut s = summary(before);
             s.pending_requests = 2;
-            let st = State::from_meta(Meta { summary: s, last_output: None, todos: Vec::new(), context_window: None, commands: None, restart: None });
+            let st = State::from_meta(meta(s));
             assert_eq!(st.summary.status, after, "{before:?}");
             assert_eq!(st.summary.error.as_deref(), error, "{before:?}");
             assert_eq!(st.summary.unread, error.is_some(), "{before:?}");
@@ -615,6 +773,83 @@ mod tests {
         let mut busy = idle_in(Some("other"), false);
         busy.begin_prompt();
         assert!(!busy.hibernatable(Duration::ZERO, &none));
+    }
+
+    /// An idle agent with a session that cost `cost` so far.
+    fn with_session(file: &str, cost: f64, tokens: u64) -> State {
+        let mut s = summary(AgentStatus::Idle);
+        s.session_file = Some(file.into());
+        (s.cost_usd, s.tokens, s.context_tokens, s.fresh_after) = (Some(cost), Some(tokens), Some(200_000), Some(1_000));
+        State::new(s, Life::Live)
+    }
+
+    #[test]
+    fn a_fresh_start_needs_a_quiet_agent_with_a_session() {
+        let st = with_session("/s/a.jsonl", 1.0, 10);
+        assert!(!st.fresh_start(ContextMode::Keep, false, 5_000).unwrap());
+        assert!(st.fresh_start(ContextMode::Fresh, false, 0).unwrap());
+        // `auto` waits for `fresh_after`.
+        assert!(!st.fresh_start(ContextMode::Auto, false, 999).unwrap());
+        assert!(st.fresh_start(ContextMode::Auto, false, 1_000).unwrap());
+        // A slash command never starts a task.
+        assert!(!st.fresh_start(ContextMode::Auto, true, 5_000).unwrap());
+        assert!(!st.fresh_start(ContextMode::Fresh, true, 5_000).unwrap());
+
+        // In a turn, with an open dialog or a running subagent: `auto` keeps the context and an
+        // explicit fresh start is refused.
+        let mut in_turn = with_session("/s/a.jsonl", 1.0, 10);
+        in_turn.begin_prompt();
+        let mut asked = with_session("/s/a.jsonl", 1.0, 10);
+        asked.add_request(request("ui1"));
+        let mut delegating = with_session("/s/a.jsonl", 1.0, 10);
+        delegating.subagents.insert("Sub".into());
+        for st in [in_turn, asked, delegating] {
+            assert!(!st.fresh_start(ContextMode::Auto, false, 5_000).unwrap());
+            assert_eq!(st.fresh_start(ContextMode::Fresh, false, 5_000).unwrap_err().code, "conflict");
+        }
+
+        // Nothing to leave: a small context has no `fresh_after`, a new agent no session.
+        let mut small = with_session("/s/a.jsonl", 1.0, 10);
+        small.summary.fresh_after = None;
+        assert!(!small.fresh_start(ContextMode::Auto, false, 5_000).unwrap());
+        let unstarted = State::new(summary(AgentStatus::Hibernated), Life::Hibernated);
+        assert!(!unstarted.fresh_start(ContextMode::Fresh, false, 5_000).unwrap());
+    }
+
+    #[test]
+    fn leaving_a_session_and_going_back_keeps_the_cost_of_both() {
+        let mut st = with_session("/s/old.jsonl", 4.0, 400);
+        st.todos = vec![TodoPhase { name: "P".into(), tasks: vec![TodoTask { content: "a".into(), status: "pending".into() }] }];
+        assert_eq!(st.leave_session(7).as_deref(), Some("/s/old.jsonl"));
+        assert_eq!(st.past_sessions, [PastSession { file: "/s/old.jsonl".into(), cost_usd: 4.0, tokens: 400, ended_at: 7 }]);
+        assert_eq!((st.summary.session_file.as_deref(), st.summary.context_tokens, st.summary.fresh_after), (None, None, None));
+        assert!(st.todos.is_empty() && st.summary.todos.is_none());
+        assert_eq!(st.leave_session(8), None, "no session, nothing to leave");
+
+        // The fresh session ran for 1.5: the total is 5.5.
+        st.cut = Some(Cut { seq: 12, prompt: "next task".into(), previous: "/s/old.jsonl".into() });
+        st.summary.fresh_undo = Some(12);
+        st.handoff = Some("note".into());
+        st.summary.session_file = Some("/s/fresh.jsonl".into());
+        (st.summary.cost_usd, st.summary.tokens) = (Some(5.5), Some(550));
+
+        let cut = st.rejoin_session(9).unwrap();
+        assert_eq!((cut.seq, cut.prompt.as_str()), (12, "next task"));
+        assert_eq!(st.summary.session_file.as_deref(), Some("/s/old.jsonl"));
+        assert_eq!(st.past_sessions, [PastSession { file: "/s/fresh.jsonl".into(), cost_usd: 1.5, tokens: 150, ended_at: 9 }]);
+        // omp reports 4.0 for the old session again: 1.5 + 4.0, as before.
+        assert_eq!(st.past_totals(), (1.5, 150));
+        assert_eq!((st.summary.fresh_undo, st.handoff.as_deref(), st.cut.as_ref()), (None, None, None));
+        assert!(st.rejoin_session(10).is_none(), "taken back once");
+    }
+
+    #[test]
+    fn meta_of_an_older_version_gets_its_context_size_from_the_percentage() {
+        let mut s = summary(AgentStatus::Hibernated);
+        s.context_percent = Some(37.5);
+        let mut m = meta(s);
+        m.context_window = Some(1_000_000);
+        assert_eq!(State::from_meta(m).summary.context_tokens, Some(375_000));
     }
 
     #[test]

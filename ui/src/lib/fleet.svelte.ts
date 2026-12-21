@@ -30,6 +30,7 @@ import { agentState } from './status';
 import { parseError } from './providerError';
 import { clientId, device } from './track';
 import type { Draft, ImageChip } from './ui.svelte';
+import type { PromptContext } from './protocol';
 
 export const key = (host: string, id: string) => `${host}:${id}`;
 
@@ -54,6 +55,8 @@ export interface Outgoing {
   /** What the composer held, for Edit. */
   draft: Draft;
   mode: PromptMode;
+  /** The composer's choice between a fresh session and the agent's context. */
+  context?: PromptContext;
   target: 'transcript' | 'queue';
   /** `sent`: the daemon accepted it; its `user` item (or queue entry) has not arrived yet. */
   state: 'sending' | 'sent' | 'failed';
@@ -439,7 +442,7 @@ export class Fleet {
   // ─── Outbox (optimistic prompts) ────────────────────────────────────────────────────────────
 
   /** Sends a prompt, shown provisionally until omp confirms it; failures stay for Retry/Edit. */
-  sendPrompt(host: string, agentId: string, out: { message: string; images: ImageInput[]; draft: Draft }, mode: PromptMode) {
+  sendPrompt(host: string, agentId: string, out: { message: string; images: ImageInput[]; draft: Draft; context?: PromptContext }, mode: PromptMode) {
     const entry = this.#addOutgoing(key(host, agentId), { ...out, mode, state: 'sending' });
     void this.#deliver(host, agentId, entry);
   }
@@ -480,7 +483,7 @@ export class Fleet {
     const k = key(host, agentId);
     const e = this.outbox[k]?.find((x) => x.id === id);
     if (!e) return;
-    const params = { id: agentId, message: e.message, mode: e.mode, images: e.images.length ? $state.snapshot(e.images) : undefined };
+    const params = { id: agentId, message: e.message, mode: e.mode, images: e.images.length ? $state.snapshot(e.images) : undefined, context: e.context };
     const queue = e.target === 'queue';
     try {
       await this.call('agents.prompt', params, host, 60_000);

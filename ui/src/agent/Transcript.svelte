@@ -41,6 +41,15 @@
     ui.restoreDraft(agentKey, e.draft);
   }
 
+  /** Takes the latest fresh start back: the earlier session continues with the same message. */
+  async function keepContext() {
+    try {
+      fleet.agents[agentKey] = await fleet.call('agents.keepContext', { id: agent.id }, agent.hostId, 60_000);
+    } catch (err) {
+      ui.error('Could not go back to the full context', err);
+    }
+  }
+
   /** The ways out of a failed turn (a rate limit or quota), offered on its error block. */
   const erroractions = $derived(
     agent.status === 'error'
@@ -172,6 +181,8 @@
         projectId={agent.projectId}
         {highlight}
         {erroractions}
+        freshUndo={agent.freshUndo}
+        onkeepcontext={keepContext}
         onsubagent={(item, s) => ui.showSubagent(agentKey, `${item.id}/${s.id}`, { agentId: agent.id, projectId: agent.projectId ?? undefined })}
       />
       {#each pending as e (e.id)}

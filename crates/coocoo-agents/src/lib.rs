@@ -18,6 +18,8 @@ mod board;
 mod branch;
 mod coworkers;
 mod cron;
+mod fresh;
+mod handoff;
 mod image;
 mod long_message;
 mod mapper;
@@ -68,6 +70,13 @@ pub struct AgentsConfig {
     pub extra_args: Vec<String>,
     /// On a restart, how long running agents get to pause before their processes are stopped.
     pub restart_grace_secs: u64,
+    /// From this many tokens in an agent's context on, a new task should start in a fresh omp
+    /// session with a handoff note (`AgentSummary.freshAfter`, `agents.prompt` with `context`).
+    /// `0`: never suggested (an explicit `context: "fresh"` still works).
+    pub fresh_context_tokens: u64,
+    /// How long the agent must have been idle before `context: "auto"` starts fresh: long
+    /// enough that the provider's prompt cache of the old context is gone anyway.
+    pub fresh_context_idle_secs: u64,
 }
 
 impl Default for AgentsConfig {
@@ -79,6 +88,8 @@ impl Default for AgentsConfig {
             default_thinking: None,
             extra_args: Vec::new(),
             restart_grace_secs: 60,
+            fresh_context_tokens: 150_000,
+            fresh_context_idle_secs: 3600,
         }
     }
 }
@@ -142,6 +153,11 @@ impl Agents {
             Some((summary.project_id?, summary.title))
         });
         let omp = process::resolve_omp(config.omp_path.as_deref());
+        for agent in agents.values() {
+            // Also for agents whose `meta.json` an earlier version wrote.
+            let mut st = agent.state.lock();
+            st.summary.fresh_after = fresh::fresh_after(&config, &st);
+        }
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             emitter,
@@ -361,8 +377,9 @@ impl Agents {
         self.emitter.emit(events::AGENT_REQUEST_RESOLVED, &json!({ "agentId": agent_id, "requestId": request_id }));
     }
 
-    /// Append a finished notice/error item. Blocking (file append): call off the async runtime.
-    fn push_item_blocking(&self, agent: &Agent, kind: ItemKind, text: String) {
+    /// Append a finished notice/error item and return its `seq`. Blocking (file append): call
+    /// off the async runtime.
+    fn push_item_blocking(&self, agent: &Agent, kind: ItemKind, text: String) -> u64 {
         let live = agent.state.lock().is_live();
         let item = {
             let mut tl = agent.timeline.lock();
@@ -377,13 +394,16 @@ impl Agents {
             }
             item
         };
+        let seq = item.seq;
         self.emit_item(&agent.id, item);
+        seq
     }
 
-    async fn push_item(&self, agent: &Arc<Agent>, kind: ItemKind, text: String) {
-        let Some(me) = self.me.upgrade() else { return };
+    /// [`Agents::push_item_blocking`] off the runtime; `None` when the daemon is going down.
+    async fn push_item(&self, agent: &Arc<Agent>, kind: ItemKind, text: String) -> Option<u64> {
+        let me = self.me.upgrade()?;
         let agent = agent.clone();
-        let _ = tokio::task::spawn_blocking(move || me.push_item_blocking(&agent, kind, text)).await;
+        tokio::task::spawn_blocking(move || me.push_item_blocking(&agent, kind, text)).await.ok()
     }
 
     /// Start the hibernation sweep unless it runs already (or hibernation is disabled). The

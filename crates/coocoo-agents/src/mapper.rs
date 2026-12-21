@@ -689,6 +689,9 @@ impl Mapper {
                     Some(MessageContent::String(text)) => (text, Vec::new()),
                     None => (String::new(), Vec::new()),
                 };
+                // The first prompt of a fresh session comes back with its handoff note in front;
+                // the chat shows that at the `contextCut` item.
+                let text = crate::handoff::strip(&text).to_owned();
                 if text.is_empty() && images.is_empty() {
                     return;
                 }

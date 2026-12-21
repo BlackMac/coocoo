@@ -197,7 +197,7 @@ fails, nothing hibernates in that round.
 | `agents.list` | `{ projectId? }` | `AgentSummary[]` |
 | `agents.get` | `{ id }` | `AgentDetail` |
 | `agents.create` | `{ projectId?, cwd?, title?, prompt?, images?: ImageInput[], worktree?: bool \| { branch?, base? }, model?, thinking?, parentId? }` | `AgentSummary` — one of `projectId`/`cwd` required; `images` go with the first prompt (alone when there is no `prompt`); `unavailable` while the daemon drains for a restart. Without `branch` the worktree's branch is `coocoo/<words>-<first 4 chars of the agent id>`, the words picked by omp's `smol` model from the given title and the prompt (`omp -p --model @smol`, up to 20 s), e.g. `coocoo/fix-login-timeout-1a2b`; when that fails or answers no name, the words come from the title (given, else the prompt's first line; card agents: the card title), e.g. `coocoo/git-status-push-pr-1a2b`. Either way lowercase ASCII words (ä/ö/ü/ß transliterated), at most 40 chars; `coocoo/<agent id>` without a usable title |
-| `agents.prompt` | `{ id, message, mode?: "auto" \| "steer" \| "aside" \| "followUp", images?: ImageInput[] }` | `{}` — `auto`: prompt when idle, follow-up when running; `steer` interrupts a running turn after its running tool call (the step's remaining tool calls are skipped); `aside` reaches it at the next step without interrupting or skipping anything (no queue chip); idle agents start a turn in every mode; wakes hibernated agents; `unavailable` while the daemon drains for a restart (running agents are asked to pause, see ARCHITECTURE.md). A message over 200 kB (any prompt the daemon sends, also the first one of `agents.create`) is saved in full to `<agent dir>/messages/<ms>.txt`; the agent gets the path with the first and last 4 kB, and a `notice` item says where it went |
+| `agents.prompt` | `{ id, message, mode?: "auto" \| "steer" \| "aside" \| "followUp", images?: ImageInput[], context?: "keep" \| "auto" \| "fresh" }` | `{}` — `context`: whether the prompt starts a new task in a fresh omp session, see “Fresh context” below (default `keep`). `auto`: prompt when idle, follow-up when running; `steer` interrupts a running turn after its running tool call (the step's remaining tool calls are skipped); `aside` reaches it at the next step without interrupting or skipping anything (no queue chip); idle agents start a turn in every mode; wakes hibernated agents; `unavailable` while the daemon drains for a restart (running agents are asked to pause, see ARCHITECTURE.md). A message over 200 kB (any prompt the daemon sends, also the first one of `agents.create`) is saved in full to `<agent dir>/messages/<ms>.txt`; the agent gets the path with the first and last 4 kB, and a `notice` item says where it went |
 | `agents.abort` | `{ id }` | `{}` |
 | `agents.removeQueued` | `{ id, queue: "steering" \| "followUp", message }` | `{ removed }` — withdraws a queued steer or follow-up before the agent gets it; `message` is the entry's text as `AgentDetail.queuedSteering`/`queuedFollowUp` lists it. The first `AgentDetail.queuedLiveSteered` steering entries already reached the running model and cannot be removed. `removed: false` once it was delivered (or the process is gone) |
 | `agents.respond` | `{ id, requestId, response }` | `{}` — see `UiRequest` docs for `response` shapes; for a `secret` request only `{ cancelled: true }` (decline) is accepted, the value goes through `secrets.provide` |
@@ -217,8 +217,51 @@ fails, nothing hibernates in that round.
 | `agents.images` | `{ id }` | `TimelineItem[]` — every item of the agent's timeline that has `images` (user messages and tool calls, incl. the subagent images of `task` calls), oldest first, independent of timeline paging; tool items come without `args`, `output` and `subagents`. The side panel's Images tab |
 | `agents.subagents` | `{ id }` | `TimelineItem[]` — every tool item of the agent's timeline that started subagents, oldest first, independent of timeline paging, without `args` and `output` (with `images`); subagents left running by a process that is gone show as `aborted`. The side panel's Subagents tab, kept current by `agent.timeline` |
 | `agents.hibernate` | `{ id }` | `AgentSummary` — also for agents a persona keeps awake |
+| `agents.keepContext` | `{ id }` | `AgentSummary` — takes the latest fresh start back (`AgentSummary.freshUndo`), see “Fresh context”; `conflict` when there is none |
 | `agents.archive` | `{ id }` | `AgentSummary` (status `stopped`, process gone, read-only) |
 | `agents.delete` | `{ id, removeWorktree?: bool, deleteBranch?: bool }` | `{}` — `deleteBranch` (with `removeWorktree`) also deletes the worktree's branch |
+
+**Fresh context.** A session re-reads its whole context on every request, and after a pause
+writes it into the provider's prompt cache again, although a new task rarely needs the earlier
+conversation. `agents.prompt` with `context: "fresh"` therefore keeps the chat (agent, timeline,
+title, directory, model) and starts a new omp session below it:
+
+- The daemon stops the agent's process, sets its session aside (the file stays, `meta.json`
+  lists it under `pastSessions` with its cost) and adds a `contextCut` timeline item whose
+  `text` is the handoff note. The next start has no `--resume`; the note goes out in front of
+  the prompt, and the `user` item shows the prompt alone.
+- The handoff note is built without a model call from what the daemon has: the chat's tasks
+  (a task starts with the user's message before a `coocoo_task_summary` call of the agent; the
+  last three with the user's latest messages in them and the agent's last answer, cut at 3000
+  characters, up to 20 older ones on one line each), the open todos,
+  the uncommitted changes in the agent's directory (`git.diff`: status, path, line counts) and
+  where the earlier conversation is (`session://<id>` and the file), to be read only for a
+  detail.
+- `context: "fresh"` is `conflict` while the agent is in a turn, has a dialog open or runs
+  subagents. It does nothing (the prompt goes into the session as usual) for a slash command and
+  for an agent that has no session yet. `context: "auto"` starts fresh only when that is
+  possible and `AgentSummary.freshAfter` has passed. Without `context`, nothing is cut: messages
+  from other agents (`coocoo_send`), restart and secret continuations and card prompts stay in
+  the session.
+- `AgentSummary.contextTokens` is the size of the current session's context as of its last
+  turn. `freshAfter` (Unix ms) is set while that is at least `agents.freshContextTokens`
+  (default 150 000; `0` = never): the last activity plus `agents.freshContextIdleSecs` (default
+  3600, long enough that the provider's cache of the old context is gone). The UI shows a chip
+  above the composer while `freshAfter` is set and the agent is between turns (“Fresh start” /
+  “Keep context”, preselected by whether `freshAfter` has passed) and sends the choice as
+  `context`.
+- `AgentSummary.freshUndo` is the `seq` of the `contextCut` item that can still be taken back,
+  until the next prompt to the agent. `agents.keepContext` stops the process (a turn running in
+  the fresh session is cut off), makes the earlier session the agent's session again and sends
+  it the prompt the fresh one started with (its images too, unless the daemon restarted since).
+  The fresh session's file and cost stay counted.
+- `costUsd` and `tokens` of the summary cover all sessions of the agent. omp's title for a
+  fresh session does not rename the agent.
+- Usage log: `context.fresh` (`ms` = idle time before it, `meta.trigger` user/auto/schedule,
+  `meta.tokens` = context size left behind) and `context.keep` (taken back); the Workflows tab
+  counts them as the feature “Fresh context for a new task” and the friction “Fresh context
+  taken back”. The composer records `ui.context` (`meta.pick`, `meta.suggested`: fresh/keep) for
+  every prompt sent while the chip is shown.
 
 ### boards — `coocoo-agents` (one Kanban board per project)
 Stored in `<data_dir>/boards/<project id>.json`; boards that earlier versions kept per agent move to
@@ -281,8 +324,8 @@ run, after which the schedule disables itself.
 | Method | Params | Result |
 |---|---|---|
 | `schedules.list` | `{ projectId? }` | `Schedule[]` (oldest first; all of the host without `projectId`) |
-| `schedules.add` | `{ projectId, name, prompt (≤ 32 KiB), cron? \| at?, timezone? (default: the host's zone), agentId?, worktree?, model?, enabled? (true), byAgentId? }` | `Schedule` — exactly one of `cron`/`at`; `at` must lie in the future; `agentId` must be a non-archived agent of the project (then `worktree`/`model` are dropped); `worktree` needs a git project; `byAgentId`: the agent creating it (`coocoo_schedule_save`), recorded as `addedBy` |
-| `schedules.update` | `{ projectId, scheduleId, name?, prompt?, cron?, at?, timezone?, agentId? ("" = new agent per run), worktree?, model? ("" = default), enabled? }` | `Schedule` — `cron` drops `at` and vice versa; `nextRunAt` is recomputed when the timing or `enabled` changes (re-enabling a one-off run whose time has passed is `invalid_params`) |
+| `schedules.add` | `{ projectId, name, prompt (≤ 32 KiB), cron? \| at?, timezone? (default: the host's zone), agentId?, freshContext?, worktree?, model?, enabled? (true), byAgentId? }` | `Schedule` — exactly one of `cron`/`at`; `at` must lie in the future; `agentId` must be a non-archived agent of the project (then `worktree`/`model` are dropped); `freshContext` (only with `agentId`; default: true with `cron`, false with `at`): every run starts in a fresh session; `worktree` needs a git project; `byAgentId`: the agent creating it (`coocoo_schedule_save`), recorded as `addedBy` |
+| `schedules.update` | `{ projectId, scheduleId, name?, prompt?, cron?, at?, timezone?, agentId? ("" = new agent per run), freshContext?, worktree?, model? ("" = default), enabled? }` | `Schedule` — `cron` drops `at` and vice versa; `nextRunAt` is recomputed when the timing or `enabled` changes (re-enabling a one-off run whose time has passed is `invalid_params`) |
 | `schedules.remove` | `{ projectId, scheduleId }` | `{}` (agents it started stay) |
 | `schedules.run` | `{ projectId, scheduleId }` | `Schedule` — runs it now (also when disabled; `nextRunAt` stays) and returns it with the new `lastRun` |
 | `schedules.preview` | `{ cron, timezone?, count? (5, ≤ 20) }` | `{ next: [Unix ms] }` — the next run times; `invalid_params` with the parse error otherwise |
@@ -293,7 +336,8 @@ moves on to its next time before its run starts, so a run missed while the daemo
 draining for a restart) happens once when it is back, never several times. A new agent's chat
 starts with the notice `Started by the schedule “<name>”`, then the prompt (its usage-log
 `agent.created` has `source: "schedule"`). An existing agent gets the same notice and the prompt
-like `agents.prompt`; if it is `starting`, `running` or `waiting` the run is skipped (never queued),
+like `agents.prompt` (with `freshContext` as `context: "fresh"`, so the runs do not pile up in
+one session); if it is `starting`, `running` or `waiting` the run is skipped (never queued),
 an archived or deleted agent fails it. `lastRun` = `{ at, outcome: "started" | "skipped" | "failed",
 agentId?, agentTitle?, message? (why it was skipped or failed), manual? (by schedules.run) }`; every
 run is also a `schedule.run` usage-log event.
@@ -409,7 +453,8 @@ line: `{ ts, kind, actor: "user" | "agent" | "daemon", device?, clientId?, agent
 It never holds prompt texts, arguments, file contents or paths; `meta` holds ids, counts and names
 (prompt length, image count, a slash command's name, a panel or dialog name, a model). Recorded are:
 - **Actions** with user intent, by the host that executes them, once (nested calls are not
-  recorded again): `agents.create/prompt/abort/respond/setModel/setThinking/markRead/rename/hibernate/archive/delete`,
+  recorded again): `agents.create/prompt/abort/respond/setModel/setThinking/markRead/rename/hibernate/keepContext/archive/delete`
+  (`agents.prompt` with `meta.context` when given),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
   `terminal.open`, `actions.run`, `projects.add/remove`, `hosts.add/remove`, `insights.analyze`.
@@ -421,11 +466,11 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   (`ms`, `meta.stop` completed/aborted/error, `meta.tools`), `request.ask` / `request.answer` /
   `request.cancel` (`ms` = wait, `meta.reason` user/omp/process), `model.change` (`meta.cause`
   user/switch/fallback/respawn), `retry.start`/`retry.end`, `compaction`, `agent.crash`,
-  `agent.hibernate`, `agent.resume`, `command.refused`, `card.add`, `card.move` (`meta.from`/`to`),
-  `card.refined`, `card.delete`.
+  `agent.hibernate`, `agent.resume`, `context.fresh`, `context.keep`, `command.refused`,
+  `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
 - **Client events** (`insights.track`): `ui.route`, `ui.tab`, `ui.panel`, `ui.palette.open|run`,
-  `ui.shortcut`, `ui.dialog.open|submit|cancel`, `ui.slash`, `ui.model.open|pick`, `ui.leave`,
-  `ui.return`, `ui.example`.
+  `ui.shortcut`, `ui.dialog.open|submit|cancel`, `ui.slash`, `ui.model.open|pick`, `ui.context`,
+  `ui.leave`, `ui.return`, `ui.example`.
 
 Workflow data from before a host's log began is reconstructed (marked `reconstructed`) from agent
 timelines, cards and omp's statistics. The agent ledger `<data_dir>/insights/ledger.jsonl` keeps
@@ -503,7 +548,7 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   `kanban_list`, `kanban_add` (suggestions go to the inbox, work the user asked for to todo; also problems with the task or environment in unattended runs; `topic` for recurring cards, see `boards.cardAdd`), `kanban_edit` (title and/or body of a card), `kanban_move`, `kanban_delete` (inbox cards only), `kanban_done`, `kanban_refine` (attach a refinement with mocks, see `boards.refinementSave`) for the board of the agent's project, `kanban_importers`, `kanban_importer_save` (create/change a script or feed importer; runs it once and reports the result), `kanban_importer_delete` for its inbox importers (agents cannot create or change `command` importers),
   `coocoo_schedules`, `coocoo_schedule_save` (create/change a scheduled run of the agent's project: `cron` or `at` as an ISO 8601 date-time, read in `timezone` without an offset; `agentId: "self"` targets the agent itself) and `coocoo_schedule_delete`, and
   `coocoo_secret_request` (ask the user for a secret without seeing it, see `secrets`);
-- passes `--append-system-prompt` telling the agent it runs in Coocoo, to call `coocoo_task_summary` first whenever it starts a new task, and to get secrets only through `coocoo_secret_request` and never print or re-encode them; when other agents (not archived) work in the same working copy (the same directory, or within one project's checkout one inside the other; worktrees are separate), it also lists them (title, id, status, task; at most 10) with the rules for shared work (don't revert, stash, reset or reformat their changes, commit only your own, don't switch the branch, coordinate with `coocoo_send`). Agents already in that working copy are told when a new one is created: as an `aside` while in a turn, else at the start of their next turn (never woken for it); a process that starts gets the current list instead;
+- passes `--append-system-prompt` telling the agent it runs in Coocoo, to call `coocoo_task_summary` first whenever it starts a new task, to get secrets only through `coocoo_secret_request` and never print or re-encode them, and to note what later work needs to know about the project (build, test, deploy, conventions, the user's preferences) briefly in `AGENTS.md` in the project root, which omp loads into every session, since a later task may start in a fresh session (“Fresh context”); when other agents (not archived) work in the same working copy (the same directory, or within one project's checkout one inside the other; worktrees are separate), it also lists them (title, id, status, task; at most 10) with the rules for shared work (don't revert, stash, reset or reformat their changes, commit only your own, don't switch the branch, coordinate with `coocoo_send`). Agents already in that working copy are told when a new one is created: as an `aside` while in a turn, else at the start of their next turn (never woken for it); a process that starts gets the current list instead;
 - enables `set_ask_dialog` and surfaces omp `extension_ui_request`s as `UiRequest`s. omp ≥ 19's `ask` tool sends `method: "form"` with the agent's HTML `<form>` (`payload.html`); clients render it from an allowlist (no scripts, styles or event handlers), add the "Other" answer omp promises for radio and checkbox groups, and answer with `{ data }` by control name (string, number for `type=number`, string array for checkbox groups and multi-selects; unchecked radios and lone checkboxes omitted) or `{ cancelled: true }`;
 - starts every process of a project with its secrets in the env and omp's secret obfuscation on;
 - hibernates idle agents (process exit, session kept) and resumes them with `--resume <sessionFile>`.

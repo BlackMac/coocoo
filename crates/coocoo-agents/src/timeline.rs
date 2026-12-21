@@ -230,7 +230,7 @@ pub(crate) fn with_subagents(path: &Path, tail: Vec<TimelineItem>, live: bool) -
 }
 
 /// The stored items overlaid with the in-memory tail, oldest first.
-fn whole(path: &Path, tail: Vec<TimelineItem>) -> impl Iterator<Item = TimelineItem> {
+pub(crate) fn whole(path: &Path, tail: Vec<TimelineItem>) -> impl Iterator<Item = TimelineItem> {
     let mut items = read_all(path);
     for item in tail {
         items.insert(item.seq, item);

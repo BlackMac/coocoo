@@ -25,6 +25,8 @@
     projectId,
     highlight,
     erroractions,
+    freshUndo,
+    onkeepcontext,
   }: {
     items: TimelineItem[];
     onsubagent?: (item: TimelineItem, s: Subagent) => void;
@@ -33,7 +35,12 @@
     projectId?: string;
     highlight?: string;
     erroractions?: { model: () => void; retry: () => void };
+    /** `seq` of the `contextCut` item whose fresh start can still be taken back. */
+    freshUndo?: number;
+    onkeepcontext?: () => void;
   } = $props();
+  /** `contextCut` items whose handoff note is unfolded. */
+  let notes = $state<Record<string, boolean>>({});
   const isRefinement = (it: TimelineItem) => it.tool?.name === 'kanban_refine' && it.tool.status === 'ok';
   const onimage = $derived(host && agentId ? (name: string) => ui.showImages(key(host, agentId), name, { agentId, projectId }) : undefined);
 
@@ -82,6 +89,18 @@
     <ThinkingItem item={b.item} />
   {:else if b.item.kind === 'notice'}
     <div class="notice"><span>{b.item.text}</span></div>
+  {:else if b.item.kind === 'contextCut'}
+    {@const item = b.item}
+    <div class="cut">
+      <div class="notice">
+        <span>New task, fresh context</span>
+        <button class="btn ghost sm" aria-expanded={!!notes[item.id]} onclick={() => (notes[item.id] = !notes[item.id])}>{notes[item.id] ? 'Hide handoff' : 'Show handoff'}</button>
+        {#if onkeepcontext && freshUndo === item.seq}
+          <button class="btn sm" onclick={onkeepcontext} title="Sets the fresh session aside and sends your message to the earlier conversation instead">Continue with full context</button>
+        {/if}
+      </div>
+      {#if notes[item.id]}<pre class="command mono note">{item.text}</pre>{/if}
+    </div>
   {:else}
     <pre class="command mono">{b.item.text}</pre>
   {/if}
@@ -136,6 +155,24 @@
     content: '';
     flex: 1;
     border-top: 1px solid var(--border);
+  }
+  .cut {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .cut .notice {
+    flex-wrap: wrap;
+    color: var(--text-2);
+  }
+  .cut .btn {
+    flex: none;
+    height: 22px;
+    font-size: var(--fs-xs);
+  }
+  .cut .note {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .command {
     margin: 0;

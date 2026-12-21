@@ -3,12 +3,13 @@
   import { fleet, key, type Outgoing } from '../lib/fleet.svelte';
   import { ui, type Draft } from '../lib/ui.svelte';
   import { track } from '../lib/track';
-  import type { AgentDetail, AgentSummary, ImageInput, ModelInfo } from '../lib/protocol';
+  import type { AgentDetail, AgentSummary, ImageInput, ModelInfo, PromptContext } from '../lib/protocol';
+  import { now } from '../lib/clock.svelte';
   import { ArrowUp, File as FileIcon, MousePointerClick, Paperclip, Square, X } from '../lib/icons';
   import { slashMenu } from '../lib/slash';
   import UsageMeter from './UsageMeter.svelte';
   import { readImage, type PickedImage } from '../lib/images';
-  import { bytes } from '../lib/format';
+  import { ago, bytes, compact } from '../lib/format';
   import { droppedFiles, hasFiles, uploadFile } from '../lib/upload';
   import ModelPicker from '../components/ModelPicker.svelte';
   import SlashMenu from './SlashMenu.svelte';
@@ -31,6 +32,15 @@
   let removing = $state<Record<string, boolean>>({});
   /** Mid-turn prompts sent from here that the agent's queue does not show yet. */
   const outgoing = $derived((fleet.outbox[k] ?? []).filter((e) => e.target === 'queue'));
+
+  // ─── Fresh context: between turns, once the session's context is large, the next message can
+  // start a new task in a fresh session (the daemon sets `freshAfter` from its thresholds) ──────
+  /** The user's choice for the next message; unset follows the suggestion. */
+  let contextPick = $state<PromptContext | null>(null);
+  const offerFresh = $derived(!running && !readonly && a.freshAfter != null && !!a.sessionFile);
+  /** Idle long enough that the provider's cache of the old context is gone. */
+  const suggestFresh = $derived(offerFresh && now.value >= (a.freshAfter ?? Infinity));
+  const context = $derived<PromptContext>((contextPick ?? (suggestFresh ? 'fresh' : 'keep')) === 'fresh' ? 'fresh' : 'keep');
 
   let mode = $state<'steer' | 'followUp'>('steer');
   let dragOver = $state(false);
@@ -174,7 +184,11 @@
       elements: $state.snapshot(draft.elements),
       files: [],
     };
-    fleet.sendPrompt(a.hostId, a.id, { message, images: built.images, draft: restore }, running ? mode : 'auto');
+    // A slash command never starts a task.
+    const choice = offerFresh && !message.startsWith('/') ? context : undefined;
+    if (choice) track('context', { agentId: a.id, projectId: a.projectId ?? undefined, meta: { pick: choice, suggested: suggestFresh ? 'fresh' : 'keep' } });
+    fleet.sendPrompt(a.hostId, a.id, { message, images: built.images, draft: restore, context: choice }, running ? mode : 'auto');
+    contextPick = null;
     draft.text = '';
     draft.images = [];
     draft.elements = [];
@@ -335,6 +349,21 @@
           </div>
         {/if}
       {/each}
+    </div>
+  {/if}
+  {#if offerFresh}
+    <div class="ctx">
+      <span class="ctx-s ellipsis" title="The agent's session re-reads its whole context on every request. A new task rarely needs it: a fresh session starts with a short handoff note, and the earlier conversation stays readable.">
+        {`Context ${compact(a.contextTokens)} · idle ${ago(a.lastActivityAt, now.value)}`}
+      </span>
+      <div class="seg" role="radiogroup" aria-label="Context for the next message">
+        <button role="radio" aria-checked={context === 'fresh'} class:on={context === 'fresh'} onclick={() => (contextPick = 'fresh')} title="New task: a fresh session with a handoff note. You can go back after the first answer."
+          >Fresh start</button
+        >
+        <button role="radio" aria-checked={context === 'keep'} class:on={context === 'keep'} onclick={() => (contextPick = 'keep')} title="Follow-up: the message goes into the whole conversation so far"
+          >Keep context</button
+        >
+      </div>
     </div>
   {/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -500,6 +529,22 @@
     font-size: var(--fs-xs);
     font-weight: 600;
     line-height: 19px;
+  }
+  .ctx {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+    padding: 0 4px 0 6px;
+    color: var(--text-3);
+    font-size: var(--fs-xs);
+  }
+  .ctx-s {
+    min-width: 0;
+  }
+  .ctx .seg {
+    flex: none;
   }
   .composer {
     position: relative;

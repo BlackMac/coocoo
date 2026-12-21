@@ -146,6 +146,10 @@
   let cron = $state(seed.cron);
   let timezone = $state(existing?.timezone ?? browserZone);
   let target = $state(existing?.agentId ?? '');
+  /** For an existing agent: every run in a fresh session. Unset follows the default (on for
+   *  recurring runs, each of which is a task of its own). */
+  let freshPick = $state<boolean | undefined>(existing?.agentId ? (existing.freshContext ?? false) : undefined);
+  const freshContext = $derived(freshPick ?? preset !== 'once');
   let worktree = $state(existing?.worktree ?? false);
   let model = $state(existing?.model ?? '');
   let enabled = $state(existing?.enabled ?? true);
@@ -243,7 +247,7 @@
     }
     const timing = !timingChanged ? {} : preset === 'once' ? { at: atMs } : { cron: cronExpr, timezone: zone };
     const agent = target
-      ? { agentId: target }
+      ? { agentId: target, freshContext }
       : { agentId: existing ? '' : undefined, worktree: isGit && worktree, model: model || (existing ? '' : undefined) };
     busy = true;
     try {
@@ -378,6 +382,17 @@
           Runs only while the host's daemon is running; a missed run happens once when it starts again.
         </span>
       </label>
+      {#if target}
+        <label class="switch">
+          <input type="checkbox" checked={freshContext} onchange={(e) => (freshPick = e.currentTarget.checked)} />
+          <span>Start each run with a fresh context</span>
+        </label>
+        <span class="hint">
+          {freshContext
+            ? "A run starts in a new session with a short handoff note instead of re-reading the agent's whole conversation."
+            : "A run adds to the agent's conversation, which grows (and costs more) with every run."}
+        </span>
+      {/if}
       {#if !target}
         <div class="wt">
           {#if isGit}

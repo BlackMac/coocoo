@@ -789,6 +789,7 @@ fn request_timeout(method: &str) -> Duration {
         "agents.delete",
         "agents.archive",
         "agents.hibernate",
+        "agents.keepContext",
         "agents.models",
         "agents.prompt",
         "agents.image",

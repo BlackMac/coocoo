@@ -326,6 +326,14 @@ export interface AgentSummary {
   preview?: string;
   unread: boolean;
   contextPercent?: number;
+  /** Tokens in the context of the current omp session, as of its last turn. */
+  contextTokens?: number;
+  /** Set while the context is large enough that a new task should start in a fresh session: the
+   *  time (Unix ms) from which `agents.prompt` with `context: "auto"` does so. */
+  freshAfter?: number;
+  /** `seq` of the `contextCut` item whose fresh start `agents.keepContext` can still take back. */
+  freshUndo?: number;
+  /** All omp sessions of the agent together. */
   costUsd?: number;
   tokens?: number;
   pendingRequests: number;
@@ -353,7 +361,9 @@ export interface ImageInput {
 }
 
 /** `command`: output of a slash command omp ran itself (plain text). */
-export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool' | 'notice' | 'error' | 'command';
+/** `contextCut`: from here on the agent works in a fresh omp session; `text` is the handoff note
+ *  that session started with. */
+export type ItemKind = 'user' | 'assistant' | 'thinking' | 'tool' | 'notice' | 'error' | 'command' | 'contextCut';
 
 /** One entry of omp's slash-command catalog. */
 export interface SlashCommand {
@@ -601,6 +611,9 @@ export interface Schedule {
   agentTitle?: string;
   /** New agents get their own git worktree (only without agentId). Omitted when false. */
   worktree?: boolean;
+  /** With agentId: every run starts in a fresh omp session with a handoff note instead of
+   *  adding to the agent's context. Omitted when false. */
+  freshContext?: boolean;
   /** Model (`provider/id`) for new agents; absent = default. */
   model?: string;
   enabled: boolean;
@@ -612,6 +625,9 @@ export interface Schedule {
   /** The agent that created it via its `coocoo_schedule_save` tool. */
   addedBy?: { id: string; title: string };
 }
+
+/** Whether a prompt starts a new task in a fresh omp session (`agents.prompt`). */
+export type PromptContext = 'keep' | 'auto' | 'fresh';
 
 export interface AgentDetail {
   summary: AgentSummary;
@@ -1348,7 +1364,16 @@ export interface Methods {
     },
     AgentSummary,
   ];
-  'agents.prompt': [{ id: string; message: string; mode?: 'auto' | 'steer' | 'aside' | 'followUp'; images?: ImageInput[] }, Ok];
+  /** `context`: `fresh` starts a new task in a fresh omp session with a handoff note (refused
+   *  while the agent is in a turn), `auto` does so once `AgentSummary.freshAfter` has passed,
+   *  `keep` (default) goes on in the agent's session. */
+  'agents.prompt': [
+    { id: string; message: string; mode?: 'auto' | 'steer' | 'aside' | 'followUp'; images?: ImageInput[]; context?: PromptContext },
+    Ok,
+  ];
+  /** Takes the latest fresh start back (`AgentSummary.freshUndo`): the earlier session continues
+   *  and gets the prompt the fresh one started with. */
+  'agents.keepContext': [{ id: string }, AgentSummary];
   'agents.abort': [{ id: string }, Ok];
   /** `removed: false` when the message was delivered meanwhile. */
   'agents.removeQueued': [{ id: string; queue: 'steering' | 'followUp'; message: string }, { removed: boolean }];
@@ -1404,12 +1429,12 @@ export interface Methods {
   'schedules.list': [{ projectId?: string }, Schedule[]];
   /** Exactly one of `cron`/`at`; `at` must lie in the future; `timezone` defaults to the host's zone. */
   'schedules.add': [
-    { projectId: string; name: string; prompt: string; cron?: string; at?: number; timezone?: string; agentId?: string; worktree?: boolean; model?: string; enabled?: boolean },
+    { projectId: string; name: string; prompt: string; cron?: string; at?: number; timezone?: string; agentId?: string; freshContext?: boolean; worktree?: boolean; model?: string; enabled?: boolean },
     Schedule,
   ];
   /** Giving `cron` drops `at` and vice versa; `agentId: ""` = new agent per run, `model: ""` = default. */
   'schedules.update': [
-    { projectId: string; scheduleId: string; name?: string; prompt?: string; cron?: string; at?: number; timezone?: string; agentId?: string; worktree?: boolean; model?: string; enabled?: boolean },
+    { projectId: string; scheduleId: string; name?: string; prompt?: string; cron?: string; at?: number; timezone?: string; agentId?: string; freshContext?: boolean; worktree?: boolean; model?: string; enabled?: boolean },
     Schedule,
   ];
   'schedules.remove': [{ projectId: string; scheduleId: string }, Ok];

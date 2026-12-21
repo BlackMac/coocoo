@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::process::{call, client_error};
-use crate::state::{Agent, Delivery, Life, PendingPrompt, State};
+use crate::state::{Agent, ContextMode, Delivery, Life, PendingPrompt, State};
 use crate::timeline;
 use crate::{Agents, branch, transcript, usage, write_meta};
 
@@ -118,6 +118,12 @@ struct PromptParams {
     mode: Option<String>,
     #[serde(default)]
     images: Vec<ImageInput>,
+    /// `keep` (default), `auto` or `fresh`: whether the prompt starts a new task in a fresh omp
+    /// session ([`crate::fresh`]).
+    context: Option<String>,
+    /// Who asked for a fresh context (`schedule`; usage log only, not a request parameter).
+    #[serde(skip)]
+    trigger: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -326,6 +332,10 @@ impl Agents {
                 self.hibernate(&agent, "Hibernated".to_owned()).await?;
                 ok(agent.summary())
             }
+            "agents.keepContext" => {
+                let IdParams { id } = params(p)?;
+                ok(self.keep_context(&id).await?)
+            }
             "agents.archive" => {
                 let IdParams { id } = params(p)?;
                 let agent = self.get(&id)?;
@@ -464,6 +474,9 @@ impl Agents {
             preview: None,
             unread: false,
             context_percent: None,
+            context_tokens: None,
+            fresh_after: None,
+            fresh_undo: None,
             cost_usd: None,
             tokens: None,
             pending_requests: 0,
@@ -525,6 +538,12 @@ impl Agents {
             Some("aside") => Delivery::Aside,
             Some(other) => return Err(ApiError::invalid(format!("unknown mode `{other}`"))),
         };
+        let context = match p.context.as_deref() {
+            None | Some("keep") => ContextMode::Keep,
+            Some("auto") => ContextMode::Auto,
+            Some("fresh") => ContextMode::Fresh,
+            Some(other) => return Err(ApiError::invalid(format!("unknown context `{other}`"))),
+        };
         let agent = self.get(&p.id)?;
         self.refuse_while_draining()?;
         // A builtin that makes no sense through Coocoo: explain it in the chat, wake nothing.
@@ -537,30 +556,61 @@ impl Agents {
             self.record_agent(&agent, "command.refused", |event| event.meta("command", slash_name(&p.message)));
             return Ok(json!({}));
         }
+        let images: Option<Vec<ImageContent>> = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
+        let slash = p.message.trim_start().starts_with('/');
         {
-            let mut st = agent.state.lock();
-            if st.life == Life::Stopped {
-                return Err(ApiError::conflict("the agent is archived"));
+            // Prompts are accepted one at a time, so none lands between two sessions.
+            let _gate = agent.prompt_gate.lock().await;
+            let fresh = {
+                let mut st = agent.state.lock();
+                if st.life == Life::Stopped {
+                    return Err(ApiError::conflict("the agent is archived"));
+                }
+                let fresh = st.fresh_start(context, slash, now_ms())?;
+                if !fresh {
+                    // Going on in the fresh session settles it: no way back from here.
+                    if st.cut.take().is_some() {
+                        st.cut_images = None;
+                        st.summary.fresh_undo = None;
+                    }
+                    st.begin_prompt();
+                }
+                fresh
+            };
+            if fresh {
+                let trigger = p.trigger.unwrap_or(if context == ContextMode::Auto { "auto" } else { "user" });
+                self.start_fresh(&agent, &p.message, images.clone(), trigger).await?;
+                agent.state.lock().begin_prompt();
             }
-            st.begin_prompt();
         }
-        self.changed(&agent);
-        let client = match self.ensure_live(&agent).await {
+        self.deliver(&agent, PendingPrompt { message: p.message, images, delivery }).await?;
+        Ok(json!({}))
+    }
+
+    /// Send a prompt whose `outstanding` slot is reserved (`State::begin_prompt`), starting the
+    /// agent's process first when it has none.
+    pub(crate) async fn deliver(self: &Arc<Self>, agent: &Arc<Agent>, prompt: PendingPrompt) -> ApiResult<()> {
+        self.changed(agent);
+        let client = match self.ensure_live(agent).await {
             Ok(client) => client,
             Err(err) => {
                 agent.state.lock().cancel_prompt();
-                self.changed(&agent);
+                self.changed(agent);
                 return Err(err);
             }
         };
-        let images = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
-        self.send_prompt(&agent, client, PendingPrompt { message: p.message, images, delivery }).await?;
-        Ok(json!({}))
+        self.send_prompt(agent, client, prompt).await
     }
 
     /// Prompt (or queue a follow-up for) agent `id` with plain text.
     pub(crate) async fn prompt_text(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new() }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, trigger: None }).await
+    }
+
+    /// Prompt agent `id` for a scheduled run; with `fresh` in a fresh omp session.
+    pub(crate) async fn prompt_scheduled(self: &Arc<Self>, id: &str, message: String, fresh: bool) -> ApiResult<Value> {
+        let context = fresh.then(|| "fresh".to_owned());
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, trigger: Some("schedule") }).await
     }
 
     /// During a restart's drain no new turn may start ([`Agents::drain`]).
@@ -765,15 +815,26 @@ impl Agents {
 
     async fn subagent_timeline(&self, p: SubagentTimelineParams) -> ApiResult<Value> {
         let agent = self.get(&p.id)?;
-        let (parent, project_id) = {
+        // The agent's session, and the ones it left for a fresh context: their subagents are
+        // still in the timeline.
+        let (parents, project_id) = {
             let st = agent.state.lock();
-            (st.summary.session_file.clone(), st.summary.project_id.clone())
+            let parents: Vec<String> = st.summary.session_file.iter().chain(st.past_sessions.iter().rev().map(|s| &s.file)).cloned().collect();
+            (parents, st.summary.project_id.clone())
         };
-        let parent = parent.ok_or_else(|| ApiError::not_found(format_args!("session of agent {}", p.id)))?;
+        if parents.is_empty() {
+            return Err(ApiError::not_found(format_args!("session of agent {}", p.id)));
+        }
         // omp's session files hold tool output unmasked.
         let redactor = self.project_redactor(project_id.as_deref());
         let page = tokio::task::spawn_blocking(move || {
-            let file = transcript::resolve(std::path::Path::new(&parent), std::path::Path::new(&p.session_file))?;
+            let requested = std::path::Path::new(&p.session_file);
+            let mut resolved = parents.iter().map(|parent| transcript::resolve(std::path::Path::new(parent), requested));
+            let first = resolved.next().expect("not empty");
+            let file = match first {
+                Ok(file) => file,
+                Err(err) => resolved.find_map(Result::ok).ok_or(err)?,
+            };
             let mut page = transcript::read(&file, p.live)?;
             for item in &mut page.items {
                 redactor.redact_item(item);

@@ -17,7 +17,7 @@ use coocoo_proto::{
     TodoTask, UiRequest, events,
 };
 use omp_rpc::{
-    Client, ClientOptions, Command, Event, GetSessionStatsCommand, GetStateCommand, ImageContent, PromptAck, SessionState,
+    Client, ClientOptions, Command, ContextUsage, Event, GetSessionStatsCommand, GetStateCommand, ImageContent, PromptAck, SessionState,
     SessionStats, SetAskDialogCommand, SetSubagentSubscriptionCommand, SubagentSubscriptionLevel,
 };
 use serde::Serialize;
@@ -280,8 +280,7 @@ fn apply_session_state(st: &mut State, state: SessionState) -> Option<(String, S
         st.summary.session_file = Some(file);
     }
     if let Some(usage) = state.context_usage {
-        st.summary.context_percent = Some(usage.percent as f32);
-        st.context_window = u64::try_from(usage.context_window).ok();
+        apply_context(st, usage);
     }
     st.queued_steering = state.queued_messages.steering;
     st.queued_follow_up = state.queued_messages.follow_up;
@@ -302,12 +301,20 @@ fn apply_session_state(st: &mut State, state: SessionState) -> Option<(String, S
     model_change
 }
 
+fn apply_context(st: &mut State, usage: ContextUsage) {
+    st.summary.context_percent = Some(usage.percent as f32);
+    st.summary.context_tokens = u64::try_from(usage.tokens).ok();
+    st.context_window = u64::try_from(usage.context_window).ok();
+}
+
+/// Fold `get_session_stats` in: the summary counts this session on top of the ones the agent
+/// left for a fresh one.
 fn apply_stats(st: &mut State, stats: SessionStats) {
-    st.summary.cost_usd = Some(stats.cost);
-    st.summary.tokens = u64::try_from(stats.tokens.total).ok();
+    let (past_cost, past_tokens) = st.past_totals();
+    st.summary.cost_usd = Some(past_cost + stats.cost);
+    st.summary.tokens = u64::try_from(stats.tokens.total).ok().map(|tokens| past_tokens + tokens);
     if let Some(usage) = stats.context_usage {
-        st.summary.context_percent = Some(usage.percent as f32);
-        st.context_window = u64::try_from(usage.context_window).ok();
+        apply_context(st, usage);
     }
     if st.summary.session_file.is_none() {
         st.summary.session_file = stats.session_file;
@@ -398,6 +405,7 @@ impl Agents {
         };
 
         let client = Arc::new(spawned.client);
+        self.name_fresh_session(agent, &client, resume).await;
         let (generation, pending, model_change) = {
             let mut st = agent.state.lock();
             st.generation += 1;
@@ -466,6 +474,10 @@ impl Agents {
     /// A slash command omp runs itself (`/context`) never reaches the transcript as a user
     /// message, so it is echoed here; its seq is reserved before sending so the echo sorts before
     /// the `command_output` that arrives ahead of the response.
+    ///
+    /// The first prompt of a fresh session carries the handoff note in front
+    /// ([`crate::handoff`]); the note stays for the next prompt when this one does not reach the
+    /// agent.
     pub(crate) async fn send_prompt(&self, agent: &Arc<Agent>, client: Arc<Client>, prompt: PendingPrompt) -> ApiResult<()> {
         let slash = prompt.message.trim_start().starts_with('/').then(|| (agent.timeline.lock().alloc(), prompt.message.trim().to_owned()));
         let message = match self.shorten_long_message(agent, prompt.message).await {
@@ -476,8 +488,18 @@ impl Agents {
                 return Err(err);
             }
         };
+        let note = if slash.is_none() { agent.state.lock().handoff.take() } else { None };
+        let message = match &note {
+            Some(note) => crate::handoff::wrap(note, &message),
+            None => message,
+        };
         let command = Prompt { message, images: prompt.images, delivery: prompt.delivery };
         let result = call(client, command).await;
+        if let Some(note) = note
+            && !matches!(&result, Ok(ack) if ack.agent_invoked != Some(false))
+        {
+            agent.state.lock().handoff.get_or_insert(note);
+        }
         match &result {
             Ok(ack) if ack.agent_invoked == Some(false) => {
                 agent.state.lock().cancel_prompt();
@@ -612,6 +634,7 @@ impl Agents {
                     if let Some(stats) = stats {
                         apply_stats(&mut st, stats);
                     }
+                    st.summary.fresh_after = self.fresh_after(&st);
                     st.sync();
                     (change, fallback)
                 };
@@ -973,8 +996,11 @@ impl Sink for LiveSink<'_> {
             }
             Effect::Title(title) => {
                 if self.update(|st| {
-                    let changed = st.summary.title != title;
-                    st.summary.title = title;
+                    // A fresh session of the same chat does not rename the agent.
+                    let changed = st.past_sessions.is_empty() && st.summary.title != title;
+                    if changed {
+                        st.summary.title = title;
+                    }
                     changed
                 }) {
                     agents.changed(agent);

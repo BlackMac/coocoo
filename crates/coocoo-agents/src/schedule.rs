@@ -45,6 +45,8 @@ struct AddParams {
     at: Option<i64>,
     timezone: Option<String>,
     agent_id: Option<String>,
+    /// With `agent_id`; default: on for a recurring schedule.
+    fresh_context: Option<bool>,
     #[serde(default)]
     worktree: bool,
     model: Option<String>,
@@ -65,6 +67,7 @@ struct UpdateParams {
     timezone: Option<String>,
     /// `""`: a new agent per run.
     agent_id: Option<String>,
+    fresh_context: Option<bool>,
     worktree: Option<bool>,
     /// `""`: the default model.
     model: Option<String>,
@@ -252,6 +255,8 @@ impl Agents {
             let s = a.summary();
             AgentRef { id: s.id, title: s.title }
         });
+        // Every run of a recurring schedule is a task of its own.
+        let fresh_context = target.is_some() && p.fresh_context.unwrap_or(cron.is_some());
         let mut schedule = Schedule {
             id: new_id(),
             project_id: p.project_id.clone(),
@@ -261,6 +266,7 @@ impl Agents {
             at,
             timezone,
             worktree: target.is_none() && p.worktree,
+            fresh_context,
             model: if target.is_none() { p.model.filter(non_empty) } else { None },
             agent_id: target.as_ref().map(|t| t.id.clone()),
             agent_title: target.map(|t| t.title),
@@ -325,8 +331,13 @@ impl Agents {
             if let Some(model) = &p.model {
                 s.model = Some(model.trim().to_owned()).filter(non_empty);
             }
+            if let Some(fresh) = p.fresh_context {
+                s.fresh_context = fresh;
+            }
             if s.agent_id.is_some() {
                 (s.worktree, s.model) = (false, None);
+            } else {
+                s.fresh_context = false;
             }
             if s.worktree && project.git.is_none() {
                 return Err(ApiError::invalid(format!("“{}” is not a git repository, so runs cannot get their own worktree", project.name)));
@@ -490,7 +501,7 @@ impl Agents {
             return failed(run, err.message);
         }
         self.push_item(&agent, ItemKind::Notice, notice).await;
-        match self.prompt_text(agent_id, s.prompt.clone()).await {
+        match self.prompt_scheduled(agent_id, s.prompt.clone(), s.fresh_context).await {
             Ok(_) => run,
             Err(err) => failed(run, err.message),
         }
@@ -513,6 +524,7 @@ mod tests {
             agent_id: None,
             agent_title: None,
             worktree: false,
+            fresh_context: false,
             model: None,
             enabled,
             next_run_at: None,

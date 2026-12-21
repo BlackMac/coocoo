@@ -582,6 +582,19 @@ pub struct AgentSummary {
     pub unread: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_percent: Option<f32>,
+    /// Tokens in the context of the current omp session, as of its last turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// Set while the context is large enough that a new task should start in a fresh session
+    /// (`agents.freshContextTokens`): the time (Unix ms) from which `agents.prompt` with
+    /// `context: "auto"` does so (`agents.freshContextIdleSecs` after the last activity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_after: Option<i64>,
+    /// `seq` of the `contextCut` timeline item whose fresh start `agents.keepContext` can still
+    /// take back (until the next prompt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_undo: Option<u64>,
+    /// All omp sessions of the agent together (`agents.prompt` with a fresh context starts a new one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -631,6 +644,9 @@ pub enum ItemKind {
     Error,
     /// Output of a slash command omp ran itself (`/context`, `/todo`…), plain text.
     Command,
+    /// From here on the agent works in a fresh omp session (`agents.prompt` with a fresh
+    /// context); `text` is the handoff note the new session started with.
+    ContextCut,
 }
 
 /// One entry of omp's slash-command catalog (`agents.commands`).
@@ -1063,6 +1079,10 @@ pub struct Schedule {
     /// New agents get their own git worktree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worktree: bool,
+    /// With `agent_id`: every run starts in a fresh omp session with a handoff note
+    /// (`agents.prompt` with `context: "fresh"`) instead of adding to the agent's context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh_context: bool,
     /// Model (`provider/id`) of new agents; `None`: the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

@@ -30,6 +30,7 @@ const ACTIONS: &[&str] = &[
     "agents.rename",
     "agents.pin",
     "agents.hibernate",
+    "agents.keepContext",
     "agents.archive",
     "agents.delete",
     "boards.cardAdd",
@@ -130,6 +131,9 @@ impl Action {
             "agents.prompt" => {
                 let message = p.get("message").and_then(Value::as_str).unwrap_or("");
                 meta.insert("mode".into(), s("mode").unwrap_or_else(|| "auto".into()).into());
+                if let Some(context) = s("context") {
+                    meta.insert("context".into(), context.into());
+                }
                 meta.insert("chars".into(), message.chars().count().into());
                 meta.insert("images".into(), p.get("images").and_then(Value::as_array).map_or(0, Vec::len).into());
                 if let Some(name) = slash_name(message) {

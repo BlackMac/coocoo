@@ -91,7 +91,7 @@ const SHAPES: [(&str, &str, &str); 6] = [
     ("other", "Other", "Everything else."),
 ];
 
-const FEATURES: [(&str, &str); 19] = [
+const FEATURES: [(&str, &str); 20] = [
     ("board", "Kanban board"),
     ("changes", "Changes panel"),
     ("browser", "Browser panel"),
@@ -111,9 +111,10 @@ const FEATURES: [(&str, &str); 19] = [
     ("analyze", "Analyze patterns"),
     ("schedules", "Scheduled runs"),
     ("secrets", "Agent secrets"),
+    ("freshContext", "Fresh context for a new task"),
 ];
 
-const FRICTION: [(&str, &str); 10] = [
+const FRICTION: [(&str, &str); 11] = [
     ("askInterrupted", "Re-asked questions (ask interrupted)"),
     ("longWait", "Long needs-you wait (> 15 min)"),
     ("aborts", "Aborted turns"),
@@ -123,6 +124,7 @@ const FRICTION: [(&str, &str); 10] = [
     ("modelSwitch", "Model switched mid-session"),
     ("refusedSlash", "Refused slash command"),
     ("dialogCancel", "Cancelled dialogs"),
+    ("keepContext", "Fresh context taken back"),
     ("flagged", "Flagged prompts (frustration)"),
 ];
 
@@ -823,6 +825,7 @@ impl<'a> Ctx<'a> {
             "model.change" if meta_str(e, "cause") != Some("respawn") && self.after_first_prompt(e) => "modelSwitch",
             "command.refused" => "refusedSlash",
             "ui.dialog.cancel" => "dialogCancel",
+            "context.keep" => "keepContext",
             _ => return None,
         })
     }
@@ -1072,6 +1075,7 @@ fn features_of(e: &InsightEvent, mut hit: impl FnMut(&'static str)) {
         "git.worktreeCreate" => hit("worktree"),
         "git.commit" | "git.merge" | "git.push" | "git.prCreate" | "git.prMerge" => hit("git"),
         "actions.run" => hit("actions"),
+        "context.fresh" => hit("freshContext"),
         "terminal.open" => hit("terminal"),
         "insights.analyze" => hit("analyze"),
         kind if kind.starts_with("boards.") => hit("board"),
@@ -1300,7 +1304,12 @@ mod tests {
         let mut dialog = InsightEvent::new("ui.dialog.cancel").meta("dialog", "newAgent");
         dialog.ts = FROM + 2 * HOUR;
         dialog.actor = Actor::User;
+        // A fresh context the user chose, and took back.
+        let mut fresh = ev(FROM + 3 * HOUR, "context.fresh", "a1").meta("trigger", "user");
+        fresh.actor = Actor::User;
         let events = vec![
+            fresh,
+            ev(FROM + 4 * HOUR, "context.keep", "a1"),
             ev(FROM - 2 * DAY, "agent.crash", "a1"),
             ev(FROM - DAY, "agent.crash", "a1"),
             ev(FROM + DAY, "agent.crash", "a1"),
@@ -1317,6 +1326,8 @@ mod tests {
         assert_eq!((get(&report, "aborts").count, get(&report, "aborts").prev), (1, Some(0)));
         assert_eq!((get(&report, "flagged").count, get(&report, "flagged").prev), (1, Some(1)));
         assert_eq!(get(&report, "dialogCancel").examples[0].label.as_deref(), Some("newAgent"));
+        assert_eq!((get(&report, "keepContext").count, get(&report, "keepContext").prev), (1, Some(0)));
+        assert_eq!(report.features.iter().find(|f| f.id == "freshContext").map(|f| f.uses), Some(1));
         assert_eq!(report.friction.len(), FRICTION.len());
 
         let report = mine(&query(false), vec![partial(events, vec![facts])]);
