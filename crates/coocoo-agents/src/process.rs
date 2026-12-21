@@ -469,6 +469,7 @@ impl Agents {
             st.sync();
         }
         self.run_ended(agent);
+        self.report_turn_end(agent, None);
         self.push_item(agent, ItemKind::Error, message.clone()).await;
         self.changed(agent);
         ApiError::unavailable(message)
@@ -595,6 +596,7 @@ impl Agents {
         self.push_item_blocking(agent, ItemKind::Error, format!("{message}. Send a message to resume the session."));
         self.changed(agent);
         self.run_ended(agent);
+        self.report_turn_end(agent, None);
     }
 
     /// Re-read session state after a turn (or a todo/model change). Coalesced per agent.
@@ -883,6 +885,7 @@ impl Sink for LiveSink<'_> {
                     if started {
                         agents.record_agent(agent, "turn.start", |event| event);
                     }
+                    let stop = ended.as_ref().map(|turn| turn.stop);
                     if let Some(turn) = ended {
                         self.turn_ended(turn);
                     }
@@ -890,6 +893,7 @@ impl Sink for LiveSink<'_> {
                         agents.schedule_refresh(agent, true);
                         agents.run_ended(agent);
                         agents.round_ended(agent);
+                        agents.report_turn_end(agent, stop);
                         agents.restart_for_secrets_when_idle(agent);
                     }
                     agents.changed(agent);
@@ -902,6 +906,7 @@ impl Sink for LiveSink<'_> {
                     ended = if finished { st.turn.take() } else { None };
                     true
                 }) {
+                    let stop = ended.as_ref().map(|turn| turn.stop);
                     if let Some(turn) = ended {
                         self.turn_ended(turn);
                     }
@@ -909,6 +914,7 @@ impl Sink for LiveSink<'_> {
                         agents.schedule_refresh(agent, true);
                         agents.run_ended(agent);
                         agents.round_ended(agent);
+                        agents.report_turn_end(agent, stop);
                         agents.restart_for_secrets_when_idle(agent);
                     }
                     agents.changed(agent);
@@ -928,6 +934,7 @@ impl Sink for LiveSink<'_> {
                         event.meta("method", request.method.as_str()).meta("questions", questions)
                     });
                     agents.changed(agent);
+                    agents.report_waiting(agent, &request);
                 }
             }
             Effect::Resolve { id } => {

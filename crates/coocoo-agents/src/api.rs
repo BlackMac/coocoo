@@ -359,6 +359,7 @@ impl Agents {
                 let agent = self.get(&id)?;
                 self.stop_process(&agent, Life::Stopped, Some("Archived".to_owned())).await?;
                 self.coordinator_agent_gone(&agent);
+                self.reports_target_gone(&agent.id);
                 ok(agent.summary())
             }
             "agents.delete" => self.delete(params(p)?).await,
@@ -600,8 +601,9 @@ impl Agents {
         };
         let agent = self.get(&p.id)?;
         self.refuse_while_draining()?;
-        // A coordinator begins every day with a fresh session.
-        let new_day = self.coordinator_new_day(&agent.id);
+        // A coordinator begins every day with a fresh session; a report goes on with the work
+        // it belongs to.
+        let new_day = if p.trigger == Some("report") { None } else { self.coordinator_new_day(&agent.id) };
         let context = if context == ContextMode::Keep && new_day.is_some() { ContextMode::NewDay } else { context };
         // A builtin that makes no sense through Coocoo: explain it in the chat, wake nothing.
         if let Some((command, reason)) = crate::slash::refused(p.message.trim_start()) {
@@ -683,6 +685,12 @@ impl Agents {
     pub(crate) async fn prompt_scheduled(self: &Arc<Self>, id: &str, message: String, fresh: bool) -> ApiResult<Value> {
         let context = fresh.then(|| "fresh".to_owned());
         self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, trigger: Some("schedule") }).await
+    }
+
+    /// Bring agent `id` its reports ([`crate::report`]): a new turn, or a follow-up of the
+    /// running one.
+    pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, trigger: Some("report") }).await
     }
 
     /// Prompt the coordinator `id` for its round, in a fresh omp session.
@@ -971,6 +979,7 @@ impl Agents {
                 st.take_process(Life::Stopped)
             };
             self.agents.write().remove(&agent.id);
+            self.reports_target_gone(&agent.id);
             let doomed = agent.clone();
             tokio::task::spawn_blocking(move || {
                 drop(proc);

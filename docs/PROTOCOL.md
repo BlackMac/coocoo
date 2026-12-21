@@ -380,7 +380,32 @@ coordinator off.
   Every round is a `coordinator.round` usage-log event.
 - **A fresh session per day.** The coordinator's first prompt on a new day in `timezone`
   (`sessionDay`) starts a fresh omp session like `context: "fresh"` when it is between turns
-  (usage-log trigger `day`); later prompts of the day go on in it.
+  (usage-log trigger `day`); later prompts of the day go on in it. A report (below) never starts
+  one: it goes on with the work it belongs to.
+- **Reports instead of waiting.** An agent that manages others (the coordinator while it is one,
+  a persona's assistant) that starts an agent of its host with `coocoo_spawn` or messages one with
+  `coocoo_send` is owed a report; it hands the work out and ends its turn instead of blocking in
+  `coocoo_wait`. When the other agent ends the turn this caused as `idle` (finished, or aborted)
+  or `error` (failed turn, crashed process, failed start), the daemon queues a report at the owner
+  and delivers it like `agents.prompt` (no `context`): a user message
+  `[Report from agent “<title>” (agentId <id>, host <host>) via Coocoo: <finished its turn | stopped: its turn was aborted | ended with an error>]`
+  followed by the error and the full final answer (`agents.output`). An owner between turns
+  (also `hibernated` or `error`) starts a turn with it; a busy one, or one with a dialog open,
+  gets it when that turn ends, several due reports in one message. An agent that opens a dialog
+  (`agent.request` of omp) is reported once per hand-out as `is waiting for the user` with what
+  it asks (dropped if it no longer waits when delivered); its final answer follows later. A
+  `coocoo_send` message that owes a report ends with a note telling the receiver that its final
+  answer goes back by itself, so it need not reply with `coocoo_send`.
+  Not owed: messages to an agent on another host (the tool result says to `coocoo_wait` there),
+  messages to an agent that is itself owed a report by the sender (they answer its work), and
+  reports themselves (no `coocoo_send`), so nothing loops; an answer collected with `coocoo_wait`
+  (not timed out) is not reported. What is owed and due is kept in the owner's `meta.json`
+  (`awaiting`, `reports`), so it survives hibernation and restarts. While a restart drains, nothing
+  is reported or delivered: paused agents report when they finish after it. On start, owed
+  reports of agents that ended unseen (`error` after a crash, or active since the hand-out without
+  a restart mark) become due, those of deleted or archived agents are dropped, and due reports go
+  out to owners that are not resumed (resumed ones get them at the end of that turn). Work handed
+  out on a daily round says so in its report (nobody watching).
 - **Its tools** (registered only for the role, checked again on every call; own project and host
   only): `coocoo_agent_archive`, `coocoo_agent_delete` (the agent with its worktree and branch;
   agents without a worktree are archived instead), `coocoo_models` (`agents.models`). Its
@@ -402,8 +427,9 @@ coordinator off.
   assistant of an earlier day), in whatever project they work, with the same confirmations.
 - **Role instructions.** Its process gets a paragraph after the usual `--append-system-prompt`
   text: read `.coocoo/coordinator.md` first, when to message an existing agent or start a new one,
-  when to give it its own worktree, to ask for the model of a kind of task once and note the answer
-  as a rule in that file, when to archive and delete, and to write no code itself.
+  when to give it its own worktree, to end its turn after handing out work and act on the reports,
+  to ask for the model of a kind of task once and note the answer as a rule in that file, when to
+  archive and delete, and to write no code itself.
 
 ### secrets — `coocoo-agents` (secrets for agents, per project)
 Stored on the project's host in `<data_dir>/secrets/<projectId>.json` (directory 0700, file 0600,
@@ -605,6 +631,9 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   spawn fails with an agent error if the endpoint cannot be obtained;
 - registers host tools (`coocoo_hosts`, `coocoo_projects`, `coocoo_agents`, `coocoo_spawn`,
   `coocoo_send`, `coocoo_wait`) so agents orchestrate other agents on any host of the fleet.
+  Agents that manage others get the results of `coocoo_spawn`/`coocoo_send` on their host as
+  reports without waiting (see `coordinators`, “Reports instead of waiting”); their tool texts say
+  so. Every other agent collects results with `coocoo_wait` as before.
   `coocoo_agents` leaves archived agents out unless `archived: true` and lists per agent
   `lastActivityAt` (ISO 8601), `model`, `costUsd`, `pendingRequests`, `pinned`, `role?`, for an
   agent in a worktree `worktree: { path, changed, baseAhead, changesInBase, safeToRemove }` (or

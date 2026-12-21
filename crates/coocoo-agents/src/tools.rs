@@ -42,6 +42,8 @@ struct ToolEnv {
     handle: Handle,
     /// The agent whose process owns these tools.
     agent_id: String,
+    /// Whose agents it manages: one that manages others is owed reports ([`crate::report`]).
+    manages: Manages,
 }
 
 type ToolResult = Result<HostToolOutput, HostToolError>;
@@ -81,6 +83,29 @@ impl ToolEnv {
     /// `None` = this daemon.
     fn host(&self, args: &Map<String, Value>) -> Option<String> {
         str_arg(args, "host").filter(|h| *h != self.orchestrator.local_host_id())
+    }
+
+    /// Whether the agents it hands work to report back by themselves (checked per call: a
+    /// coordinator may be switched off while its process runs).
+    fn gets_reports(&self, agents: &Agents) -> bool {
+        match self.manages {
+            Manages::Project => agents.coordinator_of(&self.agent_id).is_some(),
+            Manages::Started => true,
+            Manages::Nothing => false,
+        }
+    }
+
+    /// What to do after handing work to `id` (on `host`, `None` = this one); registers the
+    /// report it is owed. `wait_hint` is the advice for an agent that gets no reports.
+    fn after_handing_out(&self, host: Option<&str>, id: Option<&str>, wait_hint: &str) -> String {
+        let Some(agents) = self.agents.upgrade().filter(|agents| self.gets_reports(agents)) else { return wait_hint.to_owned() };
+        match (host, id) {
+            (None, Some(id)) if agents.await_report(&self.agent_id, id) => {
+                "Coocoo reports to you by itself (a message with its status and final answer) when it ends the turn this caused. Tell the user what you handed out and end your turn; do not block in coocoo_wait.".to_owned()
+            }
+            (None, Some(_)) => "It handed work to you, so this message is your answer to it: no report comes back.".to_owned(),
+            _ => format!("It is on another host and does not report back by itself. {wait_hint}"),
+        }
     }
 
     fn hosts(&self) -> ToolResult {
@@ -254,15 +279,17 @@ impl ToolEnv {
                 "thinking": params.get("thinking"),
                 "parentId": self.agent_id,
             });
-            let card = self.call(host, "boards.cardStart", start)?;
+            let card = self.call(host.clone(), "boards.cardStart", start)?;
+            let next = self.after_handing_out(host.as_deref(), card["agentId"].as_str(), "Call coocoo_wait with this agentId to get its answer.");
             return Ok(text(&json!({
                 "agentId": card["agentId"],
                 "title": card["agentTitle"],
                 "card": card["title"],
-                "next": "The agent is working on the card, which is in Doing now. Call coocoo_wait with this agentId to get its answer.",
+                "next": format!("The agent is working on the card, which is in Doing now. {next}"),
             })));
         }
-        let summary = self.call(host, "agents.create", params)?;
+        let summary = self.call(host.clone(), "agents.create", params)?;
+        let next = self.after_handing_out(host.as_deref(), summary["id"].as_str(), "Call coocoo_wait with this agentId (and host) to get its answer.");
         Ok(text(&json!({
             "agentId": summary["id"],
             "host": summary["hostId"],
@@ -270,7 +297,7 @@ impl ToolEnv {
             "status": summary["status"],
             "cwd": summary["cwd"],
             "branch": summary.pointer("/worktree/branch"),
-            "next": "The agent is working on the prompt. Call coocoo_wait with this agentId (and host) to get its answer.",
+            "next": format!("The agent is working on the prompt. {next}"),
         })))
     }
 
@@ -292,15 +319,17 @@ impl ToolEnv {
             Some(title) => format!("agent “{title}”"),
             None => "an agent".to_owned(),
         };
+        // Spare the receiver a reply by coocoo_send that its report would repeat.
+        let reported = host.is_none() && self.agents.upgrade().is_some_and(|agents| self.gets_reports(&agents) && agents.would_await(&self.agent_id, &id));
+        let note = if reported { "\n\n(Coocoo passes your final answer of this turn back to the sender by itself: no need to reply with coocoo_send.)" } else { "" };
         let message = format!(
-            "[Message from {from} (agentId {}, host {}) via coocoo_send]\n\n{message}",
+            "[Message from {from} (agentId {}, host {}) via coocoo_send]\n\n{message}{note}",
             self.agent_id,
             self.orchestrator.local_host_id()
         );
-        self.call(host, "agents.prompt", json!({ "id": id, "message": message, "mode": mode }))?;
-        Ok(HostToolOutput::Text(format!(
-            "Message delivered to agent {id}. Call coocoo_wait to get its answer."
-        )))
+        self.call(host.clone(), "agents.prompt", json!({ "id": id, "message": message, "mode": mode }))?;
+        let next = self.after_handing_out(host.as_deref(), Some(&id), "Call coocoo_wait to get its answer.");
+        Ok(HostToolOutput::Text(format!("Message delivered to agent {id}. {next}")))
     }
 
     /// `coocoo_models`: what a coordinator may choose from for the agents it starts.
@@ -385,6 +414,13 @@ impl ToolEnv {
             }
         });
         let (output, timed_out) = result.map_err(|e| Box::new(e) as HostToolError)?;
+        if !timed_out
+            && host.is_none()
+            && let Some(agents) = self.agents.upgrade()
+        {
+            // Got the answer here: no report of it later.
+            agents.report_collected(&self.agent_id, &id);
+        }
         let mut report = json!({ "agentId": id, "status": output["status"], "text": output.get("text") });
         if timed_out {
             report["timedOut"] = Value::Bool(true);
@@ -990,7 +1026,25 @@ pub(crate) fn host_tools(
         emitter: agents.emitter.clone(),
         handle: agents.handle(),
         agent_id: agent_id.to_owned(),
+        manages,
     });
+    // An agent that manages others hands work out and ends its turn; the report comes by itself.
+    let reports = manages != Manages::Nothing;
+    let spawn_doc = if reports {
+        "Start a new, independent coding agent (a full omp session the user can watch and talk to) on this or another host, and give it a task. Returns immediately with its agentId. For an agent on this host Coocoo reports back to you by itself: when the agent ends the turn this task caused (finished or failed), you get a message with its status and full final answer, starting a new turn of yours if you are idle (once if it waits for the user in a dialog). So hand the work out, tell the user, and end your turn; agents on other hosts do not report, wait for those with coocoo_wait. Use worktree=true for changes that must not collide with other agents (own git branch and directory). Without projectId/cwd the agent starts in your own project. Give `prompt`, or `cardId` to start a card of the project's Kanban board instead (the card is the task and moves to Doing)."
+    } else {
+        "Start a new, independent coding agent (a full omp session the user can watch and talk to) on this or another host, and give it a task. Returns immediately with its agentId; use coocoo_wait to collect the result. Use worktree=true for changes that must not collide with other agents (own git branch and directory). Without projectId/cwd the agent starts in your own project. Give `prompt`, or `cardId` to start a card of the project's Kanban board instead (the card is the task and moves to Doing)."
+    };
+    let send_doc = if reports {
+        "Send a message to another agent; the receiver sees who sent it. An idle agent starts a new turn with it (hibernated agents resume automatically). While it works, `mode` decides: `followUp` (default) queues the message until its current turn ends; `aside` hands it over at its next step, after the running tool calls, without interrupting or skipping anything (cooperative: the agent folds it into its work); `steer` interrupts after the running tool call and skips its remaining tool calls of that step, for a correction that must not wait. For an agent on this host Coocoo reports its answer back to you by itself when it ends the turn your message caused, like for coocoo_spawn: end your turn instead of waiting, and do not ask it to reply with coocoo_send. Messaging an agent that handed work to you answers it: no report comes back for that."
+    } else {
+        "Send a message to another agent; the receiver sees who sent it. An idle agent starts a new turn with it (hibernated agents resume automatically). While it works, `mode` decides: `followUp` (default) queues the message until its current turn ends; `aside` hands it over at its next step, after the running tool calls, without interrupting or skipping anything (cooperative: the agent folds it into its work); `steer` interrupts after the running tool call and skips its remaining tool calls of that step, for a correction that must not wait. Use coocoo_wait afterwards for the answer."
+    };
+    let wait_doc = if reports {
+        "Block until another agent finished its current work (status idle, error, hibernated or stopped) or the timeout passes, then return its status and full final answer. An agent in status `waiting` needs the user and keeps this call waiting. Agents you hand work to on this host report back by themselves, so use this only when you need a short answer within this turn, or for an agent on another host; an answer collected here is not reported again."
+    } else {
+        "Block until another agent finished its current work (status idle, error, hibernated or stopped) or the timeout passes, then return its status and full final answer. An agent in status `waiting` needs the user and keeps this call waiting."
+    };
     let tool = |name: &str, label: &str, description: &str, parameters: Value, run: fn(&ToolEnv, Map<String, Value>, &HostToolContext) -> ToolResult| {
         let env = env.clone();
         HostTool::new(name, description, schema(parameters), move |args, ctx| run(&env, args, ctx))
@@ -1034,7 +1088,7 @@ pub(crate) fn host_tools(
         tool(
             "coocoo_spawn",
             "Spawn agent",
-            "Start a new, independent coding agent (a full omp session the user can watch and talk to) on this or another host, and give it a task. Returns immediately with its agentId; use coocoo_wait to collect the result. Use worktree=true for changes that must not collide with other agents (own git branch and directory). Without projectId/cwd the agent starts in your own project. Give `prompt`, or `cardId` to start a card of the project's Kanban board instead (the card is the task and moves to Doing).",
+            spawn_doc,
             json!({
                 "type": "object",
                 "properties": {
@@ -1055,7 +1109,7 @@ pub(crate) fn host_tools(
         tool(
             "coocoo_send",
             "Message agent",
-            "Send a message to another agent; the receiver sees who sent it. An idle agent starts a new turn with it (hibernated agents resume automatically). While it works, `mode` decides: `followUp` (default) queues the message until its current turn ends; `aside` hands it over at its next step, after the running tool calls, without interrupting or skipping anything (cooperative: the agent folds it into its work); `steer` interrupts after the running tool call and skips its remaining tool calls of that step, for a correction that must not wait. Use coocoo_wait afterwards for the answer.",
+            send_doc,
             json!({
                 "type": "object",
                 "properties": {
@@ -1072,7 +1126,7 @@ pub(crate) fn host_tools(
         tool(
             "coocoo_wait",
             "Wait for agent",
-            "Block until another agent finished its current work (status idle, error, hibernated or stopped) or the timeout passes, then return its status and full final answer. An agent in status `waiting` needs the user and keeps this call waiting.",
+            wait_doc,
             json!({
                 "type": "object",
                 "properties": {

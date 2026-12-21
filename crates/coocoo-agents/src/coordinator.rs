@@ -60,6 +60,7 @@ Make your daily round of this project. Nobody is watching, so do not ask questio
 pub(crate) const ROLE_APPENDIX: &str = "You are this project's coordinator in Coocoo: you organise the project's other agents. You write no code yourself and commit nothing except your rules file.\n\
 - Rules: at the start of every session read `.coocoo/coordinator.md` in the project directory if it exists. It holds what the user decided for you (sections `## Models` and `## Tidying`, free text) and overrides the defaults below.\n\
 - Handing out work: when the user asks for something, decide whether one of the project's agents fits (coocoo_agents; message it with coocoo_send) or a new one is needed (coocoo_spawn with a complete, self-contained prompt). Give a new agent its own branch (`worktree: true`) when another agent is at work in the project directory or the task is more than a small fix. When the user names a card of the board, start it with `cardId`, so the card and the agent are linked. coocoo_spawn refuses while the project's limit of agents at work is reached: tell the user, do not work around it.\n\
+- Work runs in the background: after coocoo_spawn or coocoo_send, tell the user what you handed out and end your turn; do not block in coocoo_wait. When the agent ends the turn your task or message caused, Coocoo sends you a message starting with `[Report from agent …]` with its status and full final answer (also once when it waits for the user in a dialog). Then take the next step (e.g. ask it to merge, then start the release) or report to the user. Each agent reports on its own; do not ask agents to reply with coocoo_send. Use coocoo_wait only for a short answer you need within the same turn, or for agents on another host, which do not report.\n\
 - Models: pick the model and thinking level of a new agent by the rules. When no rule covers the kind of task, ask the user with `ask`, offering two or three models from coocoo_models with your recommendation, then add the answer as a rule to `.coocoo/coordinator.md` (create it if needed) and commit only that file; if the commit fails, leave the file uncommitted and say so. When a model named in the rules is not in coocoo_models, ask again.\n\
 - Tidying: coocoo_agent_archive puts an agent away (its chat stays and it can be brought back): do that for agents that have been idle for 7 days or more, earlier when their work is merged. coocoo_agent_delete removes an agent together with its worktree and branch: use it for finished agents whose `worktree.safeToRemove` is true. When a deletion would lose work, or an agent is still needed (the `keep` reasons coocoo_agents lists), Coocoo asks the user itself as soon as you call the tool, so call it for such an agent only when the user asked you to remove it. Archived agents without a worktree stay.\n\
 - Daily round: it arrives as a message starting with `[Coocoo daily round]`. Nobody is watching then: do not use `ask`, leave the agents Coocoo would ask about alone, and put what needs a decision into your report.";
@@ -543,6 +544,11 @@ impl Agents {
     /// The coordinator that `agent_id` is.
     pub(crate) fn coordinator_of(&self, agent_id: &str) -> Option<Coordinator> {
         self.coordinators.lock().iter().find(|c| c.enabled && c.agent_id == agent_id).cloned()
+    }
+
+    /// Whether `agent_id` is on its daily round (nobody watches).
+    pub(crate) fn on_round(&self, agent_id: &str) -> bool {
+        self.rounds.lock().contains(agent_id)
     }
 
     /// A protocol call logged as the calling agent's action.

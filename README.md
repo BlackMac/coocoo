@@ -252,6 +252,10 @@ and it moves to the *Pinned* group, shown with the project's icon and name.
   own worktree when another agent is at work in the project directory or the task is more than a
   small fix. Name a card of the board and it starts that card, so card and agent are linked. It
   starts no further agent while *Agents at once* (default 3) agents of the project are at work.
+  The work runs in the background: the coordinator ends its turn right away, and when the agent
+  is done (or failed, or waits for you in a dialog) Coocoo brings its answer to the coordinator as
+  a `[Report from agent …]` message, which starts the next step (say, the merge, then the
+  release). Reports survive restarts and arrive once; a persona's assistant gets them too.
 - **Models.** Which model and thinking level a new agent gets follows the rules in
   `.coocoo/coordinator.md` in the project (free text, sections `## Models` and `## Tidying`; the
   settings dialog shows and edits it). When no rule covers a kind of task, the coordinator asks

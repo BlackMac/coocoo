@@ -25,6 +25,7 @@ mod image;
 mod long_message;
 mod mapper;
 mod process;
+mod report;
 mod restart;
 mod sandbox;
 mod schedule;

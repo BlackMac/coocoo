@@ -16,6 +16,7 @@ use omp_rpc::{Client, ImageContent, PromptStatus};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::report::{Awaited, Report};
 use crate::timeline::Timeline;
 
 /// Process lifecycle of an agent.
@@ -164,6 +165,12 @@ pub(crate) struct Meta {
     /// Handoff note the current session has not got yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<String>,
+    /// Agents this one handed work to and is owed a report by ([`crate::report`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting: Vec<Awaited>,
+    /// Reports due to this agent that it has not got yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<Report>,
 }
 
 /// Error of an agent whose process died with the daemon in the middle of a turn.
@@ -220,6 +227,10 @@ pub(crate) struct State {
     /// Handoff note for the current session, sent in front of its first prompt
     /// ([`crate::Agents::send_prompt`]).
     pub handoff: Option<String>,
+    /// Agents this one handed work to and is owed a report by ([`crate::report`]).
+    pub awaiting: Vec<Awaited>,
+    /// Reports due to this agent, delivered once it is between turns.
+    pub reports: Vec<Report>,
 }
 
 impl State {
@@ -253,6 +264,8 @@ impl State {
             cut: None,
             cut_images: None,
             handoff: None,
+            awaiting: Vec::new(),
+            reports: Vec::new(),
         };
         state.sync();
         state
@@ -278,6 +291,8 @@ impl State {
         state.past_sessions = meta.past_sessions;
         state.cut = meta.cut;
         state.handoff = meta.handoff;
+        state.awaiting = meta.awaiting;
+        state.reports = meta.reports;
         if state.summary.context_tokens.is_none()
             && let (Some(percent), Some(window)) = (state.summary.context_percent, state.context_window)
         {
@@ -303,6 +318,8 @@ impl State {
             past_sessions: self.past_sessions.clone(),
             cut: self.cut.clone(),
             handoff: self.handoff.clone(),
+            awaiting: self.awaiting.clone(),
+            reports: self.reports.clone(),
         }
     }
 
@@ -646,6 +663,8 @@ pub(crate) mod tests {
             past_sessions: Vec::new(),
             cut: None,
             handoff: None,
+            awaiting: Vec::new(),
+            reports: Vec::new(),
         }
     }
 
