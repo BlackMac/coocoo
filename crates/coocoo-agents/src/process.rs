@@ -105,6 +105,24 @@ pub(crate) fn resolve_omp(configured: Option<&str>) -> PathBuf {
     on_path.chain(fallbacks).find(|p| is_executable(p)).unwrap_or_else(|| PathBuf::from("omp"))
 }
 
+/// Identity of the omp binary at a path: where it resolves to (an update may retarget a symlink),
+/// its modification time and size. Two stamps differ after the binary was replaced. `None` when
+/// the path cannot be read, which never equals a stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OmpStamp {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl OmpStamp {
+    pub(crate) fn of(omp: &Path) -> Option<Self> {
+        let path = std::fs::canonicalize(omp).ok()?;
+        let meta = path.metadata().ok()?;
+        Some(Self { modified: meta.modified().ok()?, len: meta.len(), path })
+    }
+}
+
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -160,6 +178,9 @@ struct SpawnSpec {
 
 struct Spawned {
     client: Client,
+    /// The binary as it was right before the start; an update during the start leaves a stamp
+    /// that no longer matches, so the process counts as running the old binary.
+    stamp: Option<OmpStamp>,
     events: Receiver<Event>,
     state: Option<SessionState>,
     /// The recorded session file was gone, so a fresh session was started.
@@ -195,6 +216,7 @@ fn spawn_omp(spec: SpawnSpec) -> Result<Spawned, String> {
     std::fs::write(&overlay, yaml).map_err(|e| format!("cannot write {}: {e}", overlay.display()))?;
     let stderr = std::fs::File::create(spec.dir.join(STDERR_LOG)).map_err(|e| format!("cannot create stderr log: {e}"))?;
 
+    let stamp = OmpStamp::of(&spec.omp);
     let mut process = Process::new(&spec.omp);
     // `rpc-ui` (same wire protocol as `rpc`) additionally enables the tool UI context, so the
     // `ask` tool and tool dialogs reach the user as `extension_ui_request`s.
@@ -260,7 +282,7 @@ fn spawn_omp(spec: SpawnSpec) -> Result<Spawned, String> {
         }
     }
     let state = client.call(&GetStateCommand {}).map_err(|e| tracing::debug!(%e, "get_state failed")).ok();
-    Ok(Spawned { client, events, state, lost_session, cgroup })
+    Ok(Spawned { client, stamp, events, state, lost_session, cgroup })
 }
 
 /// Fold `get_state` into the agent state. Returns the previous and the new model when it changed.
@@ -414,7 +436,7 @@ impl Agents {
         let (generation, pending, model_change) = {
             let mut st = agent.state.lock();
             st.generation += 1;
-            st.proc = Some(Proc { client: client.clone(), pid: client.pid().unwrap_or(0), _cgroup: spawned.cgroup });
+            st.proc = Some(Proc { client: client.clone(), pid: client.pid().unwrap_or(0), stamp: spawned.stamp, _cgroup: spawned.cgroup });
             st.life = Life::Live;
             st.idle_since = Instant::now();
             if spawned.lost_session.is_some() {

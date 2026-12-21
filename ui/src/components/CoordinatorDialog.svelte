@@ -27,7 +27,7 @@
   let thinking = $state(seed.thinking);
   let busy = $state(false);
   let running = $state(false);
-  let models = $state<ModelInfo[]>([]);
+  const models = $derived<ModelInfo[]>(fleet.models[hostId] ?? []);
   let modelsError = $state('');
   let rules = $state<CoordinatorRules | null>(null);
   let rulesText = $state('');
@@ -35,12 +35,16 @@
 
   const zone = existing?.timezone ?? browserZone;
 
-  $effect(() => {
-    fleet
-      .loadModels(hostId)
-      .then((m) => (models = m))
-      .catch((e) => (modelsError = e instanceof Error ? e.message : String(e)));
-  });
+  /** Shows the cached list at once and replaces it when the fresh one arrives. */
+  function refreshModels() {
+    fleet.refreshModels(hostId).then(
+      () => (modelsError = ''),
+      (e) => {
+        if (!fleet.models[hostId]) modelsError = e instanceof Error ? e.message : String(e);
+      },
+    );
+  }
+  $effect(refreshModels);
 
   $effect(() => {
     fleet.coordinatorRules(hostId, projectId).then(
@@ -129,7 +133,7 @@
     <div class="row2">
       <div class="field">
         <span>Coordinator's model</span>
-        <ModelPicker {models} value={model} onselect={(v) => (model = v)} defaultLabel="Default" variant="field" />
+        <ModelPicker {models} value={model} onselect={(v) => (model = v)} onopen={refreshModels} defaultLabel="Default" variant="field" />
         {#if modelsError}<span class="hint">{modelsError}</span>{/if}
       </div>
       <label class="field">

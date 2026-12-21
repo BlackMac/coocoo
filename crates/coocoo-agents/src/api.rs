@@ -18,7 +18,7 @@ use omp_rpc::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::process::{call, client_error};
+use crate::process::{OmpStamp, call, client_error};
 use crate::relay::{By, End};
 use crate::state::{Agent, ContextMode, Delivery, Life, PendingPrompt, State};
 use crate::timeline;
@@ -26,6 +26,14 @@ use crate::{Agents, branch, transcript, usage, write_meta};
 
 /// `agents.models` cache lifetime.
 const MODELS_TTL: Duration = Duration::from_secs(600);
+
+/// `agents.models` as last fetched, and from which omp binary.
+pub(crate) struct CachedModels {
+    at: Instant,
+    stamp: Option<OmpStamp>,
+    models: Vec<ModelInfo>,
+}
+
 const TITLE_CHARS: usize = 60;
 const DEFAULT_PAGE: usize = 200;
 const MAX_PAGE: usize = 2000;
@@ -898,19 +906,29 @@ impl Agents {
         Ok(commands)
     }
 
+    /// `agents.models`: omp's catalog, cached for [`MODELS_TTL`] while the omp binary stays the
+    /// same. After an omp update the cache is dropped, and processes still running the old binary
+    /// (with its old catalog) are not asked.
     async fn models(&self) -> ApiResult<Vec<ModelInfo>> {
+        let stamp = OmpStamp::of(&self.omp);
         let mut cache = self.models.lock().await;
-        if let Some((at, models)) = cache.as_ref()
-            && at.elapsed() < MODELS_TTL
+        if let Some(cached) = cache.as_ref()
+            && cached.at.elapsed() < MODELS_TTL
+            && cached.stamp == stamp
         {
-            return Ok(models.clone());
+            return Ok(cached.models.clone());
         }
-        let live = self.agents.read().values().find_map(|a| a.client());
+        // A binary that cannot be stat'ed (a bare `omp` resolved by the OS) gives no stamp; then
+        // any process will do, as all of them have none.
+        let live = self.agents.read().values().find_map(|a| {
+            let st = a.state.lock();
+            st.proc.as_ref().filter(|p| p.stamp == stamp).map(|p| p.client.clone())
+        });
         let models = match live {
             Some(client) => call(client, ListModels {}).await?,
             None => self.one_shot(self.root.clone(), ListModels {}).await?,
         };
-        *cache = Some((Instant::now(), models.clone()));
+        *cache = Some(CachedModels { at: Instant::now(), stamp, models: models.clone() });
         Ok(models)
     }
 
@@ -1069,6 +1087,64 @@ mod tests {
         let models = ListModels::decode(Some(data)).unwrap();
         let got: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.name.as_deref(), m.context_window, m.reasoning)).collect();
         assert_eq!(got, [("claude", Some("Claude"), Some(1_000_000), true), ("astra", None, None, true)]);
+    }
+
+    /// A fake omp whose `get_available_models` names `model`; every process it starts appends a
+    /// line to `starts` next to it. Replaced the way an update does it (new file, renamed over).
+    #[cfg(unix)]
+    fn fake_omp(dir: &std::path::Path, model: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            r#"#!/bin/sh
+echo x >> "{starts}"
+echo '{{"type":"ready"}}'
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  echo '{{"type":"response","command":"get_available_models","success":true,"id":"'"$id"'","data":{{"models":[{{"provider":"p","id":"{model}"}}]}}}}'
+done
+"#,
+            starts = dir.join("starts").display()
+        );
+        let (tmp, omp) = (dir.join("omp.new"), dir.join("omp"));
+        std::fs::write(&tmp, script).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &omp).unwrap();
+        omp
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_omp_update_drops_the_cached_models_and_skips_old_processes() {
+        use coocoo_proto::{Emitter, Paths};
+        let root = std::env::temp_dir().join(format!("coocoo-models-{}", new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let omp = fake_omp(&root, "old");
+        let config = crate::AgentsConfig { omp_path: Some(omp.to_string_lossy().into_owned()), ..Default::default() };
+        let agents = Agents::new(Emitter::new("h", 16), &Paths::under(root.join("home")), config);
+        let starts = || std::fs::read_to_string(root.join("starts")).unwrap_or_default().lines().count();
+        let ids = |models: Vec<ModelInfo>| models.into_iter().map(|m| m.id).collect::<Vec<_>>();
+
+        // An agent process of the current binary answers, and the answer is cached.
+        let mut process = std::process::Command::new(&omp);
+        process.stderr(std::process::Stdio::null());
+        let (client, _events) = Client::spawn(process, ClientOptions::default()).unwrap();
+        let mut state = State::new(crate::state::tests::summary(AgentStatus::Idle), Life::Live);
+        state.proc = Some(crate::state::Proc { client: Arc::new(client), pid: 0, stamp: OmpStamp::of(&omp), _cgroup: None });
+        let agent = Arc::new(Agent::new(root.join("a"), state));
+        agents.agents.write().insert("a".into(), agent);
+        assert_eq!(ids(agents.models().await.unwrap()), ["old"]);
+        assert_eq!(ids(agents.models().await.unwrap()), ["old"]);
+        assert_eq!(starts(), 1, "the live process answers, then the cache");
+
+        // After the update neither the cache nor the process of the old binary is used.
+        fake_omp(&root, "newer");
+        assert_eq!(ids(agents.models().await.unwrap()), ["newer"]);
+        assert_eq!(starts(), 2, "a one-shot process of the new binary");
+        assert_eq!(ids(agents.models().await.unwrap()), ["newer"]);
+        assert_eq!(starts(), 2, "cached again");
+
+        drop(agents);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

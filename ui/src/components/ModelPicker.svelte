@@ -29,7 +29,7 @@
 </script>
 
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import type { ModelInfo } from '../lib/protocol';
   import { track } from '../lib/track';
   import { Brain, Check, ChevronDown, Search } from '../lib/icons';
@@ -44,6 +44,7 @@
     variant = 'mini',
     loading = false,
     error = '',
+    onopen,
   }: {
     models: ModelInfo[];
     /** `provider/id`, or `''` for the default. */
@@ -56,6 +57,8 @@
     loading?: boolean;
     /** Why the models could not be loaded; shown instead of the list. */
     error?: string;
+    /** Called whenever the list opens, e.g. to refresh `models`. */
+    onopen?: () => void;
   } = $props();
 
   type Row = { value: string; name: string; id: string; provider: string; ctx?: string; reasoning: boolean };
@@ -102,6 +105,7 @@
   export async function show() {
     query = '';
     open = true;
+    onopen?.();
     track('model.open');
     await tick();
     position();
@@ -157,6 +161,25 @@
   $effect(() => {
     void query;
     active = 0;
+  });
+
+  // A refreshed list may arrive while the picker is open: the highlight stays on its model, so
+  // Enter never picks another one. A recent model is listed twice; it stays in its group.
+  let shownModels: ModelInfo[] | undefined;
+  let shownRows: string[] = [];
+  $effect(() => {
+    const next = flat.map((r) => r.value);
+    const before = shownRows;
+    const refreshed = shownModels !== models;
+    shownRows = next;
+    shownModels = models;
+    if (!refreshed) return;
+    untrack(() => {
+      if (!open) return;
+      const v = before[active] ?? value;
+      active = Math.max(0, before.indexOf(v) === active ? next.indexOf(v) : next.lastIndexOf(v));
+      scrollActive();
+    });
   });
 
   $effect(() => {

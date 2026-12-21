@@ -37,23 +37,27 @@
   let model = $state('');
   let thinking = $state('');
   let busy = $state(false);
-  let models = $state<ModelInfo[]>([]);
   let modelsError = $state('');
 
   const project = $derived(target === CUSTOM ? undefined : fleet.projects[target]);
   const host = $derived(project?.hostId ?? customHost);
   const isGit = $derived(!!project?.git);
 
+  const models = $derived<ModelInfo[]>(fleet.models[host] ?? []);
+  /** Shows the cached list at once and replaces it when the fresh one arrives. */
+  function refreshModels(h = host) {
+    fleet.refreshModels(h).then(
+      () => {
+        if (h === host) modelsError = '';
+      },
+      (e) => {
+        if (h === host && !fleet.models[h]) modelsError = e instanceof Error ? e.message : String(e);
+      },
+    );
+  }
   $effect(() => {
-    const h = host;
-    models = [];
     modelsError = '';
-    fleet
-      .loadModels(h)
-      .then((m) => {
-        if (h === host) models = m;
-      })
-      .catch((e) => (modelsError = e.message));
+    refreshModels(host);
   });
 
   const add = (im: PickedImage) => images.push({ id: ++imageSeq, name: im.name, image: im.image });
@@ -191,7 +195,7 @@
     <div class="row2">
       <div class="field">
         <span>Model</span>
-        <ModelPicker {models} value={model} onselect={(v) => (model = v)} defaultLabel="Default" variant="field" />
+        <ModelPicker {models} value={model} onselect={(v) => (model = v)} onopen={() => refreshModels()} defaultLabel="Default" variant="field" />
         {#if modelsError}<span class="hint">{modelsError}</span>{/if}
       </div>
       <label class="field">

@@ -83,7 +83,7 @@ fn live(agent: &Agent) -> Omp {
         }
     });
     let mut st = agent.state.lock();
-    st.proc = Some(Proc { client: Arc::new(client), pid: 0, _cgroup: None });
+    st.proc = Some(Proc { client: Arc::new(client), pid: 0, stamp: None, _cgroup: None });
     st.life = Life::Live;
     st.sync();
     Omp { frames, _out: server_write }

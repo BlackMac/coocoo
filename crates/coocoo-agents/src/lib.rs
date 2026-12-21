@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use coocoo_proto::insights::{InsightEvent, InsightsSink, LedgerEntry};
 use coocoo_proto::util::{now_ms, read_json, write_json_atomic};
 use coocoo_proto::{
-    AgentSummary, ApiError, ApiResult, Emitter, ItemKind, ModelInfo, Orchestrator, Paths, ProviderUsage, TimelineEvent,
+    AgentSummary, ApiError, ApiResult, Emitter, ItemKind, Orchestrator, Paths, ProviderUsage, TimelineEvent,
     TimelineItem, UiRequest, events,
 };
 use parking_lot::RwLock;
@@ -114,7 +114,7 @@ pub struct Agents {
     insights: OnceLock<Arc<dyn InsightsSink>>,
     runtime: OnceLock<Handle>,
     agents: RwLock<HashMap<String, Arc<Agent>>>,
-    models: tokio::sync::Mutex<Option<(Instant, Vec<ModelInfo>)>>,
+    models: tokio::sync::Mutex<Option<api::CachedModels>>,
     /// `agents.usage` per provider; one fetch at a time so concurrent viewers share it.
     usage: tokio::sync::Mutex<HashMap<String, (Instant, ProviderUsage)>>,
     /// The hibernation sweep task is running.

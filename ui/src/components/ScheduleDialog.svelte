@@ -154,7 +154,7 @@
   let model = $state(existing?.model ?? '');
   let enabled = $state(existing?.enabled ?? true);
   let busy = $state(false);
-  let models = $state<ModelInfo[]>([]);
+  const models = $derived<ModelInfo[]>(fleet.models[hostId] ?? []);
   let modelsError = $state('');
 
   const isGit = $derived(!!fleet.project(hostId, projectId)?.git);
@@ -187,12 +187,16 @@
     preset = next;
   }
 
-  $effect(() => {
-    fleet
-      .loadModels(hostId)
-      .then((m) => (models = m))
-      .catch((e) => (modelsError = e instanceof Error ? e.message : String(e)));
-  });
+  /** Shows the cached list at once and replaces it when the fresh one arrives. */
+  function refreshModels() {
+    fleet.refreshModels(hostId).then(
+      () => (modelsError = ''),
+      (e) => {
+        if (!fleet.models[hostId]) modelsError = e instanceof Error ? e.message : String(e);
+      },
+    );
+  }
+  $effect(refreshModels);
 
   let preview = $state<{ next: number[]; zone: string } | null>(null);
   let previewError = $state('');
@@ -403,7 +407,7 @@
           {/if}
           <div class="field">
             <span>Model</span>
-            <ModelPicker {models} value={model} onselect={(v) => (model = v)} defaultLabel="Default" variant="field" />
+            <ModelPicker {models} value={model} onselect={(v) => (model = v)} onopen={refreshModels} defaultLabel="Default" variant="field" />
             {#if modelsError}<span class="hint">{modelsError}</span>{/if}
           </div>
         </div>

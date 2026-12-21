@@ -193,7 +193,9 @@ export class Fleet {
   requests = $state<Record<string, UiRequest[]>>({});
   profiles = $state<Record<string, BrowserProfileInfo>>({});
   details = $state<Record<string, AgentDetail>>({});
+  /** Model lists per host; see [`refreshModels`]. */
   models = $state<Record<string, ModelInfo[]>>({});
+  #modelLoads = new Map<string, Promise<ModelInfo[]>>();
   /** Kanban boards per `host:projectId`, loaded on demand and kept current by `project.board`. */
   boards = $state<Record<string, Board>>({});
   /** Scheduled runs per `host:projectId`, loaded on demand and kept current by `project.schedules`. */
@@ -666,12 +668,25 @@ export class Fleet {
     else list.push(s);
   }
 
-  async loadModels(host: string): Promise<ModelInfo[]> {
-    const cached = this.models[host];
-    if (cached) return cached;
-    const list = await this.call('agents.models', undefined, host);
-    this.models[host] = list;
-    return list;
+  /**
+   * Fetches the host's model list into `models[host]`, which pickers show (the cached list stays
+   * until the fresh one arrives). Called when a picker opens and when a host whose list was
+   * loaded (re)connects, so models added by an omp update appear without a reload.
+   */
+  refreshModels(host: string): Promise<ModelInfo[]> {
+    let load = this.#modelLoads.get(host);
+    if (!load) {
+      load = this.call('agents.models', undefined, host)
+        .then((list) => {
+          // An unchanged list keeps its identity: an open picker does not re-render.
+          const cached = this.models[host];
+          if (!cached || JSON.stringify(cached) !== JSON.stringify(list)) this.models[host] = list;
+          return list;
+        })
+        .finally(() => this.#modelLoads.delete(host));
+      this.#modelLoads.set(host, load);
+    }
+    return load;
   }
 
   /**
@@ -768,6 +783,7 @@ export class Fleet {
   }
 
   async #loadHost(host: string) {
+    if (this.models[host]) this.refreshModels(host).catch(() => {});
     const [projects, agents, profiles, terminals, coordinators] = await Promise.all([
       this.call('projects.list', undefined, host).catch(() => null),
       this.call('agents.list', undefined, host).catch(() => null),

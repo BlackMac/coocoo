@@ -44,7 +44,7 @@
 
   let mode = $state<'steer' | 'followUp'>('steer');
   let dragOver = $state(false);
-  let models = $state<ModelInfo[]>([]);
+  const models = $derived<ModelInfo[]>(fleet.models[a.hostId] ?? []);
   let ta = $state<HTMLTextAreaElement>();
   let fileInput = $state<HTMLInputElement>();
   let picker = $state<ModelPicker>();
@@ -57,12 +57,18 @@
   });
 
   let modelsError = $state('');
+  /** Shows the cached list at once and replaces it when the fresh one arrives. */
+  function refreshModels(host = a.hostId) {
+    fleet.refreshModels(host).then(
+      () => (modelsError = ''),
+      (e) => {
+        if (!fleet.models[host]) modelsError = e instanceof Error ? e.message : String(e);
+      },
+    );
+  }
   $effect(() => {
     modelsError = '';
-    fleet
-      .loadModels(a.hostId)
-      .then((m) => (models = m))
-      .catch((e) => (modelsError = e instanceof Error ? e.message : String(e)));
+    refreshModels(a.hostId);
   });
 
   // ─── Slash commands: omp's catalog for this agent, loaded when the first `/` is typed ──────
@@ -435,7 +441,7 @@
           e.currentTarget.value = '';
         }}
       />
-      <ModelPicker bind:this={picker} {models} value={a.model ?? ''} onselect={setModel} loading={!models.length} error={modelsError} />
+      <ModelPicker bind:this={picker} {models} value={a.model ?? ''} onselect={setModel} onopen={() => refreshModels()} loading={!models.length} error={modelsError} />
       <select class="mini think" value={a.thinking ?? ''} onchange={(e) => setThinking(e.currentTarget.value)} title="Thinking level" aria-label="Thinking level">
         {#if !a.thinking}<option value="">Thinking: default</option>{/if}
         {#each THINKING as t (t)}<option value={t}>Thinking: {t}</option>{/each}

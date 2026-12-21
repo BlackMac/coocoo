@@ -37,6 +37,8 @@ pub(crate) enum Life {
 pub(crate) struct Proc {
     pub client: Arc<Client>,
     pub pid: u32,
+    /// The omp binary it was started from.
+    pub stamp: Option<crate::process::OmpStamp>,
     /// Its workload cgroup; dropped after `client`, so it is removed once the process is gone.
     pub _cgroup: Option<coocoo_proto::cgroup::Leaf>,
 }
