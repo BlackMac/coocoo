@@ -62,9 +62,9 @@ to `~/.local/bin` from the latest release, then start it:
 
 ```sh
 curl -fsSL https://coocoo.dev/install.sh | sh   # `| COOCOO_VERSION=v0.5.0 sh` pins a release
-coocoo serve                      # listens on 127.0.0.1:7421 by default
-coocoo serve --listen 0.0.0.0:7421  # LAN / Tailscale access
-coocoo pair                       # prints a web-UI link with token + QR code for your phone
+coocoo serve                      # listens on 127.0.0.1:7421 (this computer only) by default
+coocoo serve --listen 0.0.0.0:7421  # force an address (overrides the setting in the UI)
+coocoo pair                       # prints web-UI links (LAN, Tailscale) with token + QR code
 coocoo status | token | version
 ```
 
@@ -78,8 +78,16 @@ coocoo status | token | version
   (or with `nohup` when systemd isn't available).
 - **Direct URL:** the server's WebSocket URL and token (pasting a connect link fills both).
 
-**Phone:** open the pairing link from `coocoo pair` (on your LAN or tailnet). It serves the same
-UI as the desktop app.
+**Phone and other computers:** switch on *Hosts & Settings → Web & phone access → Allow access
+from other devices on your network* (per host; it changes `listen` in `config.toml` to
+`0.0.0.0:<port>` and takes effect at once, running agents keep running). The section then shows a
+link with the access token and a QR code for this machine's LAN address, or its Tailscale
+address/name; `coocoo pair` prints the same links. It serves the same UI as the desktop app. The
+connection is plain HTTP: use it on a trusted network or VPN such as Tailscale. On macOS the
+firewall may ask once to allow incoming connections. Switching it off again closes connections
+that came over the network; a remote host that the fleet reaches over the network cannot be
+switched off from the fleet (link it over SSH first). An address given with `--listen` is shown
+as such and cannot be changed in the UI.
 
 ## How it works
 
@@ -128,7 +136,7 @@ everything, so several daemons can share one machine.
 
 ```toml
 name = "workstation"
-listen = "127.0.0.1:7421"
+listen = "127.0.0.1:7421"     # "0.0.0.0:7421" = reachable from other devices (the switch in the UI)
 
 [agents]
 hibernateAfterSecs = 900      # 0 = never

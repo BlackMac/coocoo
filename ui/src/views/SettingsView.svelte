@@ -4,7 +4,7 @@
   import { bytes } from '../lib/format';
   import { notificationsEnabled, notificationsSupported, pushAvailable, pushPrefs, pushRequiresInstall, setNotifications, setPushPrefs } from '../lib/notify';
   import { clientId } from '../lib/track';
-  import type { HostInfo, InsightsSettings, PushDeviceInfo } from '../lib/protocol';
+  import type { HostInfo, InsightsSettings, NetworkInfo, PushDeviceInfo } from '../lib/protocol';
   import { ui, type ThemePref } from '../lib/ui.svelte';
   import { Copy, Laptop, Monitor, Moon, Plus, Server, Sun, Trash2, Cloud, Bell, Check, CircleAlert, Download, RefreshCw, RotateCcw } from '../lib/icons';
   import { desktopUpdate } from '../lib/desktop-update.svelte';
@@ -14,9 +14,6 @@
 
   $effect(() => fleet.watchStats());
 
-  // fleet.client is set once at startup and never replaced, so a plain const is enough.
-  const pairUrl = fleet.client ? `${fleet.client.httpOrigin}/#token=${encodeURIComponent(fleet.client.token)}` : '';
-  const loopback = $derived(/\/\/(127\.|localhost|\[::1\])/.test(pairUrl));
   let reveal = $state(false);
   let notify = $state(notificationsEnabled());
   let prefs = $state(pushPrefs());
@@ -124,7 +121,68 @@
     };
   }
 
-  const masked = $derived(pairUrl.replace(/token=[^&]+/, 'token=••••••••••••'));
+  // ─── Web & phone access: where each host's daemon listens ─────────────────────────────────
+  let netHostId = $state('');
+  const netHost = $derived(onlineHosts.find((h) => h.id === netHostId) ?? onlineHosts.find((h) => h.id === fleet.homeId) ?? onlineHosts[0]);
+  let network = $state<Record<string, NetworkInfo>>({});
+  let netBusy = $state(false);
+  let linkIndex = $state(0);
+  let showQr = $state(false);
+  const net = $derived(netHost ? network[netHost.id] : undefined);
+  const link = $derived(net?.links[Math.min(linkIndex, net.links.length - 1)]);
+  const masked = $derived(link ? link.url.replace(/token=[^&]+/, 'token=••••••••••••') : '');
+  /** The setting as stored: in the desktop fallback the daemon runs on loopback whatever it says. */
+  const netOn = $derived(net ? (net.overridden === 'fallback' ? !isLoopback(net.configured) : net.allowNetwork) : false);
+  /** A remote host reached by its fleet link over the network: switching it off would cut the link. */
+  const cutsFleetLink = $derived(!!net && netHost?.id !== fleet.homeId && net.connection === 'fleetLink');
+
+  function isLoopback(addr: string): boolean {
+    return /^(127\.|\[::1\]|\[::ffff:127\.)/.test(addr);
+  }
+
+  function port(addr: string): string {
+    return addr.slice(addr.lastIndexOf(':') + 1);
+  }
+
+  function loadNetwork(h: HostInfo) {
+    fleet
+      .call('system.network', undefined, h.id)
+      .then((n) => (network[h.id] = n))
+      .catch((err) => ui.error(`Could not load the network settings of ${h.name}`, err));
+  }
+
+  $effect(() => {
+    if (netHost && fleet.conn === 'open') loadNetwork(netHost);
+  });
+
+  function setNetwork(h: HostInfo, on: boolean, force = false) {
+    netBusy = true;
+    fleet
+      .call('system.network', { allowNetwork: on, force }, h.id)
+      .then((n) => {
+        network[h.id] = n;
+        linkIndex = 0;
+      })
+      .catch((err) => ui.error('Could not change network access', err))
+      .finally(() => (netBusy = false));
+  }
+
+  function toggleNetwork(h: HostInfo, n: NetworkInfo, on: boolean) {
+    if (on || n.overridden === 'fallback') return setNetwork(h, on);
+    const lose: string[] = [];
+    if (n.connection === 'network')
+      lose.push(`This ${fleet.native ? 'window' : 'browser'} is connected to ${h.name} over the network and loses its connection; afterwards Coocoo on ${h.name} can only be opened on that computer itself.`);
+    if (n.networkLinks > 0) lose.push(`${n.networkLinks === 1 ? 'One other host links' : `${n.networkLinks} other hosts link`} to ${h.name} over the network; those fleet links are cut.`);
+    if (!lose.length) return setNetwork(h, false);
+    ui.dialog = {
+      kind: 'confirm',
+      title: 'Limit to this computer',
+      message: `${lose.join(' ')} Continue?`,
+      action: 'Switch off network access',
+      danger: true,
+      run: () => setNetwork(h, false, true),
+    };
+  }
 </script>
 
 <div class="scroll">
@@ -174,16 +232,79 @@
     </section>
 
     <section>
-      <h2 class="section-title">Web &amp; phone access</h2>
-      <div class="card pad">
-        <p class="muted">Open this link on any device that can reach the daemon to use Coocoo in a browser. It contains the access token — treat it like a password.</p>
-        <div class="pair">
-          <code class="ellipsis">{reveal ? pairUrl : masked}</code>
-          <button class="btn sm" onclick={() => (reveal = !reveal)}>{reveal ? 'Hide' : 'Reveal'}</button>
-          <button class="btn sm primary" onclick={() => copy(pairUrl, 'Link')}><Copy size={13} /> Copy link</button>
-        </div>
-        {#if loopback}
-          <p class="hint">This daemon only listens on loopback. For phone access, run it with <code>--listen 0.0.0.0:7421</code> or expose it via Tailscale, then use that address.</p>
+      <h2 class="section-title">
+        Web &amp; phone access
+        {#if onlineHosts.length > 1 && netHost}
+          <select class="select host-pick" aria-label="Host" value={netHost.id} onchange={(e) => ((netHostId = e.currentTarget.value), (linkIndex = 0), (showQr = false))}>
+            {#each onlineHosts as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
+          </select>
+        {/if}
+      </h2>
+      <div class="card pad net">
+        {#if !netHost}
+          <p class="faint">No host is online.</p>
+        {:else if !net}
+          <p class="faint">Loading…</p>
+        {:else}
+          <div class="row">
+            <label class="lbl" for="net-switch">Allow access from other devices on your network</label>
+            <label class="switch">
+              <input
+                id="net-switch"
+                type="checkbox"
+                checked={netOn}
+                disabled={netBusy || net.overridden === 'commandLine' || (netOn && cutsFleetLink)}
+                onchange={(e) => {
+                  const on = e.currentTarget.checked;
+                  e.currentTarget.checked = netOn;
+                  toggleNetwork(netHost, net, on);
+                }}
+              />
+            </label>
+          </div>
+          {#if net.overridden === 'commandLine'}
+            <p class="hint">
+              Set on the command line: the daemon on {netHost.name} was started with <code>--listen {net.bound}</code>, which overrides this setting. Restart it without
+              <code>--listen</code> to change it here.
+            </p>
+          {:else if net.overridden === 'fallback'}
+            <p class="hint">
+              Port {port(net.configured)} is used by another program, so the app runs on a temporary port ({net.bound}) that only this computer can reach. The switch is saved
+              and applies when Coocoo starts again with port {port(net.configured)} free.
+            </p>
+          {:else if netOn && cutsFleetLink}
+            <p class="hint">This fleet reaches {netHost.name} over the network, so switching it to "this computer only" would cut the link. Link it over SSH first.</p>
+          {/if}
+          {#if net.allowNetwork}
+            {#if link}
+              <p class="muted">Open this link on a phone or another computer to use Coocoo on {netHost.name} in a browser:</p>
+              <div class="pair">
+                {#if net.links.length > 1}
+                  <select class="select" aria-label="Address" value={String(Math.min(linkIndex, net.links.length - 1))} onchange={(e) => (linkIndex = Number(e.currentTarget.value))}>
+                    {#each net.links as l, i (l.host)}
+                      <option value={String(i)}>{l.host}{l.kind === 'tailscale' ? ' (Tailscale)' : l.interface ? ` (${l.interface})` : ''}{l.proven ? ' · in use' : ''}</option>
+                    {/each}
+                  </select>
+                {/if}
+                <code class="ellipsis">{reveal ? link.url : masked}</code>
+                <button class="btn sm" onclick={() => (reveal = !reveal)}>{reveal ? 'Hide' : 'Reveal'}</button>
+                {#if link.qrSvg}<button class="btn sm" onclick={() => (showQr = !showQr)}>{showQr ? 'Hide QR' : 'QR code'}</button>{/if}
+                <button class="btn sm primary" onclick={() => copy(link.url, 'Link')}><Copy size={13} /> Copy link</button>
+              </div>
+              {#if showQr && link.qrSvg}
+                <!-- eslint-disable-next-line svelte/no-at-html-tags -- SVG generated by the daemon from the link -->
+                <div class="qr" aria-label="QR code of the link">{@html link.qrSvg}</div>
+              {/if}
+            {:else}
+              <p class="hint">Listening on {net.bound}, but no network address was found on {netHost.name}.</p>
+            {/if}
+          {:else if net.overridden !== 'fallback'}
+            <p class="muted">Off: only {netHost.id === fleet.homeId && fleet.native ? 'this computer' : `${netHost.name} itself`} can open Coocoo ({net.bound}). Switch it on to get a link for your phone or another computer.</p>
+          {/if}
+          <p class="faint small">
+            A link for other devices contains the access token — treat it like a password. The connection is plain HTTP, so use it on a trusted home or office network or a VPN such as
+            Tailscale. On macOS, the firewall may ask once whether Coocoo may accept incoming connections.
+          </p>
         {/if}
       </div>
     </section>
@@ -525,6 +646,44 @@
   .hint {
     margin: 10px 0 0 !important;
   }
+  .net {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .net p {
+    margin: 0;
+  }
+  .net .hint {
+    margin: 0 !important;
+  }
+  .net .pair .select {
+    width: auto;
+    max-width: 40%;
+    height: 28px;
+  }
+  .host-pick {
+    width: auto;
+    height: 26px;
+    margin-left: auto;
+    font-weight: 400;
+  }
+  .qr {
+    align-self: flex-start;
+    width: 220px;
+    max-width: 100%;
+    padding: 6px;
+    border-radius: var(--r);
+    background: #fff;
+    line-height: 0;
+  }
+  .qr :global(svg) {
+    width: 100%;
+    height: auto;
+  }
+  .small {
+    font-size: var(--fs-xs);
+  }
   .hint-card {
     border: 1px solid var(--line-2);
     border-radius: 10px;
@@ -681,6 +840,10 @@
     }
     .pair code {
       flex-basis: 100%;
+      order: -1;
+    }
+    .net .pair .select {
+      max-width: 100%;
     }
   }
   .update-card {

@@ -1,14 +1,15 @@
 //! `coocoo` — headless daemon and CLI.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use coocoo_core::{Config, Daemon, DaemonOptions, loopback};
+use coocoo_core::network::{self, Candidate};
+use coocoo_core::{Config, Daemon, DaemonOptions, ListenOverride, loopback};
 use coocoo_proto::Paths;
 
 #[derive(Parser)]
@@ -33,7 +34,7 @@ enum Command {
     Token,
     /// Print a link + QR code to open the web UI from a phone or another machine.
     Pair {
-        /// Address to put in the link (default: first non-loopback IPv4 address).
+        /// Address to put in the link (default: the addresses other devices can reach, LAN first).
         #[arg(long, value_name = "HOST")]
         address: Option<String>,
     },
@@ -91,9 +92,10 @@ fn serve(paths: Paths, listen: Option<SocketAddr>) -> anyhow::Result<ExitCode> {
         .build()
         .context("starting async runtime")?;
     runtime.block_on(async {
-        let daemon = Daemon::start(DaemonOptions { paths, listen }).await?;
-        eprintln!("coocoo {} listening on {} (host {})", env!("CARGO_PKG_VERSION"), daemon.local_addr, daemon.host_id);
-        if daemon.local_addr.ip().is_loopback() {
+        let daemon = Daemon::start(DaemonOptions { paths, listen: listen.map(ListenOverride::CommandLine) }).await?;
+        let addr = daemon.local_addr();
+        eprintln!("coocoo {} listening on {addr} (host {})", env!("CARGO_PKG_VERSION"), daemon.host_id);
+        if addr.ip().is_loopback() {
             eprintln!("loopback only — run `coocoo pair` for phone/LAN access options");
         }
         wait_for_signal().await;
@@ -168,13 +170,33 @@ fn pair(paths: &Paths, address: Option<String>) -> anyhow::Result<ExitCode> {
     let config = Config::load_or_create(paths)?;
     let listen = listen_addr(paths, &config);
     let port = listen.port();
-    let host = match address {
-        Some(address) => address,
-        None => lan_ipv4().map_or_else(|| "127.0.0.1".to_owned(), |ip| ip.to_string()),
+    if !network::is_network(listen) {
+        eprintln!(
+            "This daemon listens on {listen}: only this computer can reach it, so there is no link for other devices.\n\
+             Switch on \"Allow access from other devices\" in Hosts & Settings → Web & phone access,\n\
+             set `listen = \"0.0.0.0:{port}\"` in {} and restart, or run `coocoo serve --listen 0.0.0.0:{port}`.\n\
+             Over SSH instead: `ssh -L {port}:127.0.0.1:{port} <this-host>`, then open http://127.0.0.1:{port}/#token=… there.",
+            Config::path(paths).display()
+        );
+        if address.is_none() {
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    let links: Vec<String> = match address {
+        Some(host) => {
+            let host = host.trim_start_matches('[').trim_end_matches(']').to_owned();
+            vec![Candidate { host, kind: network::AddressKind::Other, interface: None }.url(port, &config.token)]
+        }
+        None => network::candidates(&network::interfaces(), network::route_ipv4(), listen)
+            .iter()
+            .map(|c| c.url(port, &config.token))
+            .collect(),
     };
-    let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
-    let url = format!("http://{host}:{port}/#token={}", config.token);
-    let qr = qrcode::QrCode::new(url.as_bytes()).context("encoding QR code")?;
+    let Some(first) = links.first() else {
+        eprintln!("No network address found on this machine; pass one with --address.");
+        return Ok(ExitCode::FAILURE);
+    };
+    let qr = qrcode::QrCode::new(first.as_bytes()).context("encoding QR code")?;
     let art = qr
         .render::<qrcode::render::unicode::Dense1x2>()
         .dark_color(qrcode::render::unicode::Dense1x2::Light)
@@ -182,26 +204,16 @@ fn pair(paths: &Paths, address: Option<String>) -> anyhow::Result<ExitCode> {
         .quiet_zone(true)
         .build();
     println!("{art}\n");
-    println!("Open on your phone or another machine:\n  {url}\n");
-    if listen.ip().is_loopback() {
-        eprintln!(
-            "warning: this daemon listens on {} (loopback only), so the link is unreachable from other devices.\n\
-             Restart it with `coocoo serve --listen 0.0.0.0:{port}` (or set `listen` in {}),\n\
-             or reach it through SSH: `ssh -L {port}:127.0.0.1:{port} <this-host>` and open http://127.0.0.1:{port}/#token=…",
-            listen,
-            Config::path(paths).display()
-        );
+    println!("Open on your phone or another machine:\n  {first}\n");
+    if links.len() > 1 {
+        println!("Other addresses of this machine:");
+        for link in &links[1..] {
+            println!("  {link}");
+        }
+        println!();
     }
+    println!("The link contains the access token and the connection is plain HTTP: use it on a trusted LAN or VPN.");
     Ok(ExitCode::SUCCESS)
-}
-
-/// First non-loopback IPv4 address: the source address the OS would use for an outbound
-/// route (a UDP "connect" sends no packets).
-fn lan_ipv4() -> Option<IpAddr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?;
-    let ip = socket.local_addr().ok()?.ip();
-    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
 fn status(paths: &Paths, listen: Option<SocketAddr>) -> anyhow::Result<ExitCode> {

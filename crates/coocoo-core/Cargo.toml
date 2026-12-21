@@ -40,6 +40,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "webpki-tokio", "ring", "tls12"] }
 base64.workspace = true
+qrcode = { workspace = true, features = ["svg"] }
 http-body-util = "0.1"
 
 [dev-dependencies]

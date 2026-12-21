@@ -44,6 +44,8 @@ pub(crate) struct App {
     /// Web Push sender (subscriptions, VAPID).
     pub push: Arc<crate::push::Push>,
     pub browser: Arc<Browser>,
+    /// Listen address and the `system.network` switch.
+    pub listen: crate::network::ListenState,
     pub peers: RwLock<Vec<Arc<PeerLink>>>,
     /// Becomes `true` once on shutdown; connection loops and the server watch it.
     pub shutdown: watch::Sender<bool>,
@@ -66,6 +68,8 @@ pub(crate) struct ConnState {
     pub peer: AtomicBool,
     /// `(client id, device)` the client named in `system.hello`, for the usage log.
     pub client: Mutex<Option<(String, String)>>,
+    /// Addresses of the underlying TCP connection.
+    pub addr: Option<crate::network::ConnAddr>,
 }
 
 impl ConnState {
@@ -135,7 +139,7 @@ pub(crate) struct Subsystems {
 }
 
 impl App {
-    pub fn new(paths: Paths, config: Config, emitter: Emitter, subsystems: Subsystems) -> Arc<App> {
+    pub fn new(paths: Paths, config: Config, emitter: Emitter, subsystems: Subsystems, listen: crate::network::ListenState) -> Arc<App> {
         let (detached_tx, _) = mpsc::channel(1);
         let resync = encode_event(events::SYSTEM_RESYNC, &config.host_id, &json!({})).expect("static event");
         let push = crate::push::Push::new(&paths);
@@ -152,6 +156,7 @@ impl App {
             insights: subsystems.insights,
             browser: subsystems.browser,
             push,
+            listen,
             peers: RwLock::new(Vec::new()),
             shutdown: watch::Sender::new(false),
             resync,
@@ -215,6 +220,7 @@ impl App {
 
     /// Cleanup when a client connection goes away.
     pub fn conn_closed(&self, conn_id: u64) {
+        self.listen.link_closed(conn_id);
         self.browser.conn_closed(conn_id);
         self.stats.conn_closed(conn_id);
         self.terminals.conn_closed(conn_id);
@@ -312,10 +318,14 @@ impl App {
                     conn.scope_local.store(local, Ordering::Relaxed);
                     if local {
                         conn.peer.store(true, Ordering::Relaxed);
+                        if let Some(addr) = conn.addr {
+                            self.listen.link_opened(caller.sink.id, addr.local);
+                        }
                     }
                 }
                 ok(json!({}))
             }
+            "system.network" => self.network_method(caller, p).await,
             _ => Err(ApiError::unknown_method(method)),
         }
     }

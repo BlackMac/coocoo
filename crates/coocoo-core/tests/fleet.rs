@@ -43,7 +43,7 @@ impl Drop for TempHome {
 }
 
 async fn start(home: &TempHome, listen: &str) -> Arc<Daemon> {
-    Daemon::start(DaemonOptions { paths: home.paths(), listen: Some(listen.parse().unwrap()) }).await.unwrap()
+    Daemon::start(DaemonOptions { paths: home.paths(), listen: Some(coocoo_core::ListenOverride::CommandLine(listen.parse().unwrap())) }).await.unwrap()
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -131,7 +131,7 @@ fn http_get(addr: SocketAddr, path: &str, host: &str) -> (u16, String) {
 async fn http_surface() {
     let home = TempHome::new("http");
     let daemon = start(&home, "127.0.0.1:0").await;
-    let addr = daemon.local_addr;
+    let addr = daemon.local_addr();
     let host = addr.to_string();
 
     let (status, body) = tokio::task::spawn_blocking(move || http_get(addr, "/api/health", &host)).await.unwrap();
@@ -418,7 +418,7 @@ async fn openai_api() {
     until_idle(&mut client, None, &local).await;
     until_idle(&mut client, Some(&b.host_id), &remote).await;
 
-    let addr = a.local_addr;
+    let addr = a.local_addr();
     let token = a.token.clone();
     let req = move |method: &'static str, path: String, token: String, body: String| {
         tokio::task::spawn_blocking(move || http_json(addr, method, &path, &token, &body))
@@ -530,7 +530,7 @@ async fn two_daemon_fleet() {
     assert_eq!(renamed["name"], json!("build-box"));
 
     // B goes away: A reports it offline and fails requests fast.
-    let b_addr = b.local_addr;
+    let b_addr = b.local_addr();
     client.events.clear();
     b.shutdown().await;
     drop(b);
@@ -590,7 +590,7 @@ async fn remote_browser_stream() {
     viewer1.call(None, "hosts.add", json!({ "kind": "direct", "url": b.ws_url(), "token": b.token })).await.unwrap();
 
     let tab = viewer1
-        .call(Some(&b_id), "browser.open", json!({ "profile": "default", "url": format!("http://{}/", b.local_addr) }))
+        .call(Some(&b_id), "browser.open", json!({ "profile": "default", "url": format!("http://{}/", b.local_addr()) }))
         .await
         .unwrap();
     let target_id = tab["targetId"].as_str().unwrap().to_owned();
@@ -622,4 +622,118 @@ async fn remote_browser_stream() {
     viewer2.call(Some(&b_id), "browser.stop", json!({ "profile": "default" })).await.unwrap();
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// IPv4 address of this machine's default route, if it has one (no packets are sent).
+fn lan_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+fn config_listen(home: &TempHome) -> String {
+    let text = std::fs::read_to_string(home.0.join("config/config.toml")).unwrap();
+    let table: toml::Table = toml::from_str(&text).unwrap();
+    table["listen"].as_str().unwrap().to_owned()
+}
+
+/// `system.network`: switching network access moves the listener (same port) without dropping
+/// loopback clients, stores `listen`, refuses to strand a network client without `force` and
+/// closes it with it; `--listen` is reported and not changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn network_switch() {
+    // A port outside the ephemeral range: outgoing connections on a busy machine may hold an
+    // ephemeral one on another address, which would make `0.0.0.0:<port>` fail.
+    let offset = (std::process::id() % 10_000) as u16;
+    let free = (0..10_000u16)
+        .map(|i| 20_000 + (i + offset) % 10_000)
+        .find(|p| std::net::TcpListener::bind(("0.0.0.0", *p)).is_ok())
+        .unwrap();
+    let config = format!("listen = \"127.0.0.1:{free}\"\n[browser]\nchromePath = \"/nonexistent/coocoo-test-chrome\"\n");
+    let home = TempHome::with_config("net", &config);
+    let daemon = Daemon::start(DaemonOptions { paths: home.paths(), listen: None }).await.unwrap();
+    let port = daemon.local_addr().port();
+    let mut client = Client::connect(&daemon).await;
+
+    let info = client.call(None, "system.network", json!(null)).await.unwrap();
+    assert_eq!(info["allowNetwork"], json!(false));
+    assert_eq!(info["bound"], json!(format!("127.0.0.1:{port}")));
+    assert_eq!(info["connection"], json!("local"));
+    assert_eq!(info["links"], json!([]), "no link for other devices while loopback-only");
+    assert!(info.get("overridden").is_none());
+
+    let info = client.call(None, "system.network", json!({ "allowNetwork": true })).await.unwrap();
+    assert_eq!(info["allowNetwork"], json!(true));
+    assert_eq!(info["bound"], json!(format!("0.0.0.0:{port}")));
+    assert_eq!(daemon.local_addr(), format!("0.0.0.0:{port}").parse().unwrap());
+    assert_eq!(config_listen(&home), format!("0.0.0.0:{port}"));
+    for link in info["links"].as_array().unwrap() {
+        let url = link["url"].as_str().unwrap();
+        assert!(!url.contains("//127.") && url.ends_with(&format!(":{port}/#token={}", daemon.token)), "{url}");
+    }
+    // The connection that flipped the switch keeps working; new loopback connections too.
+    client.call(None, "hosts.list", json!({})).await.unwrap();
+    let mut again = Client::connect(&daemon).await;
+    again.call(None, "hosts.list", json!({})).await.unwrap();
+
+    if let Some(ip) = lan_ip() {
+        let lan = SocketAddr::new(ip, port);
+        let host = lan.to_string();
+        let (status, _) = tokio::task::spawn_blocking(move || http_get(lan, "/api/health", &host)).await.unwrap();
+        assert_eq!(status, 200);
+        let url = format!("ws://{lan}/ws?token={}", daemon.token);
+        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let mut remote = Client { ws, next: 1, events: Vec::new() };
+        let info = remote.call(None, "system.network", json!(null)).await.unwrap();
+        assert_eq!(info["connection"], json!("network"));
+        assert_eq!(info["links"][0]["host"], json!(ip.to_string()), "the address in use comes first");
+        assert_eq!(info["links"][0]["proven"], json!(true));
+        // An HTTP keep-alive connection over the LAN address, opened before the switch.
+        let mut keep_alive = std::net::TcpStream::connect(lan).unwrap();
+        keep_alive.set_read_timeout(Some(STEP)).unwrap();
+        let request = format!("GET /api/health HTTP/1.1\r\nHost: {lan}\r\n\r\n");
+        keep_alive.write_all(request.as_bytes()).unwrap();
+        let mut buf = [0u8; 4096];
+        let n = keep_alive.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+        let err = remote.call(None, "system.network", json!({ "allowNetwork": false })).await.unwrap_err();
+        assert_eq!(err["code"], json!("conflict"));
+        let info = remote.call(None, "system.network", json!({ "allowNetwork": false, "force": true })).await.unwrap();
+        assert_eq!(info["allowNetwork"], json!(false));
+        // The network client is closed; the network address refuses connections.
+        let closed = tokio::time::timeout(STEP, async {
+            loop {
+                match remote.ws.next().await {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        });
+        closed.await.expect("network client not closed");
+        assert!(std::net::TcpStream::connect(lan).is_err());
+        // The keep-alive connection gets no more answers and is closed.
+        keep_alive.write_all(request.as_bytes()).unwrap();
+        let mut rest = String::new();
+        keep_alive.read_to_string(&mut rest).unwrap();
+        assert!(rest.starts_with("HTTP/1.1 503"), "{rest}");
+    } else {
+        client.call(None, "system.network", json!({ "allowNetwork": false })).await.unwrap();
+    }
+    assert_eq!(daemon.local_addr(), format!("127.0.0.1:{port}").parse().unwrap());
+    assert_eq!(config_listen(&home), format!("127.0.0.1:{port}"));
+    client.call(None, "hosts.list", json!({})).await.unwrap();
+    daemon.shutdown().await;
+
+    // `--listen` wins over config.toml and cannot be changed from the UI.
+    let forced = TempHome::new("net-cli");
+    let daemon = start(&forced, "127.0.0.1:0").await;
+    let mut client = Client::connect(&daemon).await;
+    let info = client.call(None, "system.network", json!(null)).await.unwrap();
+    assert_eq!(info["overridden"], json!("commandLine"));
+    assert_eq!(info["bound"], json!(daemon.local_addr().to_string()));
+    let err = client.call(None, "system.network", json!({ "allowNetwork": true })).await.unwrap_err();
+    assert_eq!(err["code"], json!("conflict"));
+    assert!(daemon.local_addr().ip().is_loopback());
+    daemon.shutdown().await;
 }

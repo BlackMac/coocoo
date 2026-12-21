@@ -1328,9 +1328,42 @@ export interface InsightsSettings {
   bytes: number;
 }
 
+/** A pairing link for other devices. */
+export interface NetworkLink {
+  /** IP address or host name. */
+  host: string;
+  kind: 'lan' | 'tailscale' | 'other';
+  interface?: string;
+  /** The asking client reached the daemon through this address. */
+  proven: boolean;
+  /** `http://host:port/#token=…` */
+  url: string;
+  /** QR code of `url` (SVG markup). */
+  qrSvg?: string;
+}
+
+/** `system.network` result: where the daemon listens and how other devices reach it. */
+export interface NetworkInfo {
+  /** Address the daemon listens on now. */
+  bound: string;
+  /** `listen` in config.toml. */
+  configured: string;
+  /** Other devices can connect (not loopback-only). */
+  allowNetwork: boolean;
+  /** `commandLine`: set with `--listen`; `fallback`: the desktop app runs on a temporary loopback port. */
+  overridden?: 'commandLine' | 'fallback';
+  /** How the asking connection reached the daemon. */
+  connection: 'local' | 'network' | 'fleetLink';
+  /** Fleet links of other hosts that reach this daemon over the network. */
+  networkLinks: number;
+  /** Most likely first; empty while loopback-only. */
+  links: NetworkLink[];
+}
+
 export interface Methods {
   'system.hello': [{ client?: { id: string; device: Device } } | undefined, { protocol: number; host: HostInfo; hosts: HostInfo[] }];
   'system.subscribe': [{ scope: 'all' | 'local' }, Ok];
+  'system.network': [{ allowNetwork?: boolean; force?: boolean } | undefined, NetworkInfo];
   'hosts.list': [Empty | undefined, HostInfo[]];
   'hosts.add': [AddHostParams, HostInfo];
   'hosts.remove': [{ id: string }, Ok];

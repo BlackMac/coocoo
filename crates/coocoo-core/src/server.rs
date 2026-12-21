@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Query, State, WebSocketUpgrade};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -21,7 +21,23 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .route("/api/health", get(health))
         .merge(crate::openai::routes())
         .fallback(crate::ui::serve)
+        .layer(axum::middleware::from_fn_with_state(app.clone(), stale_address))
         .with_state(app)
+}
+
+/// Keep-alive connections over an address the daemon no longer listens on (network access was
+/// switched off) get no more answers; the response closes them.
+async fn stale_address(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<crate::network::ConnAddr>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if crate::network::covers(app.listen.current(), addr.local) {
+        return next.run(request).await;
+    }
+    let body = Json(ApiError::unavailable("this daemon no longer accepts connections on this address"));
+    (StatusCode::SERVICE_UNAVAILABLE, [(header::CONNECTION, "close")], body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -34,6 +50,7 @@ struct WsQuery {
 
 async fn ws(
     State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<crate::network::ConnAddr>,
     Query(q): Query<WsQuery>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -48,7 +65,7 @@ async fn ws(
         Err(rejection) => return rejection.into_response(),
     };
     let scope_local = q.scope.as_deref() == Some("local");
-    upgrade.on_upgrade(move |socket| crate::conn::run(app, socket, scope_local))
+    upgrade.on_upgrade(move |socket| crate::conn::run(app, socket, scope_local, addr))
 }
 
 /// Unauthenticated liveness probe; CORS-open so UIs on other origins (desktop webview, dev

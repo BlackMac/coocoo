@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use coocoo_core::{Daemon, DaemonOptions};
+use coocoo_core::{Daemon, DaemonOptions, ListenOverride};
 use coocoo_proto::Paths;
 use serde::Deserialize;
 
@@ -62,12 +62,12 @@ impl Backend {
             }
             Probe::Busy(addr) => {
                 tracing::warn!(%addr, "configured listen address is in use; embedded daemon uses an ephemeral loopback port");
-                Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                Some(ListenOverride::Fallback(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)))
             }
             Probe::Free => None,
         };
         let daemon = Daemon::start(DaemonOptions { paths, listen }).await.context("starting the embedded coocoo daemon")?;
-        tracing::info!(addr = %daemon.local_addr, host = %daemon.host_id, "embedded coocoo daemon started");
+        tracing::info!(addr = %daemon.local_addr(), host = %daemon.host_id, "embedded coocoo daemon started");
         Ok(Self { ws_url: daemon.ws_url(), token: daemon.token.clone(), daemon: Some(daemon) })
     }
 }

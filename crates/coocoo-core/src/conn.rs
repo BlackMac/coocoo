@@ -14,6 +14,7 @@ use serde::Deserialize;
 use tokio::sync::{Semaphore, broadcast, mpsc};
 
 use crate::app::{App, Caller, ConnState, encode_reply};
+use crate::network::ConnAddr;
 
 /// Outbound queue per connection (responses, bus events, screencast frames).
 const QUEUE: usize = 512;
@@ -24,18 +25,22 @@ const WRITE_BATCH: usize = 64;
 const PING_EVERY: Duration = Duration::from_secs(30);
 const DEAD_AFTER_MS: i64 = 90_000;
 
-pub(crate) async fn run(app: Arc<App>, socket: WebSocket, scope_local: bool) {
+pub(crate) async fn run(app: Arc<App>, socket: WebSocket, scope_local: bool, addr: ConnAddr) {
     let id = app.next_conn_id();
     let (tx, mut rx) = mpsc::channel::<Arc<str>>(QUEUE);
     let sink = ConnSink::new(id, tx);
-    let state = Arc::new(ConnState::default());
+    let state = Arc::new(ConnState { addr: Some(addr), ..ConnState::default() });
     state.scope_local.store(scope_local, Ordering::Relaxed);
     state.peer.store(scope_local, Ordering::Relaxed);
+    if scope_local {
+        app.listen.link_opened(id, addr.local);
+    }
     // Subscribe before reading the first request so nothing after `system.hello` is missed.
     let bus = app.emitter.subscribe();
     let last_seen = AtomicI64::new(util::now_ms());
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut shutdown = app.shutdown.subscribe();
+    let mut bound = app.listen.bound.subscribe();
     tracing::debug!(conn = id, "connection opened");
 
     tokio::select! {
@@ -44,6 +49,14 @@ pub(crate) async fn run(app: Arc<App>, socket: WebSocket, scope_local: bool) {
         _ = forward_bus(bus, &sink, &state, &app.resync) => {}
         _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => {
             let _ = tokio::time::timeout(Duration::from_secs(1), ws_tx.send(Message::Close(None))).await;
+        }
+        // Network access was switched off: connections over the address that went away end
+        // (after the switch's own reply had a moment to go out).
+        _ = async {
+            let _ = bound.wait_for(|bound| !crate::network::covers(*bound, addr.local)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        } => {
+            tracing::info!(conn = id, local = %addr.local, "closing connection: the daemon no longer listens there");
         }
     }
     app.conn_closed(id);
