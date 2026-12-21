@@ -80,7 +80,7 @@
 <div class="req" class:compact>
   <div class="head">
     {#if p.method === 'secret'}<KeyRound size={14} />{:else}<MessageSquareText size={14} />{/if}
-    <span class="kind">{p.method === 'secret' ? 'Secret requested' : p.method === 'ask' ? (p.questions.length > 1 ? `${p.questions.length} questions` : 'Question') : p.method === 'form' ? 'Question' : p.method === 'confirm' ? 'Confirmation' : 'Input requested'}</span>
+    <span class="kind">{p.method === 'secret' ? 'Secret requested' : p.method === 'ask' ? (p.questions.length > 1 ? `${p.questions.length} questions` : 'Question') : p.method === 'form' ? 'Question' : p.method === 'confirm' ? 'Confirmation' : p.method === 'select' && p.approval ? 'Approval requested' : 'Input requested'}</span>
     <button class="btn ghost sm dismiss" disabled={busy} onclick={() => respond({ cancelled: true })}>{p.method === 'secret' ? 'Decline' : 'Dismiss'}</button>
   </div>
 
@@ -374,6 +374,23 @@
   }
   .form :global(label.other input[type='text']) {
     max-width: 360px;
+  }
+  /* A `<booldeck>`: one block per yes/no card. */
+  .form :global(.deck) {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .form :global(fieldset.card) {
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+  }
+  .form :global(.verdict) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 18px;
   }
   .form :global(pre) {
     margin: 0;

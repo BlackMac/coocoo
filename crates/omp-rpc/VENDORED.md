@@ -1,9 +1,14 @@
 # Vendored: omp-rpc
 
-Official Rust client for the omp RPC protocol, copied unmodified (except for removing the
-standalone `[workspace]` table from `Cargo.toml`) from
-https://github.com/can1357/oh-my-pi/tree/v19.1.1/sdk/rust/omp-rpc (MIT). `LICENSE` is the
-upstream repository license at that tag.
+Official Rust client for the omp RPC protocol, copied from
+https://github.com/can1357/oh-my-pi/tree/v19.8.6/sdk/rust/omp-rpc (MIT). `LICENSE` is the
+upstream repository license at that tag. Two changes against upstream:
 
-`src/wire.rs` is generated upstream from the RPC wire schema. To update, copy the directory from
-the omp tag matching the minimum supported omp version and re-apply the Cargo.toml change.
+- `Cargo.toml`: the standalone `[workspace]` table is removed.
+- `tests/smoke.rs`: the match on `UserContent` also covers `Audio`; upstream's test does not
+  compile at this tag (the variant was added to `wire.rs`, the test was not updated).
+
+`src/wire.rs` is generated upstream from the RPC wire schema. To update, copy `src`, `tests`,
+`README.md` and `Cargo.toml` from the omp tag to track and re-apply the changes above (drop the
+second once upstream compiles). Fields added by newer tags are optional or have defaults, so
+the client keeps decoding what an older omp sends.

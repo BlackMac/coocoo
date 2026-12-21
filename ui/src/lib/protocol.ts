@@ -708,6 +708,8 @@ export interface SelectUiPayload {
   options: string[];
   optionDetails?: SelectOptionDetail[];
   timeout?: number;
+  /** The select asks for a permission (a tool approval), not an answer (omp ≥ 19.5.1). */
+  approval?: boolean;
 }
 
 export interface ConfirmUiPayload {
@@ -840,7 +842,7 @@ export type UiResponse =
   | { value: string }
   | { confirmed: boolean }
   | { answers: AskAnswer[] }
-  | { data: Record<string, string | number | string[]> }
+  | { data: Record<string, string | number | string[] | boolean> }
   | { cancelled: true };
 
 // ─── Browser ──────────────────────────────────────────────────────────────────────────────────

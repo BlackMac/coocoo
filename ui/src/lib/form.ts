@@ -1,7 +1,8 @@
 // `form` requests: the HTML `<form>` of omp's `ask` tool (or an extension's `ui.formDialog`),
 // rendered from an allowlist and answered with its data (`{ data }` by control name).
 
-export type FormValue = string | number | string[];
+/** A control's submitted value; a boolean is a `<booldeck>` card's verdict. */
+export type FormValue = string | number | string[] | boolean;
 
 const HTML_TAGS = new Set([
   'form', 'p', 'br', 'hr', 'div', 'span', 'small', 'strong', 'b', 'em', 'i', 'u', 's', 'code', 'pre', 'kbd', 'blockquote',
@@ -46,6 +47,7 @@ function sanitizeNode(node: Node, inSvg: boolean): Node | null {
   if (node.nodeType !== Node.ELEMENT_NODE) return null;
   const el = node as Element;
   const tag = el.localName.toLowerCase();
+  if (tag === 'booldeck' && !inSvg) return deck(el);
   const svg = inSvg || tag === 'svg';
   if (svg ? !SVG_TAGS.has(tag) : !HTML_TAGS.has(tag) || tag === 'form') {
     // An unknown wrapper keeps its text and allowed children; script-like content goes entirely.
@@ -81,6 +83,55 @@ function sanitizeNode(node: Node, inSvg: boolean): Node | null {
   return out;
 }
 
+/** A `yes`/`no` label attribute, whitespace collapsed; undefined when absent or blank. */
+function sideLabel(el: Element, side: 'yes' | 'no'): string | undefined {
+  return el.getAttribute(side)?.replace(/\s+/g, ' ').trim() || undefined;
+}
+
+/**
+ * omp's `<booldeck>`: a deck of yes/no `<card name>`s (swiped in omp's own UIs). Here each card is
+ * a block with its content and the two answers; a card with neither chosen is skipped and left
+ * out of the data, as omp expects. Anything in the deck that is not a card is dropped, as in omp.
+ */
+function deck(el: Element): Node {
+  const out = document.createElement('div');
+  out.className = 'deck';
+  const yes = sideLabel(el, 'yes') ?? 'Yes';
+  const no = sideLabel(el, 'no') ?? 'No';
+  for (const card of Array.from(el.querySelectorAll('card'))) {
+    const block = document.createElement('fieldset');
+    block.className = 'card';
+    for (const child of Array.from(card.childNodes)) {
+      const clean = sanitizeNode(child, false);
+      if (clean) block.append(clean);
+    }
+    const name = card.getAttribute('name') ?? '';
+    if (name) {
+      const verdict = document.createElement('div');
+      verdict.className = 'verdict';
+      let picked: HTMLInputElement | undefined;
+      for (const [value, text] of [['true', sideLabel(card, 'yes') ?? yes], ['false', sideLabel(card, 'no') ?? no]]) {
+        const label = document.createElement('label');
+        const input = document.createElement('input');
+        input.type = 'radio';
+        input.name = name;
+        input.value = value;
+        input.dataset.bool = '';
+        // A second click takes the answer back: the card is skipped.
+        input.addEventListener('click', () => {
+          if (picked === input) input.checked = false;
+          picked = input.checked ? input : undefined;
+        });
+        label.append(input, text);
+        verdict.append(label);
+      }
+      block.append(verdict);
+    }
+    out.append(block);
+  }
+  return out;
+}
+
 /** Controls named `name` of one kind. */
 function group(form: HTMLFormElement, type: 'radio' | 'checkbox', name: string): HTMLInputElement[] {
   return Array.from(form.querySelectorAll<HTMLInputElement>(`input[type="${type}"]`)).filter((i) => i.name === name);
@@ -92,7 +143,7 @@ function addOthers(form: HTMLFormElement) {
   for (const input of Array.from(form.querySelectorAll<HTMLInputElement>('input[type="radio"], input[type="checkbox"]'))) {
     const type = input.type as 'radio' | 'checkbox';
     const name = input.name;
-    if (!name || seen.has(`${type}:${name}`)) continue;
+    if (!name || input.dataset.bool !== undefined || seen.has(`${type}:${name}`)) continue;
     seen.add(`${type}:${name}`);
     const members = group(form, type, name);
     if (type === 'checkbox' && members.length < 2) continue;
@@ -129,6 +180,10 @@ export function formData(form: HTMLFormElement): Record<string, FormValue> {
       if (!name || el.dataset.otherText !== undefined) continue;
       if (el.type === 'radio') {
         if (!el.checked) continue;
+        if (el.dataset.bool !== undefined) {
+          data[name] = el.value === 'true';
+          continue;
+        }
         const value = el.dataset.other !== undefined ? otherText(el) : el.value;
         if (value) data[name] = value;
       } else if (el.type === 'checkbox') {

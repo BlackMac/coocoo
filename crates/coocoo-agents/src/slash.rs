@@ -18,7 +18,7 @@ const MOVE: &str = "Coocoo manages the agent's directory: after it, the diff, th
 const TUI_ONLY: &str = "It needs omp's terminal UI (editor, clipboard or HUD), which Coocoo does not have.";
 
 const HIDDEN: &[Hidden] = &[
-    Hidden { names: &["move"], sub: None, reason: MOVE },
+    Hidden { names: &["move", "cd"], sub: None, reason: MOVE },
     Hidden {
         names: &["wt", "worktree"],
         sub: None,
@@ -29,7 +29,7 @@ const HIDDEN: &[Hidden] = &[
         sub: Some("delete"),
         reason: "It deletes the session file Coocoo resumes the agent from. Delete the agent in Coocoo instead.",
     },
-    Hidden { names: &["pin"], sub: None, reason: "It pins omp's resume list, which Coocoo does not use." },
+    Hidden { names: &["pin", "unpin"], sub: None, reason: "It changes omp's resume list, which Coocoo does not use." },
     Hidden {
         names: &["trace"],
         sub: None,
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn catalog_drops_hidden_builtins_and_subcommands() {
         let out = filter(vec![
-            cmd("move", "builtin", &[], Some("[<path>]"), &[]),
+            cmd("move", "builtin", &["cd"], Some("[<path>]"), &[]),
             cmd("wt", "builtin", &["worktree"], None, &[]),
             cmd("session", "builtin", &[], Some("[info|delete|pin [account]]"), &[("info", None), ("delete", None), ("pin", Some("[account]"))]),
             cmd("todo", "builtin", &[], Some("<subcommand>"), &[("edit", None), ("append", Some("[<phase>] <task...>"))]),
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn typed_hidden_commands_are_refused() {
-        for text in ["/wt feature", "/worktree", "/session delete", "/session  DELETE", "/move /tmp", "/todo edit", "/session:delete"] {
+        for text in ["/wt feature", "/worktree", "/session delete", "/session  DELETE", "/move /tmp", "/cd /tmp", "/unpin", "/todo edit", "/session:delete"] {
             assert!(refused(text).is_some(), "{text}");
         }
         assert_eq!(refused("/session DELETE now").map(|(c, _)| c).as_deref(), Some("/session delete"));

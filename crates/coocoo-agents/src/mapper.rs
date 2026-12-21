@@ -782,10 +782,12 @@ fn image_marker(text: &mut String, images: usize) {
     }
 }
 
-/// Text parts joined by newlines, and the image parts.
+/// Text parts joined by newlines, and the image parts. Audio attachments (omp ≥ 19.8) are not
+/// stored; the text says how many there were.
 fn split_parts(parts: Vec<UserContent>) -> (String, Vec<ImageContent>) {
     let mut text = String::new();
     let mut images = Vec::new();
+    let mut audio = 0;
     for part in parts {
         match part {
             UserContent::Text(t) => {
@@ -797,7 +799,14 @@ fn split_parts(parts: Vec<UserContent>) -> (String, Vec<ImageContent>) {
                 }
             }
             UserContent::Image(image) => images.push(image),
+            UserContent::Audio(_) => audio += 1,
         }
+    }
+    if audio > 0 {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("[{audio} audio clip{}]", if audio == 1 { "" } else { "s" }));
     }
     (text, images)
 }
