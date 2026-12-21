@@ -136,6 +136,9 @@ struct PromptParams {
     /// `keep` (default), `auto` or `fresh`: whether the prompt starts a new task in a fresh omp
     /// session ([`crate::fresh`]).
     context: Option<String>,
+    /// With a fresh session: `auto` (default) starts it with Coocoo's handoff note, `none`
+    /// without one.
+    handoff: Option<String>,
     /// Who asked for a fresh context (`schedule`; usage log only, not a request parameter).
     #[serde(skip)]
     trigger: Option<&'static str>,
@@ -533,6 +536,7 @@ impl Agents {
             subagents: 0,
             pinned_at: None,
             role: p.role,
+            session_cut: None,
         };
         let mut state = State::new(summary, Life::Starting);
         if prompt.is_some() || !p.images.is_empty() {
@@ -589,6 +593,11 @@ impl Agents {
             Some("fresh") => ContextMode::Fresh,
             Some(other) => return Err(ApiError::invalid(format!("unknown context `{other}`"))),
         };
+        let with_note = match p.handoff.as_deref() {
+            None | Some("auto") => true,
+            Some("none") => false,
+            Some(other) => return Err(ApiError::invalid(format!("unknown handoff `{other}`"))),
+        };
         let agent = self.get(&p.id)?;
         self.refuse_while_draining()?;
         // A coordinator begins every day with a fresh session.
@@ -638,7 +647,7 @@ impl Agents {
                     ContextMode::NewDay => "day",
                     _ => "user",
                 });
-                self.start_fresh(&agent, &p.message, images.clone(), trigger).await?;
+                self.start_fresh(&agent, &p.message, images.clone(), trigger, with_note).await?;
                 agent.state.lock().begin_prompt();
             }
             // The coordinator's session of today begins with this prompt.
@@ -667,19 +676,20 @@ impl Agents {
 
     /// Prompt (or queue a follow-up for) agent `id` with plain text.
     pub(crate) async fn prompt_text(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, trigger: None }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, trigger: None }).await
     }
 
     /// Prompt agent `id` for a scheduled run; with `fresh` in a fresh omp session.
     pub(crate) async fn prompt_scheduled(self: &Arc<Self>, id: &str, message: String, fresh: bool) -> ApiResult<Value> {
         let context = fresh.then(|| "fresh".to_owned());
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, trigger: Some("schedule") }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, trigger: Some("schedule") }).await
     }
 
     /// Prompt the coordinator `id` for its round, in a fresh omp session.
     pub(crate) async fn prompt_round(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         let context = Some("fresh".to_owned());
-        let sent = self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, trigger: Some("round") }).await;
+        let sent =
+            self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, trigger: Some("round") }).await;
         if sent.is_err() {
             self.rounds.lock().remove(id);
         }

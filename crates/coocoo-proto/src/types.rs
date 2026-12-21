@@ -594,6 +594,10 @@ pub struct AgentSummary {
     /// take back (until the next prompt).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_undo: Option<u64>,
+    /// The fresh start the current omp session began with; `None` while the agent is in its
+    /// first session. It stays until the next fresh start (or goes back with `agents.keepContext`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cut: Option<SessionCut>,
     /// All omp sessions of the agent together (`agents.prompt` with a fresh context starts a new one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
@@ -624,6 +628,16 @@ pub struct AgentSummary {
     /// A special job it has in its project (`coordinators.set`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<AgentRole>,
+}
+
+/// Where an agent's current omp session begins in its chat ([`AgentSummary::session_cut`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCut {
+    /// `seq` of the `contextCut` timeline item: what follows it belongs to the session.
+    pub seq: u64,
+    /// When the fresh start happened (Unix ms).
+    pub at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

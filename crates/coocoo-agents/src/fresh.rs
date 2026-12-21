@@ -7,11 +7,14 @@
 //!   context is large and the agent has been idle for a while, [`Agents::fresh_after`]).
 //! - The session left stays on disk and in `meta.json`; `agents.keepContext` takes the latest
 //!   fresh start back until the next prompt.
+//! - `handoff: "none"` leaves the note out, for a caller whose prompt carries all the new session
+//!   should know (an assistant with a memory of its own).
+//! - `AgentSummary.sessionCut` says where in the chat the current session begins.
 
 use std::sync::Arc;
 
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentSummary, ApiError, ApiResult, DiffFile, DiffResult, ItemKind};
+use coocoo_proto::{AgentSummary, ApiError, ApiResult, DiffFile, DiffResult, ItemKind, SessionCut};
 use omp_rpc::{Client, ImageContent, SetSessionNameCommand};
 use serde_json::json;
 
@@ -48,6 +51,7 @@ impl Agents {
         prompt: &str,
         images: Option<Vec<ImageContent>>,
         trigger: &'static str,
+        with_note: bool,
     ) -> ApiResult<()> {
         let (session, todos, cwd, tokens, idle_ms) = {
             let st = agent.state.lock();
@@ -65,22 +69,27 @@ impl Agents {
             // Nothing was said in this chat yet: its session is as fresh as one gets.
             return Ok(());
         }
-        let note = Handoff { tasks: &tasks, todos: &todos, changes: changes.as_deref(), cwd: &cwd, session_file: &session }.render();
+        // Without a note the cut still shows in the chat, with nothing to unfold.
+        let note = with_note
+            .then(|| Handoff { tasks: &tasks, todos: &todos, changes: changes.as_deref(), cwd: &cwd, session_file: &session }.render());
 
         self.stop_process(agent, Life::Hibernated, None).await?;
-        if agent.state.lock().leave_session(now_ms()).is_none() {
+        let now = now_ms();
+        if agent.state.lock().leave_session(now).is_none() {
             return Ok(());
         }
-        let seq = self.push_item(agent, ItemKind::ContextCut, note.clone()).await;
+        let seq = self.push_item(agent, ItemKind::ContextCut, note.clone().unwrap_or_default()).await;
         {
             let mut st = agent.state.lock();
-            st.handoff = Some(note);
+            st.handoff = note;
             st.cut_images = images;
-            st.cut = seq.map(|seq| Cut { seq, prompt: prompt.to_owned(), previous: session });
+            let before = st.summary.session_cut;
+            st.cut = seq.map(|seq| Cut { seq, prompt: prompt.to_owned(), previous: session, before });
             st.summary.fresh_undo = seq;
+            st.summary.session_cut = seq.map(|seq| SessionCut { seq, at: now }).or(before);
         }
         self.record_agent(agent, "context.fresh", |event| {
-            let event = event.ms(idle_ms).meta("trigger", trigger);
+            let event = event.ms(idle_ms).meta("trigger", trigger).meta("note", with_note);
             match tokens {
                 Some(tokens) => event.meta("tokens", tokens),
                 None => event,

@@ -12,6 +12,9 @@
 //!   decided; during a round, when nobody watches, it is refused instead.
 //! - **Rules** the user gave it (which model for which kind of task, what to keep) live in the
 //!   project, [`RULES_PATH`]; the coordinator reads and extends them itself.
+//! - **A persona's assistant** (the agent in the directory of a project with a persona, such as a
+//!   personal assistant that hands work to helpers in several projects) gets the tidying tools
+//!   without the role: for the agents it started, wherever they work, with the same confirmations.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,6 +96,17 @@ struct ProjectParams {
 struct RulesSaveParams {
     project_id: String,
     text: String,
+}
+
+/// Whose agents an agent may archive and delete with its tools ([`Agents::manages`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Manages {
+    Nothing,
+    /// A coordinator: the agents of its project.
+    Project,
+    /// A persona's assistant: the agents it started (it, or an earlier agent of its project, is
+    /// their parent), in any project.
+    Started,
 }
 
 /// A dialog of Coocoo's own at the coordinator's chat: answered through `agents.respond`.
@@ -566,24 +580,63 @@ impl Agents {
         why
     }
 
-    /// The agent `target` that the coordinator `caller` may manage: one of its own project on
-    /// this host, not itself.
-    fn managed(&self, caller: &str, target: &str) -> ApiResult<(Coordinator, AgentSummary)> {
-        let c = self.coordinator_of(caller).ok_or_else(|| ApiError::invalid("only the project's coordinator can archive or delete agents"))?;
-        if target == caller {
+    /// Whose agents the agent `summary` may archive and delete: a coordinator its project's, the
+    /// assistant of a project with a persona (in the project directory, started by nobody) the
+    /// ones it started.
+    pub(crate) async fn manages(&self, summary: &AgentSummary) -> Manages {
+        if summary.role == Some(AgentRole::Coordinator) {
+            return Manages::Project;
+        }
+        match &summary.project_id {
+            Some(project_id) if summary.worktree.is_none() && summary.parent_id.is_none() => match self.project(project_id).await {
+                Ok(project) if project.persona.is_some() => Manages::Started,
+                _ => Manages::Nothing,
+            },
+            _ => Manages::Nothing,
+        }
+    }
+
+    /// The agent `target` that `caller` may archive or delete: on this host, not itself, and
+    /// within what `manages` says `caller` (`me`) manages, as of now.
+    fn managed(&self, me: &AgentSummary, manages: Manages, target: &str) -> ApiResult<AgentSummary> {
+        let (allowed, scope) = match manages {
+            Manages::Project => (self.coordinator_of(&me.id).is_some(), "the agents of your project on this host"),
+            Manages::Started => (true, "the agents you started on this host"),
+            Manages::Nothing => (false, ""),
+        };
+        if !allowed {
+            return Err(ApiError::invalid("only a project's coordinator or a persona's assistant can archive or delete agents"));
+        }
+        if target == me.id {
             return Err(ApiError::invalid("you cannot archive or delete yourself"));
         }
-        let outside = || ApiError::invalid(format!("agent {target} is not one of your project on this host; you manage only those"));
+        let outside = || ApiError::invalid(format!("agent {target} is not yours to manage: you manage only {scope}"));
         let summary = self.get(target).map_err(|_| outside())?.summary();
-        if summary.project_id.as_deref() != Some(c.project_id.as_str()) {
+        let mine = match manages {
+            Manages::Project => summary.project_id == me.project_id,
+            // Started by this agent, or by another agent of its project: the assistant of an
+            // earlier day is the same assistant.
+            Manages::Started => summary.parent_id.as_deref().is_some_and(|parent| {
+                parent == me.id || self.summary(parent).is_some_and(|p| p.project_id.is_some() && p.project_id == me.project_id)
+            }),
+            Manages::Nothing => false,
+        };
+        if !mine {
             return Err(outside());
         }
-        Ok((c, summary))
+        Ok(summary)
+    }
+
+    /// [`Agents::managed`] for a tool call of `caller` (blocks on the project lookup).
+    fn managed_by(&self, caller: &str, target: &str) -> ApiResult<AgentSummary> {
+        let me = self.get(caller)?.summary();
+        let manages = self.handle().block_on(self.manages(&me));
+        self.managed(&me, manages, target)
     }
 
     /// `coocoo_agent_archive`.
     pub(crate) fn coordinator_archive(self: &Arc<Self>, caller: &str, target: &str, ctx: &HostToolContext) -> ApiResult<String> {
-        let (_, summary) = self.managed(caller, target)?;
+        let summary = self.managed_by(caller, target)?;
         let title = &summary.title;
         if summary.status == AgentStatus::Stopped {
             return Ok(format!("“{title}” is archived already."));
@@ -610,7 +663,7 @@ impl Agents {
     /// `coocoo_agent_delete`: the agent with its worktree and branch. Deleted right away when
     /// nothing is lost and nobody relies on it; else only after the user confirmed it.
     pub(crate) fn coordinator_delete(self: &Arc<Self>, caller: &str, target: &str, ctx: &HostToolContext) -> ApiResult<String> {
-        let (c, summary) = self.managed(caller, target)?;
+        let summary = self.managed_by(caller, target)?;
         let title = &summary.title;
         let Some(worktree) = &summary.worktree else {
             return Err(ApiError::invalid(format!(
@@ -618,8 +671,12 @@ impl Agents {
             )));
         };
         // Looked at now, not taken from an earlier listing.
-        let project: Project = serde_json::from_value(self.call_as(caller, "projects.refresh", json!({ "id": c.project_id }))?)?;
-        let state = project.git.as_ref().and_then(|git| git.worktrees.iter().find(|w| !w.is_main && same_dir(&w.path, &worktree.path)));
+        let project: Option<Project> = match &summary.project_id {
+            Some(project_id) => Some(serde_json::from_value(self.call_as(caller, "projects.refresh", json!({ "id": project_id }))?)?),
+            None => None,
+        };
+        let git = project.as_ref().and_then(|project| project.git.as_ref());
+        let state = git.and_then(|git| git.worktrees.iter().find(|w| !w.is_main && same_dir(&w.path, &worktree.path)));
         let loss = state.map(worktree_loss).unwrap_or_default();
         let mut why = self.keep_reasons(&summary);
         why.extend(loss.iter().cloned());
@@ -783,15 +840,39 @@ mod tests {
     #[test]
     fn a_coordinator_manages_only_its_own_projects_agents() {
         let (agents, root) = fleet(3);
-        add(&agents, "mine", "p", Life::Hibernated, |_| {});
+        let c = agents.summary("c").unwrap();
+        let mine = add(&agents, "mine", "p", Life::Hibernated, |_| {});
         add(&agents, "theirs", "q", Life::Hibernated, |_| {});
-        assert_eq!(agents.managed("c", "mine").unwrap().1.id, "mine");
-        for (caller, target) in [("c", "theirs"), ("c", "gone"), ("c", "c"), ("mine", "c"), ("theirs", "mine")] {
-            assert!(agents.managed(caller, target).is_err(), "{caller} → {target}");
+        assert_eq!(agents.managed(&c, Manages::Project, "mine").unwrap().id, "mine");
+        for target in ["theirs", "gone", "c"] {
+            assert!(agents.managed(&c, Manages::Project, target).is_err(), "{target}");
         }
-        // Switched off, it manages nothing.
+        // An ordinary agent manages nothing, and neither does a coordinator switched off.
+        assert!(agents.managed(&mine, Manages::Nothing, "c").is_err());
         agents.coordinators.lock()[0].enabled = false;
-        assert!(agents.managed("c", "mine").is_err());
+        assert!(agents.managed(&c, Manages::Project, "mine").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_assistant_manages_the_agents_it_started_in_any_project() {
+        let (agents, root) = fleet(3);
+        let today = add(&agents, "today", "persona", Life::Hibernated, |_| {});
+        add(&agents, "yesterday", "persona", Life::Stopped, |_| {});
+        add(&agents, "helper", "code", Life::Hibernated, |s| s.parent_id = Some("today".into()));
+        add(&agents, "older-helper", "code", Life::Hibernated, |s| s.parent_id = Some("yesterday".into()));
+        add(&agents, "homeless", "code", Life::Hibernated, |s| (s.project_id, s.parent_id) = (None, Some("today".into())));
+        // Started by somebody else, by the user, or by one of the helpers in another project.
+        add(&agents, "foreign", "code", Life::Hibernated, |s| s.parent_id = Some("c".into()));
+        add(&agents, "users", "code", Life::Hibernated, |_| {});
+        add(&agents, "grandchild", "code", Life::Hibernated, |s| s.parent_id = Some("helper".into()));
+        add(&agents, "orphan", "code", Life::Hibernated, |s| s.parent_id = Some("deleted".into()));
+        for target in ["helper", "older-helper", "homeless"] {
+            assert_eq!(agents.managed(&today, Manages::Started, target).unwrap().id, target);
+        }
+        for target in ["foreign", "users", "grandchild", "orphan", "yesterday", "today", "gone"] {
+            assert!(agents.managed(&today, Manages::Started, target).is_err(), "{target}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

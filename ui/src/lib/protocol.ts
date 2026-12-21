@@ -336,6 +336,9 @@ export interface AgentSummary {
   freshAfter?: number;
   /** `seq` of the `contextCut` item whose fresh start `agents.keepContext` can still take back. */
   freshUndo?: number;
+  /** The fresh start the current omp session began with (`seq` of its `contextCut` item and
+   *  when); unset in the agent's first session. */
+  sessionCut?: { seq: number; at: number };
   /** All omp sessions of the agent together. */
   costUsd?: number;
   tokens?: number;
@@ -1406,7 +1409,7 @@ export interface Methods {
    *  while the agent is in a turn), `auto` does so once `AgentSummary.freshAfter` has passed,
    *  `keep` (default) goes on in the agent's session. */
   'agents.prompt': [
-    { id: string; message: string; mode?: 'auto' | 'steer' | 'aside' | 'followUp'; images?: ImageInput[]; context?: PromptContext },
+    { id: string; message: string; mode?: 'auto' | 'steer' | 'aside' | 'followUp'; images?: ImageInput[]; context?: PromptContext; handoff?: 'auto' | 'none' },
     Ok,
   ];
   /** Takes the latest fresh start back (`AgentSummary.freshUndo`): the earlier session continues

@@ -233,6 +233,14 @@ With `keepAwake = true`, agents working in the project directory are never hiber
 idle (`hibernateAfterSecs`); agents in its worktrees still are, and *Hibernate* in the agent menu
 still works.
 
+An assistant usually hands work to helper agents in other projects. The agent in the persona
+project's directory can tidy up after them: it gets `coocoo_agent_archive` and
+`coocoo_agent_delete` (see *Project coordinator* for what they do without asking and when Coocoo
+asks you first) for the agents it started, in whatever project they work, and `coocoo_models`.
+An assistant that begins its day in a fresh session of the same chat can leave Coocoo's handoff
+note out (`agents.prompt` with `context: "fresh"` and `handoff: "none"`) and bring its own memory;
+`AgentSummary.sessionCut` tells its apps where in the chat the day begins.
+
 ## Project coordinator
 
 In the project view, *Coordinator → Set up…* creates one agent with a special role in the project

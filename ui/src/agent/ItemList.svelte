@@ -94,7 +94,9 @@
     <div class="cut">
       <div class="notice">
         <span>New task, fresh context</span>
-        <button class="btn ghost sm" aria-expanded={!!notes[item.id]} onclick={() => (notes[item.id] = !notes[item.id])}>{notes[item.id] ? 'Hide handoff' : 'Show handoff'}</button>
+        {#if item.text}
+          <button class="btn ghost sm" aria-expanded={!!notes[item.id]} onclick={() => (notes[item.id] = !notes[item.id])}>{notes[item.id] ? 'Hide handoff' : 'Show handoff'}</button>
+        {/if}
         {#if onkeepcontext && freshUndo === item.seq}
           <button class="btn sm" onclick={onkeepcontext} title="Sets the fresh session aside and sends your message to the earlier conversation instead">Continue with full context</button>
         {/if}

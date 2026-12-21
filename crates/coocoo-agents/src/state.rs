@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::time::{Duration, Instant};
 
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, ApiError, ApiResult, SlashCommand, TodoPhase, TodoSummary, UiRequest};
+use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, ApiError, ApiResult, SessionCut, SlashCommand, TodoPhase, TodoSummary, UiRequest};
 use omp_rpc::{Client, ImageContent, PromptStatus};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,9 @@ pub(crate) struct Cut {
     pub prompt: String,
     /// The session file the agent left.
     pub previous: String,
+    /// Where that session began ([`AgentSummary::session_cut`] before this fresh start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<SessionCut>,
 }
 
 /// `meta.json`.
@@ -357,6 +360,7 @@ impl State {
         self.cut_images = None;
         self.summary.fresh_undo = None;
         let at = self.past_sessions.iter().rposition(|s| s.file == cut.previous)?;
+        self.summary.session_cut = cut.before;
         if let Some(fresh) = self.summary.session_file.take() {
             self.archive_session(fresh, now);
         }
@@ -600,6 +604,7 @@ pub(crate) mod tests {
         AgentSummary {
             pinned_at: None,
             role: None,
+            session_cut: None,
             id: "a1".into(),
             host_id: "h".into(),
             project_id: None,
@@ -837,7 +842,8 @@ pub(crate) mod tests {
         assert_eq!(st.leave_session(8), None, "no session, nothing to leave");
 
         // The fresh session ran for 1.5: the total is 5.5.
-        st.cut = Some(Cut { seq: 12, prompt: "next task".into(), previous: "/s/old.jsonl".into() });
+        st.cut = Some(Cut { seq: 12, prompt: "next task".into(), previous: "/s/old.jsonl".into(), before: Some(SessionCut { seq: 3, at: 5 }) });
+        st.summary.session_cut = Some(SessionCut { seq: 12, at: 9 });
         st.summary.fresh_undo = Some(12);
         st.handoff = Some("note".into());
         st.summary.session_file = Some("/s/fresh.jsonl".into());
@@ -850,6 +856,8 @@ pub(crate) mod tests {
         // omp reports 4.0 for the old session again: 1.5 + 4.0, as before.
         assert_eq!(st.past_totals(), (1.5, 150));
         assert_eq!((st.summary.fresh_undo, st.handoff.as_deref(), st.cut.as_ref()), (None, None, None));
+        // The session it is back in began at the cut before.
+        assert_eq!(st.summary.session_cut, Some(SessionCut { seq: 3, at: 5 }));
         assert!(st.rejoin_session(10).is_none(), "taken back once");
     }
 

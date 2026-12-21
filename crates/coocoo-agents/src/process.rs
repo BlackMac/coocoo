@@ -367,7 +367,10 @@ impl Agents {
         // Who else works here as of this start: a resumed agent gets the current list, so notices
         // queued while it slept are covered.
         let mut appendix = crate::tools::SYSTEM_APPENDIX.to_owned();
-        let coordinator = agent.state.lock().summary.role == Some(AgentRole::Coordinator);
+        let summary = agent.summary();
+        let coordinator = summary.role == Some(AgentRole::Coordinator);
+        // A coordinator and a persona's assistant get the tools to tidy up after other agents.
+        let manages = self.manages(&summary).await;
         for part in [coordinator.then(|| crate::coordinator::ROLE_APPENDIX.to_owned()), self.coworker_prompt(agent)].into_iter().flatten() {
             appendix.push_str("\n\n");
             appendix.push_str(&part);
@@ -392,7 +395,7 @@ impl Agents {
                 cdp_url,
                 agent_id: agent.id.clone(),
                 host_id: self.host_id().to_owned(),
-                tools: crate::tools::host_tools(self, &agent.id, orchestrator.clone(), done_action, coordinator),
+                tools: crate::tools::host_tools(self, &agent.id, orchestrator.clone(), done_action, manages),
                 env: secrets.env,
                 appendix,
             }

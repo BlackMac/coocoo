@@ -17,6 +17,7 @@ use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::Agents;
+use crate::coordinator::Manages;
 
 /// Upper bound for `coocoo_wait.timeoutSec`.
 const MAX_WAIT_SECS: u64 = 3600;
@@ -974,13 +975,14 @@ const COLUMNS: &[&str] = &["inbox", "todo", "doing", "done"];
 const HOST_PROP: &str = "Host id from coocoo_hosts; omit for this machine.";
 
 /// The orchestration tools for agent `agent_id`; `done_action` is its board's current setting.
-/// A `coordinator` also gets the tools to manage its project's agents.
+/// An agent that manages others (`manages`: a coordinator, a persona's assistant) also gets the
+/// tools to archive and delete them.
 pub(crate) fn host_tools(
     agents: &Arc<Agents>,
     agent_id: &str,
     orchestrator: Arc<dyn Orchestrator>,
     done_action: DoneAction,
-    coordinator: bool,
+    manages: Manages,
 ) -> Vec<HostTool> {
     let env = Arc::new(ToolEnv {
         agents: Arc::downgrade(agents),
@@ -1358,10 +1360,16 @@ Without a column the card goes to the bottom of todo: use that only for work the
             |env, args, _| env.insights(args),
         ),
     ];
-    if coordinator {
+    // Whose agents these tools reach, as the descriptions say it.
+    let theirs = match manages {
+        Manages::Nothing => None,
+        Manages::Project => Some("an agent of your project on this host"),
+        Manages::Started => Some("an agent on this host that you started (its `parentId` is you or an earlier agent of your project), in whatever project it works"),
+    };
+    if let Some(theirs) = theirs {
         let agent_id = json!({
             "type": "object",
-            "properties": { "agentId": { "type": "string", "description": "An agent of your project on this host (coocoo_agents)." } },
+            "properties": { "agentId": { "type": "string", "description": "From coocoo_agents." } },
             "required": ["agentId"],
             "additionalProperties": false
         });
@@ -1369,14 +1377,14 @@ Without a column the card goes to the bottom of todo: use that only for work the
             tool(
                 "coocoo_agent_archive",
                 "Archive agent",
-                "Archive an agent of your project that is no longer needed: its process stops, its chat stays readable and the user can bring it back. Its worktree stays too; use coocoo_agent_delete to remove that. If somebody still relies on the agent (the `keep` reasons in coocoo_agents), Coocoo asks the user first and tells you the answer.",
+                &format!("Archive {theirs} that is no longer needed: its process stops, its chat stays readable and the user can bring it back. Its worktree stays too; use coocoo_agent_delete to remove that. If somebody still relies on the agent (the `keep` reasons in coocoo_agents), Coocoo asks the user first and tells you the answer."),
                 agent_id.clone(),
                 |env, args, ctx| env.agent_archive(args, ctx),
             ),
             tool(
                 "coocoo_agent_delete",
                 "Delete agent",
-                "Delete an agent of your project together with its worktree and branch. It happens right away when nothing is lost (`worktree.safeToRemove`) and nobody relies on the agent. Otherwise Coocoo shows the user what would be lost and deletes only after they confirmed; the result tells you what they chose. Agents without a worktree cannot be deleted here: archive them.",
+                &format!("Delete {theirs}, together with its worktree and branch. It happens right away when nothing is lost (`worktree.safeToRemove`) and nobody relies on the agent. Otherwise Coocoo shows the user what would be lost and deletes only after they confirmed; the result tells you what they chose. Agents without a worktree cannot be deleted here: archive them."),
                 agent_id,
                 |env, args, ctx| env.agent_delete(args, ctx),
             ),

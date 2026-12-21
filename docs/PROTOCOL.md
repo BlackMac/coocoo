@@ -197,7 +197,7 @@ fails, nothing hibernates in that round.
 | `agents.list` | `{ projectId? }` | `AgentSummary[]` |
 | `agents.get` | `{ id }` | `AgentDetail` |
 | `agents.create` | `{ projectId?, cwd?, title?, prompt?, images?: ImageInput[], worktree?: bool \| { branch?, base? }, model?, thinking?, parentId? }` | `AgentSummary` — one of `projectId`/`cwd` required; `images` go with the first prompt (alone when there is no `prompt`); `unavailable` while the daemon drains for a restart. Without `branch` the worktree's branch is `coocoo/<words>-<first 4 chars of the agent id>`, the words picked by omp's `smol` model from the given title and the prompt (`omp -p --model @smol`, up to 20 s), e.g. `coocoo/fix-login-timeout-1a2b`; when that fails or answers no name, the words come from the title (given, else the prompt's first line; card agents: the card title), e.g. `coocoo/git-status-push-pr-1a2b`. Either way lowercase ASCII words (ä/ö/ü/ß transliterated), at most 40 chars; `coocoo/<agent id>` without a usable title |
-| `agents.prompt` | `{ id, message, mode?: "auto" \| "steer" \| "aside" \| "followUp", images?: ImageInput[], context?: "keep" \| "auto" \| "fresh" }` | `{}` — `context`: whether the prompt starts a new task in a fresh omp session, see “Fresh context” below (default `keep`). `auto`: prompt when idle, follow-up when running; `steer` interrupts a running turn after its running tool call (the step's remaining tool calls are skipped); `aside` reaches it at the next step without interrupting or skipping anything (no queue chip); idle agents start a turn in every mode; wakes hibernated agents; `unavailable` while the daemon drains for a restart (running agents are asked to pause, see ARCHITECTURE.md). A message over 200 kB (any prompt the daemon sends, also the first one of `agents.create`) is saved in full to `<agent dir>/messages/<ms>.txt`; the agent gets the path with the first and last 4 kB, and a `notice` item says where it went |
+| `agents.prompt` | `{ id, message, mode?: "auto" \| "steer" \| "aside" \| "followUp", images?: ImageInput[], context?: "keep" \| "auto" \| "fresh", handoff?: "auto" \| "none" }` | `{}` — `context`: whether the prompt starts a new task in a fresh omp session, see “Fresh context” below (default `keep`); `handoff: "none"` starts that session without Coocoo's handoff note. `auto`: prompt when idle, follow-up when running; `steer` interrupts a running turn after its running tool call (the step's remaining tool calls are skipped); `aside` reaches it at the next step without interrupting or skipping anything (no queue chip); idle agents start a turn in every mode; wakes hibernated agents; `unavailable` while the daemon drains for a restart (running agents are asked to pause, see ARCHITECTURE.md). A message over 200 kB (any prompt the daemon sends, also the first one of `agents.create`) is saved in full to `<agent dir>/messages/<ms>.txt`; the agent gets the path with the first and last 4 kB, and a `notice` item says where it went |
 | `agents.abort` | `{ id }` | `{}` |
 | `agents.removeQueued` | `{ id, queue: "steering" \| "followUp", message }` | `{ removed }` — withdraws a queued steer or follow-up before the agent gets it; `message` is the entry's text as `AgentDetail.queuedSteering`/`queuedFollowUp` lists it. The first `AgentDetail.queuedLiveSteered` steering entries already reached the running model and cannot be removed. `removed: false` once it was delivered (or the process is gone) |
 | `agents.respond` | `{ id, requestId, response }` | `{}` — see `UiRequest` docs for `response` shapes; for a `secret` request only `{ cancelled: true }` (decline) is accepted, the value goes through `secrets.provide` |
@@ -237,6 +237,16 @@ title, directory, model) and starts a new omp session below it:
   the uncommitted changes in the agent's directory (`git.diff`: status, path, line counts) and
   where the earlier conversation is (`session://<id>` and the file), to be read only for a
   detail.
+- `handoff: "none"` (with a fresh start) leaves the note out: the new session gets the prompt
+  alone, and the `contextCut` item has an empty `text`. For callers whose prompt carries all the
+  new session should know, such as an assistant with a memory of its own that must not see
+  yesterday's conversation again.
+- `AgentSummary.sessionCut` = `{ seq, at }` marks where the current session begins: the `seq` of
+  its `contextCut` item and the time of the fresh start. Unlike `freshUndo` it stays until the
+  next fresh start (`agents.keepContext` puts the one before back), so a client can show a chat
+  from its latest cut on; the session itself is `AgentSummary.sessionFile` once its first turn
+  runs. A fresh start is announced by `agent.timeline` (the `contextCut` item) and
+  `agent.updated` (the new `sessionCut`).
 - `context: "fresh"` is `conflict` while the agent is in a turn, has a dialog open or runs
   subagents. It does nothing (the prompt goes into the session as usual) for a slash command and
   for an agent that has no session yet or in whose chat nothing was said so far. `context: "auto"`
@@ -385,6 +395,11 @@ coordinator off.
   also uncommitted files in its worktree or commits its base branch lacks (looked up afresh with
   `projects.refresh`; a branch merged by squash or rebase, `changesInBase`, lacks nothing). During
   a round nobody watches, so the tool refuses instead of asking and the coordinator reports it.
+- **A persona's assistant.** The agent in the directory of a project with a persona
+  (`Project.persona`; no worktree, started by no other agent) gets `coocoo_agent_archive`,
+  `coocoo_agent_delete` and `coocoo_models` too, without the role, the round or the instructions:
+  for agents on its host whose `parentId` is itself or another agent of its project (the
+  assistant of an earlier day), in whatever project they work, with the same confirmations.
 - **Role instructions.** Its process gets a paragraph after the usual `--append-system-prompt`
   text: read `.coocoo/coordinator.md` first, when to message an existing agent or start a new one,
   when to give it its own worktree, to ask for the model of a kind of task once and note the answer
@@ -596,8 +611,8 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   `{ path, missing: true }`), and for this host's agents `keep`: why somebody still relies on it.
   `coocoo_spawn` takes `thinking` and, instead of `prompt`, `cardId`: the card is started through
   `boards.cardStart` (with `parentId`), so it moves to Doing and names its agent. A project's
-  coordinator also gets `coocoo_agent_archive`, `coocoo_agent_delete` and `coocoo_models` (see
-  `coordinators`). Further:
+  coordinator and a persona's assistant also get `coocoo_agent_archive`, `coocoo_agent_delete`
+  and `coocoo_models` (see `coordinators`). Further:
   `coocoo_insights` (read-only: the Stats/Workflows numbers by section — usage, workflows,
   friction, features, sequences, events — for a period, project and host),
   `coocoo_actions` (read-only: the project's parsed `.coocoo/actions.toml` and its problems; the tool description carries the file format),
