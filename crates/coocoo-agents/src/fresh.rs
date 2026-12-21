@@ -61,6 +61,10 @@ impl Agents {
             (tl.path().to_owned(), tl.tail())
         };
         let tasks = tokio::task::spawn_blocking(move || handoff::tasks(timeline::whole(&path, tail))).await.map_err(ApiError::internal)?;
+        if tasks.is_empty() {
+            // Nothing was said in this chat yet: its session is as fresh as one gets.
+            return Ok(());
+        }
         let note = Handoff { tasks: &tasks, todos: &todos, changes: changes.as_deref(), cwd: &cwd, session_file: &session }.render();
 
         self.stop_process(agent, Life::Hibernated, None).await?;

@@ -13,6 +13,7 @@
   import { ArrowDownToLine, Copy, ExternalLink, GitBranch, GitCommitHorizontal, Plus, RefreshCw, Terminal, Trash2, X, Globe, Ellipsis } from '../lib/icons';
   import { OPERATION_LABEL, fetchProject, fetchedLabel, fetching, isStale } from '../lib/git.svelte';
   import AgentRow from '../components/AgentRow.svelte';
+  import CoordinatorCard from '../components/CoordinatorCard.svelte';
   import BoardPanel from '../panels/BoardPanel.svelte';
   import SchedulesPanel from '../panels/SchedulesPanel.svelte';
   import SecretsPanel from '../panels/SecretsPanel.svelte';
@@ -162,6 +163,13 @@
       {#if showTerminal}
         <section class="card term-sec">
           {#await loadTerminal() then m}<m.default {host} cwd={p.path} />{/await}
+        </section>
+      {/if}
+
+      {#if fleet.coordinatorsSupported(host)}
+        <section>
+          <h2 class="section-title">Coordinator</h2>
+          <CoordinatorCard {host} projectId={id} />
         </section>
       {/if}
 

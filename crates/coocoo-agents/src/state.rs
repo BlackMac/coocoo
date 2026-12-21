@@ -107,6 +107,9 @@ pub(crate) enum ContextMode {
     Auto,
     /// A fresh session.
     Fresh,
+    /// A coordinator's first prompt of a day: a fresh session when the agent is between turns,
+    /// else the prompt joins the running one.
+    NewDay,
 }
 
 /// An omp session the agent left for a fresh one (`meta.json`).
@@ -319,6 +322,7 @@ impl State {
         match mode {
             ContextMode::Keep => Ok(false),
             ContextMode::Auto => Ok(possible && quiet && self.summary.fresh_after.is_some_and(|at| at <= now)),
+            ContextMode::NewDay => Ok(possible && quiet),
             ContextMode::Fresh if !quiet => Err(ApiError::conflict("the agent is in a turn; a fresh context starts between turns")),
             ContextMode::Fresh => Ok(possible),
         }
@@ -595,6 +599,7 @@ pub(crate) mod tests {
     pub(crate) fn summary(status: AgentStatus) -> AgentSummary {
         AgentSummary {
             pinned_at: None,
+            role: None,
             id: "a1".into(),
             host_id: "h".into(),
             project_id: None,
@@ -805,6 +810,7 @@ pub(crate) mod tests {
         delegating.subagents.insert("Sub".into());
         for st in [in_turn, asked, delegating] {
             assert!(!st.fresh_start(ContextMode::Auto, false, 5_000).unwrap());
+            assert!(!st.fresh_start(ContextMode::NewDay, false, 5_000).unwrap());
             assert_eq!(st.fresh_start(ContextMode::Fresh, false, 5_000).unwrap_err().code, "conflict");
         }
 
@@ -812,8 +818,12 @@ pub(crate) mod tests {
         let mut small = with_session("/s/a.jsonl", 1.0, 10);
         small.summary.fresh_after = None;
         assert!(!small.fresh_start(ContextMode::Auto, false, 5_000).unwrap());
+        // A coordinator's new day does not wait for a large context, only for a quiet agent.
+        assert!(small.fresh_start(ContextMode::NewDay, false, 0).unwrap());
+        assert!(!small.fresh_start(ContextMode::NewDay, true, 0).unwrap());
         let unstarted = State::new(summary(AgentStatus::Hibernated), Life::Hibernated);
         assert!(!unstarted.fresh_start(ContextMode::Fresh, false, 5_000).unwrap());
+        assert!(!unstarted.fresh_start(ContextMode::NewDay, false, 5_000).unwrap());
     }
 
     #[test]

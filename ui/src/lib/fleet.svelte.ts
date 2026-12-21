@@ -8,6 +8,8 @@ import type {
   AgentSummary,
   Board,
   BrowserProfileInfo,
+  Coordinator,
+  CoordinatorRules,
   HostInfo,
   HostStats,
   ImageInput,
@@ -196,6 +198,11 @@ export class Fleet {
   boards = $state<Record<string, Board>>({});
   /** Scheduled runs per `host:projectId`, loaded on demand and kept current by `project.schedules`. */
   schedules = $state<Record<string, Schedule[]>>({});
+  /** Coordinators per `host:projectId` (also switched-off ones), loaded with the host and kept
+   *  current by `project.coordinator`. */
+  coordinators = $state<Record<string, Coordinator>>({});
+  /** Hosts whose daemon knows `coordinators.*`. */
+  #coordinatorHosts = $state<Record<string, boolean>>({});
   /** Secrets (names and files, never values) per `host:projectId`, kept current by `project.secrets`. */
   secrets = $state<Record<string, SecretInfo[]>>({});
   /** Slash-command catalogs per `host:agentId`, loaded on demand and kept current by `agent.commands`. */
@@ -322,8 +329,19 @@ export class Fleet {
     return this.agents[key(host, id)];
   }
 
+  /** A project's agents, latest activity first; its coordinator leads. */
   agentsOf(host: string, projectId: string): AgentSummary[] {
-    return this.agentList.filter((a) => a.hostId === host && a.projectId === projectId);
+    return coordinatorFirst(this.agentList.filter((a) => a.hostId === host && a.projectId === projectId));
+  }
+
+  /** The project's coordinator record, also while it is switched off. */
+  coordinator(host: string, projectId: string | undefined): Coordinator | undefined {
+    return projectId ? this.coordinators[key(host, projectId)] : undefined;
+  }
+
+  /** Whether the host's daemon has coordinators (older ones do not). */
+  coordinatorsSupported(host: string): boolean {
+    return !!this.#coordinatorHosts[host];
   }
 
   /** The run of project action `actionId` started for directory `base` on `host`, if any. */
@@ -598,6 +616,31 @@ export class Fleet {
     return list;
   }
 
+  /** Sets up, switches or changes a project's coordinator (`coordinators.set`). */
+  async setCoordinator(host: string, params: ParamsOf<'coordinators.set'>): Promise<Coordinator> {
+    return this.#putCoordinator(host, await this.call('coordinators.set', params, host, 60_000));
+  }
+
+  /** Starts a round of the project's coordinator now. */
+  async runCoordinator(host: string, projectId: string): Promise<Coordinator> {
+    return this.#putCoordinator(host, await this.call('coordinators.run', { projectId }, host, 60_000));
+  }
+
+  /** The project's rules file for its coordinator. */
+  coordinatorRules(host: string, projectId: string): Promise<CoordinatorRules> {
+    return this.call('coordinators.rules', { projectId }, host);
+  }
+
+  saveCoordinatorRules(host: string, projectId: string, text: string): Promise<CoordinatorRules> {
+    return this.call('coordinators.rulesSave', { projectId, text }, host);
+  }
+
+  #putCoordinator(host: string, c: Coordinator): Coordinator {
+    this.coordinators[key(host, c.projectId)] = c;
+    this.#coordinatorHosts[host] = true;
+    return c;
+  }
+
   /** Puts a schedule a call returned into its project's list (the `project.schedules` event follows). */
   putSchedule(host: string, s: Schedule) {
     const list = this.schedules[key(host, s.projectId)];
@@ -709,12 +752,16 @@ export class Fleet {
   }
 
   async #loadHost(host: string) {
-    const [projects, agents, profiles, terminals] = await Promise.all([
+    const [projects, agents, profiles, terminals, coordinators] = await Promise.all([
       this.call('projects.list', undefined, host).catch(() => null),
       this.call('agents.list', undefined, host).catch(() => null),
       this.call('browser.profiles', undefined, host).catch(() => null),
       this.call('terminal.list', undefined, host).catch(() => null),
+      // Daemons before coordinators answer with an error: their projects show none.
+      this.call('coordinators.list', {}, host).catch(() => null),
     ]);
+    this.#coordinatorHosts[host] = !!coordinators;
+    this.#replace(this.coordinators, host, coordinators ?? [], (c) => c.projectId);
     if (projects) this.#replace(this.projects, host, projects, (p) => p.id);
     if (agents) {
       this.#replace(this.agents, host, agents, (a) => a.id);
@@ -747,7 +794,7 @@ export class Fleet {
 
   /** Drops data of hosts that are gone from the fleet. */
   #pruneHosts() {
-    for (const store of [this.projects, this.agents, this.profiles, this.requests, this.details, this.terminals, this.outbox] as Record<string, unknown>[]) {
+    for (const store of [this.projects, this.agents, this.profiles, this.requests, this.details, this.terminals, this.outbox, this.coordinators] as Record<string, unknown>[]) {
       for (const k of Object.keys(store)) if (!this.hosts[splitKey(k)[0]]) delete store[k];
     }
   }
@@ -867,6 +914,9 @@ export class Fleet {
     c.on('project.schedules', ({ projectId, schedules }, host) => {
       this.schedules[key(host, projectId)] = schedules;
     });
+    c.on('project.coordinator', (co, host) => {
+      this.#putCoordinator(host, co);
+    });
     c.on('project.secrets', ({ projectId, secrets }, host) => {
       this.secrets[key(host, projectId)] = secrets;
     });
@@ -886,6 +936,12 @@ export class Fleet {
 export function splitKey(k: string): [string, string] {
   const i = k.indexOf(':');
   return [k.slice(0, i), k.slice(i + 1)];
+}
+
+/** `agents` with coordinators moved to the front, the order otherwise kept. */
+export function coordinatorFirst(agents: AgentSummary[]): AgentSummary[] {
+  if (!agents.some((a) => a.role === 'coordinator')) return agents;
+  return [...agents.filter((a) => a.role === 'coordinator'), ...agents.filter((a) => a.role !== 'coordinator')];
 }
 
 /** Replaces the item with `item`'s id in `list`, or appends it. */

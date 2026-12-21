@@ -57,6 +57,7 @@ export { default as MessageSquareText } from '@lucide/svelte/icons/message-squar
 export { default as Mic } from '@lucide/svelte/icons/mic';
 export { default as Monitor } from '@lucide/svelte/icons/monitor';
 export { default as Moon } from '@lucide/svelte/icons/moon';
+export { default as Network } from '@lucide/svelte/icons/network';
 export { default as MousePointerClick } from '@lucide/svelte/icons/mouse-pointer-click';
 export { default as PanelRight } from '@lucide/svelte/icons/panel-right';
 export { default as Paperclip } from '@lucide/svelte/icons/paperclip';

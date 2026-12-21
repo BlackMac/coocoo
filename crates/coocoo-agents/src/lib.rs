@@ -16,6 +16,7 @@ mod api;
 mod attachment;
 mod board;
 mod branch;
+mod coordinator;
 mod coworkers;
 mod cron;
 mod fresh;
@@ -125,8 +126,18 @@ pub struct Agents {
     /// Every project's scheduled runs (`schedules.*`), persisted in `schedules_file`.
     schedules: parking_lot::Mutex<Vec<coocoo_proto::Schedule>>,
     schedules_file: PathBuf,
-    /// Wakes the scheduler when the schedules change.
+    /// Wakes the scheduler when the schedules or the coordinators change.
     schedule_wake: Arc<tokio::sync::Notify>,
+    /// Every project's coordinator (`coordinators.*`), persisted in `coordinators_file`.
+    coordinators: parking_lot::Mutex<Vec<coocoo_proto::Coordinator>>,
+    coordinators_file: PathBuf,
+    /// Serializes `coordinators.set`.
+    coordinator_setup: tokio::sync::Mutex<()>,
+    /// Coordinator agents on their daily round, until it ends or another message reaches them:
+    /// nobody is there to answer a dialog.
+    rounds: parking_lot::Mutex<HashSet<String>>,
+    /// Open confirmations of a coordinator's tools by request id.
+    confirmations: parking_lot::Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
     /// `<data_dir>/secrets`: one store per project (`<projectId>.json`, 0600).
     secrets_dir: PathBuf,
     /// Secrets loaded so far, by project id.
@@ -148,6 +159,8 @@ impl Agents {
         let boards_dir = paths.data_dir.join("boards");
         let schedules_file = paths.data_dir.join("schedules.json");
         let schedules = schedule::load(&schedules_file);
+        let coordinators_file = paths.data_dir.join("coordinators.json");
+        let coordinators = coordinator::load(&coordinators_file);
         board::migrate_agent_boards(&root, &boards_dir, |id| {
             let summary = agents.get(id)?.summary();
             Some((summary.project_id?, summary.title))
@@ -177,6 +190,11 @@ impl Agents {
             schedules: parking_lot::Mutex::new(schedules),
             schedules_file,
             schedule_wake: Arc::new(tokio::sync::Notify::new()),
+            coordinators: parking_lot::Mutex::new(coordinators),
+            coordinators_file,
+            coordinator_setup: tokio::sync::Mutex::new(()),
+            rounds: parking_lot::Mutex::new(HashSet::new()),
+            confirmations: parking_lot::Mutex::new(HashMap::new()),
             secrets_dir: paths.data_dir.join("secrets"),
             secrets: parking_lot::Mutex::new(HashMap::new()),
             secret_io: parking_lot::Mutex::new(()),
@@ -215,7 +233,7 @@ impl Agents {
         self.agents.read().get(id).map(|agent| agent.summary())
     }
 
-    /// `agents.*`, `boards.*`, `schedules.*` and `secrets.*`.
+    /// `agents.*`, `boards.*`, `schedules.*`, `coordinators.*` and `secrets.*`.
     pub async fn dispatch(self: &Arc<Self>, method: &str, params: Value) -> ApiResult<Value> {
         self.runtime.get_or_init(Handle::current);
         self.handle_method(method, params).await

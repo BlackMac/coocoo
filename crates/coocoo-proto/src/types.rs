@@ -621,6 +621,16 @@ pub struct AgentSummary {
     /// When the user pinned it to the top of the sidebar (Unix ms; `agents.pin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<i64>,
+    /// A special job it has in its project (`coordinators.set`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentRole {
+    /// The project's coordinator ([`Coordinator`]).
+    Coordinator,
 }
 
 /// Image attached to a prompt (`agents.prompt.images`), forwarded to omp as `ImageContent`.
@@ -1135,6 +1145,50 @@ pub enum RunOutcome {
 pub struct SchedulesEvent {
     pub project_id: String,
     pub schedules: Vec<Schedule>,
+}
+
+/// A project's coordinator (`coordinators.*`, also the payload of `project.coordinator`): one of
+/// its agents hands out work to the others, tidies up finished ones and makes a round once a day
+/// in a fresh session. Switched off, the record stays so its settings survive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Coordinator {
+    pub project_id: String,
+    /// The coordinator agent ([`AgentSummary::role`]); while switched off an ordinary agent.
+    pub agent_id: String,
+    pub enabled: bool,
+    /// Local time of the daily round, `HH:MM`.
+    pub time: String,
+    /// IANA time zone `time` is read in.
+    pub timezone: String,
+    /// It starts no further agent while this many agents of the project are at work.
+    pub max_agents: u32,
+    /// What the latest round did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_round: Option<ScheduleRun>,
+    /// When the next round is due; `None` while switched off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_round_at: Option<i64>,
+    /// When the latest round that reached the agent started: a later round is skipped while
+    /// nothing has happened in the project since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looked_at: Option<i64>,
+    /// The local day (`YYYY-MM-DD` in `timezone`) its current session began on: its first
+    /// prompt on a later day starts a fresh one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_day: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// `coordinators.rules`: the project's rules for its coordinator (`.coocoo/coordinator.md`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoordinatorRules {
+    /// Relative to the project directory.
+    pub path: String,
+    pub text: String,
+    pub exists: bool,
 }
 
 /// Format of a file Coocoo writes a secret into.

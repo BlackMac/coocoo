@@ -4,7 +4,8 @@
 //! happens once when it is back.
 //!
 //! The scheduler sleeps until the earliest next run (at most [`MAX_SLEEP`], since the wall clock
-//! can jump, e.g. after a suspend); with no enabled schedule it only waits for a change.
+//! can jump, e.g. after a suspend); with no enabled schedule it only waits for a change. It also
+//! starts the daily rounds of the projects' coordinators ([`crate::coordinator`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Agents;
+use crate::api::Start;
 use crate::cron::{self, Cron};
 use crate::state::Life;
 
@@ -147,7 +149,7 @@ fn next_run(s: &Schedule, after: i64) -> Option<i64> {
     cron.next_after(Timestamp::from_millisecond(after).ok()?, &tz).map(|t| t.as_millisecond())
 }
 
-fn outcome_name(outcome: RunOutcome) -> &'static str {
+pub(crate) fn outcome_name(outcome: RunOutcome) -> &'static str {
     match outcome {
         RunOutcome::Started => "started",
         RunOutcome::Skipped => "skipped",
@@ -388,7 +390,8 @@ impl Agents {
                 let wait = {
                     let Some(agents) = me.upgrade() else { return };
                     agents.run_due_schedules();
-                    let next = agents.schedules.lock().iter().filter_map(|s| s.next_run_at).min();
+                    agents.run_due_rounds();
+                    let next = agents.schedules.lock().iter().filter_map(|s| s.next_run_at).chain(agents.next_round_due()).min();
                     // While draining for a restart nothing starts; the next daemon catches up.
                     if agents.draining.load(std::sync::atomic::Ordering::Acquire) {
                         Some(MAX_SLEEP)
@@ -476,7 +479,8 @@ impl Agents {
             run
         };
         let Some(agent_id) = &s.agent_id else {
-            return match self.create_started(&s.project_id, &s.name, s.prompt.clone(), s.worktree, s.model.clone(), "schedule", Some(notice)).await {
+            let start = Start { worktree: s.worktree, model: s.model.clone(), ..Start::default() };
+            return match self.create_started(&s.project_id, &s.name, s.prompt.clone(), start, "schedule", Some(notice)).await {
                 Ok(agent) => {
                     (run.agent_id, run.agent_title) = (Some(agent.id), Some(agent.title));
                     run

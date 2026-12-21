@@ -139,8 +139,8 @@
     <div class="title">{p.title}</div>
     {#if p.message}<div class="msg">{p.message}</div>{/if}
     <div class="actions">
-      <button class="btn sm" disabled={busy} onclick={() => respond({ confirmed: false })}>No</button>
-      <button class="btn primary sm" disabled={busy} onclick={() => respond({ confirmed: true })}>Yes</button>
+      <button class="btn sm" disabled={busy} onclick={() => respond({ confirmed: false })}>{p.noLabel ?? 'No'}</button>
+      <button class="btn sm" class:primary={!p.danger} class:destructive={p.danger} disabled={busy} onclick={() => respond({ confirmed: true })}>{p.yesLabel ?? 'Yes'}</button>
     </div>
   {:else if p.method === 'input'}
     <div class="title">{p.title}</div>
@@ -310,6 +310,10 @@
   }
   .actions .hint {
     margin-right: auto;
+  }
+  .destructive {
+    border-color: var(--red);
+    color: var(--red);
   }
   .inline .input {
     flex: 1;

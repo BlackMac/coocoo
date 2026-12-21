@@ -22,6 +22,7 @@ use coocoo_proto::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::api::Start;
 use crate::state::{Agent, Life};
 use crate::{Agents, sandbox};
 
@@ -143,6 +144,10 @@ struct CardStartParams {
     worktree: bool,
     /// New agent only: `provider/modelId`.
     model: Option<String>,
+    /// New agent only.
+    thinking: Option<String>,
+    /// New agent only: the agent that starts it (a coordinator's `coocoo_spawn`).
+    parent_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -261,7 +266,7 @@ fn clean_topic(topic: Option<&str>) -> Option<String> {
     topic.map(str::trim).filter(|t| !t.is_empty()).map(|t| truncate(t, MAX_TOPIC))
 }
 
-fn new_card(title: String, body: Option<String>, column: CardColumn) -> Card {
+pub(crate) fn new_card(title: String, body: Option<String>, column: CardColumn) -> Card {
     let now = now_ms();
     Card {
         id: new_id(),
@@ -1024,7 +1029,8 @@ impl Agents {
         if inbox == 0 {
             return Err(ApiError::invalid("the inbox is empty"));
         }
-        ok(self.create_started(&p.project_id, "Tidy up the inbox", triage_prompt(inbox), false, p.model, "triage", None).await?)
+        let start = Start { model: p.model, ..Start::default() };
+        ok(self.create_started(&p.project_id, "Tidy up the inbox", triage_prompt(inbox), start, "triage", None).await?)
     }
 
     /// Result of adding/changing/running a source: `{ source, imported }` (`source.error` says
@@ -1089,7 +1095,10 @@ impl Agents {
                 self.prompt_text(&agent_id, prompt).await?;
                 summary
             }
-            None => self.create_started(&p.project_id, &card.title, prompt, p.worktree, p.model, "card", None).await?,
+            None => {
+                let start = Start { worktree: p.worktree, model: p.model, thinking: p.thinking, parent_id: p.parent_id };
+                self.create_started(&p.project_id, &card.title, prompt, start, "card", None).await?
+            }
         };
         // The agent may have finished already (an API error ends a run within moments); its
         // run end then found no refining card, so the card is settled here.

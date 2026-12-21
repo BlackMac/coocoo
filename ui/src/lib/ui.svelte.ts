@@ -55,6 +55,8 @@ export type Dialog =
   | { kind: 'push'; hostId: string; agentId: string }
   /** Create (without `scheduleId`) or edit a project's scheduled run. */
   | { kind: 'schedule'; hostId: string; projectId: string; scheduleId?: string }
+  /** Set up or change a project's coordinator. */
+  | { kind: 'coordinator'; hostId: string; projectId: string }
   /** Create (without `name`) or replace a project's secret. */
   | { kind: 'secret'; hostId: string; projectId: string; name?: string };
 

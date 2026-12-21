@@ -50,6 +50,9 @@ const ACTIONS: &[&str] = &[
     "schedules.update",
     "schedules.remove",
     "schedules.run",
+    "coordinators.set",
+    "coordinators.run",
+    "coordinators.rulesSave",
     // Only ids are recorded (never `value`, never the name): see `Action::begin`.
     "secrets.set",
     "secrets.remove",

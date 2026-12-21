@@ -5,7 +5,7 @@
   import { agentState } from '../lib/status';
   import { now } from '../lib/clock.svelte';
   import type { AgentSummary } from '../lib/protocol';
-  import { GitBranch, Users } from '../lib/icons';
+  import { GitBranch, Network, Users } from '../lib/icons';
   import { OPERATION_LABEL, agentGit } from '../lib/git.svelte';
   import StatusDot from './StatusDot.svelte';
   import DiffCount from './DiffCount.svelte';
@@ -20,6 +20,8 @@
   const project = $derived(fleet.project(a.hostId, a.projectId));
   const host = $derived(fleet.host(a.hostId));
   const line2 = $derived(st === 'error' && a.error ? parseError(a.error).title : (a.preview ?? ''));
+  const coordinator = $derived(a.role === 'coordinator');
+  const byCoordinator = $derived(!!a.parentId && fleet.coordinator(a.hostId, a.projectId)?.agentId === a.parentId);
   const git = $derived(agentGit(a, project, []));
   const gitTitle = $derived.by(() => {
     if (!git) return '';
@@ -35,13 +37,16 @@
 </script>
 
 <a class="arow" data-state={st} href={href({ name: 'agent', host: a.hostId, id: a.id })}>
-  <span class="c-dot"><StatusDot state={st} /></span>
+  <span class="c-dot" class:coord={coordinator} title={coordinator ? 'Coordinator' : undefined}>
+    {#if coordinator}<Network size={14} />{:else}<StatusDot state={st} />{/if}
+  </span>
   <span class="c-main">
     <span class="title" class:unread={a.unread}>
+      {#if coordinator}<StatusDot state={st} size={7} />{/if}
       <span class="ellipsis">{a.title}</span>
       {#if a.pendingRequests}<span class="badge">{a.pendingRequests}</span>{/if}
     </span>
-    <span class="preview ellipsis" class:err={st === 'error'}>{line2 || ' '}</span>
+    <span class="preview ellipsis" class:err={st === 'error'}>{byCoordinator ? (line2 ? `started by Coordinator · ${line2}` : 'started by Coordinator') : line2 || ' '}</span>
   </span>
   <span class="c-where">
     {#if showProject}
@@ -112,6 +117,9 @@
   .c-dot {
     display: flex;
     justify-content: center;
+  }
+  .c-dot.coord {
+    color: var(--violet);
   }
   .c-main {
     display: flex;

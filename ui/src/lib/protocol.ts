@@ -292,6 +292,9 @@ export interface DiffStat {
 
 export type AgentStatus = 'starting' | 'running' | 'idle' | 'waiting' | 'error' | 'hibernated' | 'stopped';
 
+/** `coordinator`: the project's coordinator (`Coordinator.agentId` while it is switched on). */
+export type AgentRole = 'coordinator';
+
 export interface WorktreeRef {
   path: string;
   branch: string;
@@ -347,6 +350,7 @@ export interface AgentSummary {
   subagents: number;
   /** When the user pinned it to the top of the sidebar (Unix ms; `agents.pin`). */
   pinnedAt?: number;
+  role?: AgentRole;
 }
 
 /** An image sent with a card (`boards.cardAdd`/`cardUpdate`): PNG, JPEG, GIF or WebP, ≤ 5 MiB. */
@@ -626,6 +630,34 @@ export interface Schedule {
   addedBy?: { id: string; title: string };
 }
 
+/** A project's coordinator (`coordinators.*`). The record stays when it is switched off
+ *  (`enabled: false`) so its settings survive. */
+export interface Coordinator {
+  projectId: string;
+  /** The coordinator agent. With `enabled: false` it is an ordinary agent again (or gone). */
+  agentId: string;
+  enabled: boolean;
+  /** Local time of the daily round, "HH:MM". */
+  time: string;
+  /** IANA zone `time` is read in. */
+  timezone: string;
+  /** It starts no further agent while this many agents of the project are at work. */
+  maxAgents: number;
+  /** Outcome of the last round. */
+  lastRound?: ScheduleRun;
+  /** Unix ms; absent while disabled. */
+  nextRoundAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** The project's `.coocoo/coordinator.md`. */
+export interface CoordinatorRules {
+  path: string;
+  text: string;
+  exists: boolean;
+}
+
 /** Whether a prompt starts a new task in a fresh omp session (`agents.prompt`). */
 export type PromptContext = 'keep' | 'auto' | 'fresh';
 
@@ -719,6 +751,10 @@ export interface ConfirmUiPayload {
   title: string;
   message: string;
   timeout?: number;
+  /** Button texts and a destructive yes, set by the daemon's own confirmations. */
+  yesLabel?: string;
+  noLabel?: string;
+  danger?: boolean;
 }
 
 export interface InputUiPayload {
@@ -1444,6 +1480,18 @@ export interface Methods {
   'schedules.run': [{ projectId: string; scheduleId: string }, Schedule];
   /** Next run times (Unix ms) of a cron expression; `invalid_params` with the parse error. */
   'schedules.preview': [{ cron: string; timezone?: string; count?: number }, { next: number[] }];
+  /** Without `projectId` all coordinators of the host. */
+  'coordinators.list': [{ projectId?: string }, Coordinator[]];
+  /** The first call for a project (or `enabled: true` after off) creates/reactivates the
+   *  coordinator agent; `model`/`thinking` are applied to that agent. */
+  'coordinators.set': [
+    { projectId: string; enabled?: boolean; time?: string; timezone?: string; model?: string; thinking?: string; maxAgents?: number },
+    Coordinator,
+  ];
+  /** Starts a round now. */
+  'coordinators.run': [{ projectId: string }, Coordinator];
+  'coordinators.rules': [{ projectId: string }, CoordinatorRules];
+  'coordinators.rulesSave': [{ projectId: string; text: string }, CoordinatorRules];
   /** Sorted by name; values are never returned. */
   'secrets.list': [{ projectId: string }, SecretInfo[]];
   /** Create or replace; replacing rewrites every listed file; `file` (relative to the project) is written too. */
@@ -1494,6 +1542,7 @@ export interface Events {
   'agent.requestResolved': { agentId: string; requestId: string };
   'project.board': { projectId: string; board: Board };
   'project.schedules': { projectId: string; schedules: Schedule[] };
+  'project.coordinator': Coordinator;
   'project.secrets': { projectId: string; secrets: SecretInfo[] };
   'agent.commands': { agentId: string; commands: SlashCommand[] };
   'browser.updated': BrowserProfileInfo;

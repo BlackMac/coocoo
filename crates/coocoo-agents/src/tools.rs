@@ -4,12 +4,13 @@
 //! Handlers run on omp-rpc's handler threads (never on the async runtime), so blocking on the
 //! runtime handle is safe there.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use coocoo_proto::insights::TOOL_AGENT;
 use coocoo_proto::util::{now_ms, preview};
-use coocoo_proto::{ApiError, DoneAction, Emitter, ItemKind, Orchestrator, TaskSummary, events};
+use coocoo_proto::{AgentSummary, ApiError, DoneAction, Emitter, ItemKind, Orchestrator, TaskSummary, Worktree, events};
 use omp_rpc::{HostTool, HostToolContext, HostToolError, HostToolOutput, ToolLoadMode};
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
@@ -125,17 +126,33 @@ impl ToolEnv {
 
     fn agents(&self, args: Map<String, Value>) -> ToolResult {
         let host = self.host(&args);
+        let archived = args.get("archived").and_then(Value::as_bool).unwrap_or(false);
         let mut params = json!({});
         if let Some(project) = str_arg(&args, "projectId") {
             params["projectId"] = Value::String(project);
         }
-        let agents = self.call(host, "agents.list", params)?;
+        let agents = self.call(host.clone(), "agents.list", params)?;
+        // The state of the agents' worktrees, by directory; without it the list still helps.
+        let projects = self.call(host.clone(), "projects.list", Value::Null).unwrap_or(Value::Null);
+        let worktrees: HashMap<String, Worktree> = projects
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.pointer("/git/worktrees")?.as_array())
+            .flatten()
+            .filter_map(|w| serde_json::from_value::<Worktree>(w.clone()).ok())
+            .map(|w| (w.path.trim_end_matches('/').to_owned(), w))
+            .collect();
+        // Who relies on an agent is known for this host's agents only.
+        let local = if host.is_none() { self.agents.upgrade() } else { None };
         let list: Vec<Value> = agents
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|a| archived || a["status"] != "stopped")
             .map(|a| {
-                json!({
+                let last_activity = a["lastActivityAt"].as_i64().and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()).map(|t| t.to_string());
+                let mut entry = json!({
                     "id": a["id"],
                     "host": a["hostId"],
                     "title": a["title"],
@@ -146,8 +163,37 @@ impl ToolEnv {
                     "parentId": a.get("parentId"),
                     "preview": a.get("preview"),
                     "task": a.pointer("/task/text"),
+                    "lastActivityAt": last_activity,
+                    "model": a.get("model"),
+                    "costUsd": a.get("costUsd"),
+                    "pendingRequests": a["pendingRequests"],
+                    "pinned": a.get("pinnedAt").is_some_and(|at| !at.is_null()),
                     "self": a["id"].as_str() == Some(self.agent_id.as_str()),
-                })
+                });
+                if let Some(path) = a.pointer("/worktree/path").and_then(Value::as_str) {
+                    entry["worktree"] = match worktrees.get(path.trim_end_matches('/')) {
+                        Some(w) => json!({
+                            "path": path,
+                            "changed": w.changed,
+                            "baseAhead": w.base_ahead,
+                            "changesInBase": w.changes_in_base,
+                            "safeToRemove": crate::coordinator::worktree_loss(w).is_empty(),
+                        }),
+                        // The directory is gone or the project is no git repository any more.
+                        None => json!({ "path": path, "missing": true }),
+                    };
+                }
+                if let Some(role) = a.get("role").filter(|role| !role.is_null()) {
+                    entry["role"] = role.clone();
+                }
+                let keep = match (&local, serde_json::from_value::<AgentSummary>(a.clone())) {
+                    (Some(agents), Ok(summary)) => agents.keep_reasons(&summary),
+                    _ => Vec::new(),
+                };
+                if !keep.is_empty() {
+                    entry["keep"] = json!(keep);
+                }
+                entry
             })
             .collect();
         Ok(text(&Value::Array(list)))
@@ -155,17 +201,19 @@ impl ToolEnv {
 
     fn spawn(&self, args: Map<String, Value>) -> ToolResult {
         let host = self.host(&args);
-        let prompt = required(&args, "prompt")?;
+        let card_id = str_arg(&args, "cardId");
+        // A card is its own task.
+        let prompt = if card_id.is_some() { str_arg(&args, "prompt").unwrap_or_default() } else { required(&args, "prompt")? };
         let mut params = json!({ "prompt": prompt, "parentId": self.agent_id });
         let project = str_arg(&args, "projectId");
         let cwd = str_arg(&args, "cwd");
+        let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
         match (project, cwd) {
             (None, None) => {
                 // Default to the caller's own project/directory on this host.
                 if host.is_some() {
                     return Err(err("`projectId` or `cwd` is required when spawning on another host"));
                 }
-                let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
                 let me = agents.get(&self.agent_id).map_err(|e| Box::new(e) as HostToolError)?.summary();
                 match me.project_id {
                     Some(project) => params["projectId"] = Value::String(project),
@@ -181,13 +229,37 @@ impl ToolEnv {
                 }
             }
         }
-        for key in ["title", "model"] {
+        for key in ["title", "model", "thinking"] {
             if let Some(value) = str_arg(&args, key) {
                 params[key] = Value::String(value);
             }
         }
         if let Some(worktree) = args.get("worktree").and_then(Value::as_bool) {
             params["worktree"] = Value::Bool(worktree);
+        }
+        // A coordinator keeps to its project's limit of agents at work.
+        let coordinator = if host.is_none() { agents.coordinator_of(&self.agent_id) } else { None };
+        if let Some(c) = coordinator.filter(|c| params["projectId"].as_str() == Some(c.project_id.as_str())) {
+            agents.coordinator_may_spawn(&c).map_err(|e| Box::new(e) as HostToolError)?;
+        }
+        if let Some(card_id) = card_id {
+            // Through the board, so the card moves to Doing and names its agent.
+            let project_id = params["projectId"].as_str().ok_or_else(|| err("`cardId` needs the project the card belongs to"))?;
+            let start = json!({
+                "projectId": project_id,
+                "cardId": card_id,
+                "worktree": params["worktree"].as_bool().unwrap_or(false),
+                "model": params.get("model"),
+                "thinking": params.get("thinking"),
+                "parentId": self.agent_id,
+            });
+            let card = self.call(host, "boards.cardStart", start)?;
+            return Ok(text(&json!({
+                "agentId": card["agentId"],
+                "title": card["agentTitle"],
+                "card": card["title"],
+                "next": "The agent is working on the card, which is in Doing now. Call coocoo_wait with this agentId to get its answer.",
+            })));
         }
         let summary = self.call(host, "agents.create", params)?;
         Ok(text(&json!({
@@ -228,6 +300,40 @@ impl ToolEnv {
         Ok(HostToolOutput::Text(format!(
             "Message delivered to agent {id}. Call coocoo_wait to get its answer."
         )))
+    }
+
+    /// `coocoo_models`: what a coordinator may choose from for the agents it starts.
+    fn models(&self) -> ToolResult {
+        let models = self.call(None, "agents.models", Value::Null)?;
+        let list: Vec<Value> = models
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| {
+                json!({
+                    "model": format!("{}/{}", m["provider"].as_str().unwrap_or_default(), m["id"].as_str().unwrap_or_default()),
+                    "name": m.get("name"),
+                    "contextWindow": m.get("contextWindow"),
+                    "reasoning": m["reasoning"],
+                })
+            })
+            .collect();
+        Ok(text(&json!({
+            "models": list,
+            "thinking": "off, minimal, low, medium, high, xhigh (models with reasoning=false take none; a model may map a level it lacks to its nearest)",
+        })))
+    }
+
+    fn agent_archive(&self, args: Map<String, Value>, ctx: &HostToolContext) -> ToolResult {
+        let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
+        let target = required(&args, "agentId")?;
+        agents.coordinator_archive(&self.agent_id, &target, ctx).map(HostToolOutput::Text).map_err(|e| Box::new(e) as HostToolError)
+    }
+
+    fn agent_delete(&self, args: Map<String, Value>, ctx: &HostToolContext) -> ToolResult {
+        let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
+        let target = required(&args, "agentId")?;
+        agents.coordinator_delete(&self.agent_id, &target, ctx).map(HostToolOutput::Text).map_err(|e| Box::new(e) as HostToolError)
     }
 
     fn output(&self, args: Map<String, Value>) -> ToolResult {
@@ -868,7 +974,14 @@ const COLUMNS: &[&str] = &["inbox", "todo", "doing", "done"];
 const HOST_PROP: &str = "Host id from coocoo_hosts; omit for this machine.";
 
 /// The orchestration tools for agent `agent_id`; `done_action` is its board's current setting.
-pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc<dyn Orchestrator>, done_action: DoneAction) -> Vec<HostTool> {
+/// A `coordinator` also gets the tools to manage its project's agents.
+pub(crate) fn host_tools(
+    agents: &Arc<Agents>,
+    agent_id: &str,
+    orchestrator: Arc<dyn Orchestrator>,
+    done_action: DoneAction,
+    coordinator: bool,
+) -> Vec<HostTool> {
     let env = Arc::new(ToolEnv {
         agents: Arc::downgrade(agents),
         orchestrator,
@@ -882,7 +995,7 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
             .label(label)
             .load_mode(ToolLoadMode::Essential)
     };
-    vec![
+    let mut tools = vec![
         tool(
             "coocoo_hosts",
             "Coocoo hosts",
@@ -904,12 +1017,13 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
         tool(
             "coocoo_agents",
             "Coocoo agents",
-            "List the coding agents on a host with their status (starting, running, idle, waiting = blocked on the user, error, hibernated, stopped), title, working directory, the summary of their current task and a preview of their last answer. Your own entry has self=true.",
+            "List the coding agents on a host with their status (starting, running, idle, waiting = blocked on the user, error, hibernated, stopped = archived), title, working directory, model, cost so far, last activity, the summary of their current task and a preview of their last answer. An agent in its own worktree has `worktree`: uncommitted files (`changed`), commits its base branch lacks (`baseAhead`, unless `changesInBase`: merged by squash or rebase) and `safeToRemove` (nothing would be lost with it). `keep` lists why somebody still relies on an agent of this host. Your own entry has self=true.",
             json!({
                 "type": "object",
                 "properties": {
                     "host": { "type": "string", "description": HOST_PROP },
-                    "projectId": { "type": "string", "description": "Only agents of this project." }
+                    "projectId": { "type": "string", "description": "Only agents of this project." },
+                    "archived": { "type": "boolean", "description": "Also list archived agents (status stopped); default false." }
                 },
                 "additionalProperties": false
             }),
@@ -918,19 +1032,20 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
         tool(
             "coocoo_spawn",
             "Spawn agent",
-            "Start a new, independent coding agent (a full omp session the user can watch and talk to) on this or another host, and give it a task. Returns immediately with its agentId; use coocoo_wait to collect the result. Use worktree=true for changes that must not collide with other agents (own git branch and directory). Without projectId/cwd the agent starts in your own project.",
+            "Start a new, independent coding agent (a full omp session the user can watch and talk to) on this or another host, and give it a task. Returns immediately with its agentId; use coocoo_wait to collect the result. Use worktree=true for changes that must not collide with other agents (own git branch and directory). Without projectId/cwd the agent starts in your own project. Give `prompt`, or `cardId` to start a card of the project's Kanban board instead (the card is the task and moves to Doing).",
             json!({
                 "type": "object",
                 "properties": {
-                    "prompt": { "type": "string", "description": "Complete, self-contained task for the new agent; it does not see your conversation." },
+                    "prompt": { "type": "string", "description": "Complete, self-contained task for the new agent; it does not see your conversation. Not needed with cardId." },
+                    "cardId": { "type": "string", "description": "A card in inbox or todo of the project's board (kanban_list): the new agent works on it." },
                     "host": { "type": "string", "description": HOST_PROP },
                     "projectId": { "type": "string", "description": "Project id from coocoo_projects." },
                     "cwd": { "type": "string", "description": "Absolute working directory on the target host (alternative to projectId)." },
                     "title": { "type": "string", "description": "Short title shown in the UI." },
                     "worktree": { "type": "boolean", "description": "Run in a fresh git worktree on its own branch (requires a project)." },
-                    "model": { "type": "string", "description": "provider/modelId; default is the host's default model." }
+                    "model": { "type": "string", "description": "provider/modelId; default is the host's default model." },
+                    "thinking": { "type": "string", "description": "Thinking level (off, minimal, low, medium, high, xhigh); default is the host's." }
                 },
-                "required": ["prompt"],
                 "additionalProperties": false
             }),
             |env, args, _| env.spawn(args),
@@ -1242,7 +1357,39 @@ Without a column the card goes to the bottom of todo: use that only for work the
             }),
             |env, args, _| env.insights(args),
         ),
-    ]
+    ];
+    if coordinator {
+        let agent_id = json!({
+            "type": "object",
+            "properties": { "agentId": { "type": "string", "description": "An agent of your project on this host (coocoo_agents)." } },
+            "required": ["agentId"],
+            "additionalProperties": false
+        });
+        tools.extend([
+            tool(
+                "coocoo_agent_archive",
+                "Archive agent",
+                "Archive an agent of your project that is no longer needed: its process stops, its chat stays readable and the user can bring it back. Its worktree stays too; use coocoo_agent_delete to remove that. If somebody still relies on the agent (the `keep` reasons in coocoo_agents), Coocoo asks the user first and tells you the answer.",
+                agent_id.clone(),
+                |env, args, ctx| env.agent_archive(args, ctx),
+            ),
+            tool(
+                "coocoo_agent_delete",
+                "Delete agent",
+                "Delete an agent of your project together with its worktree and branch. It happens right away when nothing is lost (`worktree.safeToRemove`) and nobody relies on the agent. Otherwise Coocoo shows the user what would be lost and deletes only after they confirmed; the result tells you what they chose. Agents without a worktree cannot be deleted here: archive them.",
+                agent_id,
+                |env, args, ctx| env.agent_delete(args, ctx),
+            ),
+            tool(
+                "coocoo_models",
+                "Models",
+                "List the models this host can run agents on (`provider/modelId` for coocoo_spawn's `model`), with name, context window and whether they reason.",
+                json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+                |env, _, _| env.models(),
+            ),
+        ]);
+    }
+    tools
 }
 
 /// Appended to every agent's system prompt: the tool description alone does not get the summary

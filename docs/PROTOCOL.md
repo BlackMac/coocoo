@@ -239,10 +239,11 @@ title, directory, model) and starts a new omp session below it:
   detail.
 - `context: "fresh"` is `conflict` while the agent is in a turn, has a dialog open or runs
   subagents. It does nothing (the prompt goes into the session as usual) for a slash command and
-  for an agent that has no session yet. `context: "auto"` starts fresh only when that is
-  possible and `AgentSummary.freshAfter` has passed. Without `context`, nothing is cut: messages
-  from other agents (`coocoo_send`), restart and secret continuations and card prompts stay in
-  the session.
+  for an agent that has no session yet or in whose chat nothing was said so far. `context: "auto"`
+  starts fresh only when that is possible and `AgentSummary.freshAfter` has passed. Without
+  `context`, nothing is cut: messages from other agents (`coocoo_send`), restart and secret
+  continuations and card prompts stay in the session. The one exception is a project's
+  coordinator, whose first prompt of a day starts fresh (see `coordinators`).
 - `AgentSummary.contextTokens` is the size of the current session's context as of its last
   turn. `freshAfter` (Unix ms) is set while that is at least `agents.freshContextTokens`
   (default 150 000; `0` = never): the last activity plus `agents.freshContextIdleSecs` (default
@@ -276,7 +277,7 @@ the agent's project on startup (cards in doing/done keep that agent). Every meth
 | `boards.cardUpdate` | `{ projectId, cardId, title?, body?, startUrl?, doneUrl? ("" clears each), column?, index?, addImages?: [{ name?, mimeType, data }], removeImages?: [name] }` | `Card` — images as for `cardAdd` (the UI uploads one per call to stay below the socket's message limit); `index` = position in the (target) column, 0 = top, past the end = bottom |
 | `boards.cardDelete` | `{ projectId, cardId }` | `{}` (its images and refinement attachments are deleted) |
 | `boards.triage` | `{ projectId, model? }` | `AgentSummary` — starts a new agent (title "Tidy up the inbox", `source` `triage`) with a fixed prompt: delete inbox cards that are done, superseded or no longer apply, merge duplicates, keep what it cannot judge, order the rest by value (`kanban_delete`, `kanban_edit`, `kanban_move`), leave todo/doing/done alone, change no code, and report what it deleted and the new top five. `invalid` when the inbox is empty |
-| `boards.cardStart` | `{ projectId, cardId, agentId?, worktree?: bool, model? }` | `Card` — prompts `agentId` (one of the project's agents, not archived) with the card (title, body, link, how to finish it) like `agents.prompt` (`auto`), or without `agentId` creates a new agent for it (title = card title, optionally in its own worktree); then records the agent on the card and moves it to the top of `doing`. `conflict` if it is already in doing/done, or if that agent is busy (`starting`, `running` or `waiting`): a card never queues behind a running answer. A refined card's prompt carries its refinement and the attachments' paths |
+| `boards.cardStart` | `{ projectId, cardId, agentId?, worktree?: bool, model?, thinking?, parentId? }` | `Card` — prompts `agentId` (one of the project's agents, not archived) with the card (title, body, link, how to finish it) like `agents.prompt` (`auto`), or without `agentId` creates a new agent for it (title = card title, optionally in its own worktree); then records the agent on the card and moves it to the top of `doing`. `conflict` if it is already in doing/done, or if that agent is busy (`starting`, `running` or `waiting`): a card never queues behind a running answer. A refined card's prompt carries its refinement and the attachments' paths. `thinking` and `parentId` (the agent that starts it: `coocoo_spawn` with `cardId`) apply to a new agent only |
 | `boards.cardRefine` | `{ projectId, cardId, agentId?, worktree?: bool, model? }` | `Card` — like `boards.cardStart`, but the prompt asks for a refinement instead of the work: research what the agent can find out itself, ask the user (`ask`) only the rest, optionally make UI mocks, then call `kanban_refine`. The card stays in `todo` (an inbox card moves to the bottom of `todo`) with the agent recorded and `refining: true`; an earlier refinement is included for revision. `refining` also clears when the agent's run ends without `kanban_refine` (idle, error, crash; an open `ask` keeps it): after an error the card's `note` becomes `Refinement aborted: <first line of the error>`. Starting or refining a card clears its `note` |
 | `boards.refinementSave` | `{ projectId, cardId, agentId?, text (Markdown, ≤ 32 KiB), attachments?: [path] }` | `Card` — what `kanban_refine` calls: replaces the card's refinement and clears `refining`. Attachments (≤ 10, ≤ 5 MiB each; png, jpg, gif, webp, svg, html) are copied to `<data_dir>/boards/attachments/<card id>/`; relative paths resolve in the agent's directory |
 | `boards.attachment` | `{ projectId, cardId, name }` | `{ mime, data }` (base64) — a file of the card's refinement. The UI shows HTML mocks only in `sandbox="allow-scripts"` frames (no app origin) |
@@ -341,6 +342,53 @@ one session); if it is `starting`, `running` or `waiting` the run is skipped (ne
 an archived or deleted agent fails it. `lastRun` = `{ at, outcome: "started" | "skipped" | "failed",
 agentId?, agentTitle?, message? (why it was skipped or failed), manual? (by schedules.run) }`; every
 run is also a `schedule.run` usage-log event.
+
+### coordinators — `coocoo-agents` (one coordinating agent per project)
+Stored per host in `<data_dir>/coordinators.json`. A project's `Coordinator` (`projectId`,
+`agentId`, `enabled`, `time` (`HH:MM`), `timezone`, `maxAgents`, `lastRound?`, `nextRoundAt?`,
+`lookedAt?`, `sessionDay?`, `createdAt`, `updatedAt`) names one agent in the project directory
+whose `AgentSummary.role` is `coordinator`: it hands out work to the project's other agents,
+tidies up finished ones and makes a round once a day. Switched off, the record stays (with its
+settings) and the agent is an ordinary one again. Archiving or deleting the agent switches the
+coordinator off.
+
+| Method | Params | Result |
+|---|---|---|
+| `coordinators.list` | `{ projectId? }` | `Coordinator[]` (also switched-off ones; all of the host without `projectId`) |
+| `coordinators.set` | `{ projectId, enabled?, time? (HH:MM), timezone?, model?, thinking?, maxAgents? (1–10) }` | `Coordinator` — sets one up (defaults: on, `07:30` in the host's zone, 3 agents), changes it, or switches it off/on. Switching on creates the agent “Coordinator” (`model`/`thinking` as for `agents.create`), or gives the role back to the agent it had while that is neither archived nor deleted; `model`/`thinking` are otherwise applied to the agent (`agents.setModel`/`agents.setThinking`). An idle agent whose role changes is hibernated, so its next start has the role's tools and instructions. `not_found` when switching off a project that has none |
+| `coordinators.run` | `{ projectId }` | `Coordinator` — makes the round now (even if nothing happened since the last one) and returns it with the new `lastRound`; `conflict` while switched off |
+| `coordinators.rules` | `{ projectId }` | `{ path: ".coocoo/coordinator.md", text, exists }` — the project's rules for its coordinator |
+| `coordinators.rulesSave` | `{ projectId, text (≤ 64 KiB) }` | the same, after writing the file |
+
+- **Daily round.** At `time` in `timezone` the scheduler (see `schedules`: a missed round is made
+  once, never several times) sends the coordinator a fixed prompt starting with
+  `[Coocoo daily round]` like `agents.prompt` with `context: "fresh"`: read the rules, look at the
+  agents, worktrees and board, tidy up, and report in the chat and as an inbox card with
+  `topic: "coordinator-report"`. `lastRound` is a `ScheduleRun`; the round is `skipped` while the
+  agent is `starting`, `running` or `waiting`, and while nothing happened in the project since the
+  last round ended (`lookedAt`): no other agent of it was active and no card but the report changed.
+  Every round is a `coordinator.round` usage-log event.
+- **A fresh session per day.** The coordinator's first prompt on a new day in `timezone`
+  (`sessionDay`) starts a fresh omp session like `context: "fresh"` when it is between turns
+  (usage-log trigger `day`); later prompts of the day go on in it.
+- **Its tools** (registered only for the role, checked again on every call; own project and host
+  only): `coocoo_agent_archive`, `coocoo_agent_delete` (the agent with its worktree and branch;
+  agents without a worktree are archived instead), `coocoo_models` (`agents.models`). Its
+  `coocoo_spawn` refuses while `maxAgents` agents of the project are `starting`, `running` or
+  `waiting`.
+- **Confirmation.** An agent is archived or deleted right away only when nothing is lost and
+  nobody relies on it. Otherwise the daemon opens a `UiRequest` with `method: "confirm"` at the
+  coordinator (`payload`: `title`, `message` with the facts, `yesLabel`, `noLabel`, `danger`),
+  answered with `agents.respond` (`{ confirmed }` or `{ cancelled: true }`); it never reaches omp,
+  and the tool acts only on `confirmed: true`. Reasons to ask: the agent is `starting`, `running`
+  or `waiting`, is pinned, is the target of a schedule, or works on a card in Doing; for a deletion
+  also uncommitted files in its worktree or commits its base branch lacks (looked up afresh with
+  `projects.refresh`; a branch merged by squash or rebase, `changesInBase`, lacks nothing). During
+  a round nobody watches, so the tool refuses instead of asking and the coordinator reports it.
+- **Role instructions.** Its process gets a paragraph after the usual `--append-system-prompt`
+  text: read `.coocoo/coordinator.md` first, when to message an existing agent or start a new one,
+  when to give it its own worktree, to ask for the model of a kind of task once and note the answer
+  as a rule in that file, when to archive and delete, and to write no code itself.
 
 ### secrets — `coocoo-agents` (secrets for agents, per project)
 Stored on the project's host in `<data_dir>/secrets/<projectId>.json` (directory 0700, file 0600,
@@ -491,6 +539,7 @@ agents stay in the statistics.
 | `agent.request` / `agent.requestResolved` | `UiRequest` / `{ agentId, requestId }` | all |
 | `project.board` | `BoardEvent` (`{ projectId, board }`, the whole board after every change) | all |
 | `project.schedules` | `{ projectId, schedules: Schedule[] }` — the project's whole list after every change, including each run | all |
+| `project.coordinator` | `Coordinator` — the project's coordinator after every change, including each round | all |
 | `project.secrets` | `{ projectId, secrets: SecretInfo[] }` — the project's whole list after every change (never values) | all |
 | `agent.commands` | `{ agentId, commands: SlashCommand[] }` — the catalog changed (startup, skills/plugins reloaded) | all |
 | `browser.updated` | `BrowserProfileInfo` | all |
@@ -540,7 +589,15 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   own browser tool drives the daemon-managed, per-project Chromium that the UI live-views; the
   spawn fails with an agent error if the endpoint cannot be obtained;
 - registers host tools (`coocoo_hosts`, `coocoo_projects`, `coocoo_agents`, `coocoo_spawn`,
-  `coocoo_send`, `coocoo_wait`) so agents orchestrate other agents on any host of the fleet,
+  `coocoo_send`, `coocoo_wait`) so agents orchestrate other agents on any host of the fleet.
+  `coocoo_agents` leaves archived agents out unless `archived: true` and lists per agent
+  `lastActivityAt` (ISO 8601), `model`, `costUsd`, `pendingRequests`, `pinned`, `role?`, for an
+  agent in a worktree `worktree: { path, changed, baseAhead, changesInBase, safeToRemove }` (or
+  `{ path, missing: true }`), and for this host's agents `keep`: why somebody still relies on it.
+  `coocoo_spawn` takes `thinking` and, instead of `prompt`, `cardId`: the card is started through
+  `boards.cardStart` (with `parentId`), so it moves to Doing and names its agent. A project's
+  coordinator also gets `coocoo_agent_archive`, `coocoo_agent_delete` and `coocoo_models` (see
+  `coordinators`). Further:
   `coocoo_insights` (read-only: the Stats/Workflows numbers by section — usage, workflows,
   friction, features, sequences, events — for a period, project and host),
   `coocoo_actions` (read-only: the project's parsed `.coocoo/actions.toml` and its problems; the tool description carries the file format),

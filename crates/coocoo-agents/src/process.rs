@@ -13,7 +13,7 @@ use std::time::Instant;
 use coocoo_proto::cgroup::Leaf;
 use coocoo_proto::util::{now_ms, preview};
 use coocoo_proto::{
-    ApiError, ApiResult, CommandsEvent, DiffStat, ItemKind, Orchestrator, TimelineDelta, TimelineImage, TimelineItem, TodoPhase,
+    AgentRole, ApiError, ApiResult, CommandsEvent, DiffStat, ItemKind, Orchestrator, TimelineDelta, TimelineImage, TimelineItem, TodoPhase,
     TodoTask, UiRequest, events,
 };
 use omp_rpc::{
@@ -366,10 +366,12 @@ impl Agents {
         };
         // Who else works here as of this start: a resumed agent gets the current list, so notices
         // queued while it slept are covered.
-        let appendix = match self.coworker_prompt(agent) {
-            Some(coworkers) => format!("{}\n\n{coworkers}", crate::tools::SYSTEM_APPENDIX),
-            None => crate::tools::SYSTEM_APPENDIX.to_owned(),
-        };
+        let mut appendix = crate::tools::SYSTEM_APPENDIX.to_owned();
+        let coordinator = agent.state.lock().summary.role == Some(AgentRole::Coordinator);
+        for part in [coordinator.then(|| crate::coordinator::ROLE_APPENDIX.to_owned()), self.coworker_prompt(agent)].into_iter().flatten() {
+            appendix.push_str("\n\n");
+            appendix.push_str(&part);
+        }
         let spec = {
             let mut st = agent.state.lock();
             st.life = Life::Starting;
@@ -390,7 +392,7 @@ impl Agents {
                 cdp_url,
                 agent_id: agent.id.clone(),
                 host_id: self.host_id().to_owned(),
-                tools: crate::tools::host_tools(self, &agent.id, orchestrator.clone(), done_action),
+                tools: crate::tools::host_tools(self, &agent.id, orchestrator.clone(), done_action, coordinator),
                 env: secrets.env,
                 appendix,
             }
@@ -884,6 +886,7 @@ impl Sink for LiveSink<'_> {
                     if finished {
                         agents.schedule_refresh(agent, true);
                         agents.run_ended(agent);
+                        agents.round_ended(agent);
                         agents.restart_for_secrets_when_idle(agent);
                     }
                     agents.changed(agent);
@@ -902,6 +905,7 @@ impl Sink for LiveSink<'_> {
                     if finished {
                         agents.schedule_refresh(agent, true);
                         agents.run_ended(agent);
+                        agents.round_ended(agent);
                         agents.restart_for_secrets_when_idle(agent);
                     }
                     agents.changed(agent);

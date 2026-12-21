@@ -1,11 +1,11 @@
 <script lang="ts">
-   import { fleet, key } from '../lib/fleet.svelte';
+   import { coordinatorFirst, fleet, key } from '../lib/fleet.svelte';
   import { desktopUpdate } from '../lib/desktop-update.svelte';
    import { href, router } from '../lib/router.svelte';
   import { agentState, STATE_RANK, type AgentState } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import type { AgentSummary, Project } from '../lib/protocol';
-  import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, Moon, Plus, Search, Server, Sun, Bot } from '../lib/icons';
+  import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, Moon, Network, Plus, Search, Server, Sun, Bot } from '../lib/icons';
   import { agentMenu, projectMenu, renameAgent, renameProject } from '../lib/menus';
   import StatusDot from './StatusDot.svelte';
   import HostDot from './HostDot.svelte';
@@ -45,19 +45,22 @@
   /** Shown in the tree: archived agents only while open. */
   const listed = (a: AgentSummary) => a.status !== 'stopped' || key(a.hostId, a.id) === activeAgent;
 
+  /** A project's coordinator stays at the top of its project, pinned or not. */
+  const isPinned = (a: AgentSummary) => !!a.pinnedAt && a.role !== 'coordinator';
+
   /** Pinned agents, oldest pin first; they leave their project's list. */
   const pinned = $derived(
-    fleet.agentList.filter((a) => a.pinnedAt && listed(a)).sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0)),
+    fleet.agentList.filter((a) => isPinned(a) && listed(a)).sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0)),
   );
 
   const groups = $derived.by<Group[]>(() => {
     const out: Group[] = [];
     for (const h of fleet.hostList) {
       if (fleet.hostFilter && h.id !== fleet.hostFilter) continue;
-      const agents = fleet.agentList.filter((a) => a.hostId === h.id && !a.pinnedAt && listed(a));
+      const agents = fleet.agentList.filter((a) => a.hostId === h.id && !isPinned(a) && listed(a));
       const projects = fleet.projectList
         .filter((p) => p.hostId === h.id)
-        .map((p) => ({ p, agents: agents.filter((a) => a.projectId === p.id) }));
+        .map((p) => ({ p, agents: coordinatorFirst(agents.filter((a) => a.projectId === p.id)) }));
       const loose = agents.filter((a) => !a.projectId || !fleet.projects[key(h.id, a.projectId)]);
       if (!projects.length && !loose.length && !h.online) continue;
       out.push({ hostId: h.id, name: h.name, online: h.online, projects, loose });
@@ -112,9 +115,10 @@
       {@render renameInput(a.title, 'Agent title', (title) => renameAgent(a, title))}
     {:else}
       <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={context ? `${a.title} · ${context}` : undefined}>
-        <StatusDot state={agentState(a)} size={7} />
+        {#if a.role === 'coordinator'}<span class="coord" title="Coordinator"><Network size={13} /></span>{:else}<StatusDot state={agentState(a)} size={7} />{/if}
         <span class="ellipsis" class:unread={a.unread}>{a.title}</span>
         {#if context}<span class="ctx ellipsis">{context}</span>{/if}
+        {#if a.role === 'coordinator'}<StatusDot state={agentState(a)} size={7} />{/if}
         {#if a.pendingRequests}<span class="badge sm">{a.pendingRequests}</span>{/if}
       </a>
       <span class="more">
@@ -490,6 +494,13 @@
   }
   .alink > .ellipsis {
     flex: 1;
+  }
+  .coord {
+    display: flex;
+    flex: none;
+    /* Takes the room of the status dot it stands for, so titles stay aligned. */
+    margin: 0 -3px;
+    color: var(--violet);
   }
   /* The "…" menu shows on hover (always on touch screens) and while open; on hover it takes the
      place of the agent count. */

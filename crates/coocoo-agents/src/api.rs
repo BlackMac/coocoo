@@ -8,7 +8,7 @@ use coocoo_proto::error::{ok, params};
 use coocoo_proto::insights::slash_name;
 use coocoo_proto::util::{new_id, now_ms};
 use coocoo_proto::{
-    AgentStatus, AgentSummary, ApiError, ApiResult, ImageInput, ItemKind, ModelInfo, Project, ProviderUsage, SlashCommand,
+    AgentRole, AgentStatus, AgentSummary, ApiError, ApiResult, ImageInput, ItemKind, ModelInfo, Project, ProviderUsage, SlashCommand,
     TimelineItem, WorktreeRef, events,
 };
 use omp_rpc::{
@@ -108,6 +108,21 @@ struct CreateParams {
     /// Notice shown at the top of its chat (not a request parameter).
     #[serde(skip)]
     notice: Option<String>,
+    /// Not a request parameter: `coordinators.set` gives it.
+    #[serde(skip)]
+    role: Option<AgentRole>,
+}
+
+/// How an agent the daemon creates itself starts ([`Agents::create_started`]).
+#[derive(Default)]
+pub(crate) struct Start {
+    /// In its own git worktree.
+    pub worktree: bool,
+    /// `provider/modelId`; default: the host's.
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    /// The agent that asked for it.
+    pub parent_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -245,7 +260,7 @@ fn message_image_mime(name: &str) -> Option<&'static str> {
     crate::image::mime(ext)
 }
 
-fn parse_thinking(level: &str) -> ApiResult<ConfiguredThinkingLevel> {
+pub(crate) fn parse_thinking(level: &str) -> ApiResult<ConfiguredThinkingLevel> {
     serde_json::from_value(Value::String(level.to_owned()))
         .map_err(|_| ApiError::invalid(format!("unknown thinking level `{level}`")))
 }
@@ -340,11 +355,13 @@ impl Agents {
                 let IdParams { id } = params(p)?;
                 let agent = self.get(&id)?;
                 self.stop_process(&agent, Life::Stopped, Some("Archived".to_owned())).await?;
+                self.coordinator_agent_gone(&agent);
                 ok(agent.summary())
             }
             "agents.delete" => self.delete(params(p)?).await,
             m if m.starts_with("boards.") => self.board_method(m, p).await,
             m if m.starts_with("schedules.") => self.schedule_method(m, p).await,
+            m if m.starts_with("coordinators.") => self.coordinator_method(m, p).await,
             m if m.starts_with("secrets.") => self.secret_method(m, p).await,
             _ => Err(ApiError::unknown_method(method)),
         }
@@ -364,14 +381,12 @@ impl Agents {
 
     /// A new agent in `project_id` that starts on `prompt` right away, created by the daemon for
     /// `source` (`card`, `schedule`); `notice` opens its chat.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_started(
         self: &Arc<Self>,
         project_id: &str,
         title: &str,
         prompt: String,
-        worktree: bool,
-        model: Option<String>,
+        start: Start,
         source: &'static str,
         notice: Option<String>,
     ) -> ApiResult<AgentSummary> {
@@ -380,13 +395,42 @@ impl Agents {
             cwd: None,
             title: Some(title.chars().take(TITLE_CHARS).collect()),
             prompt: Some(prompt),
-            worktree: worktree.then_some(WorktreeParam::Enabled(true)),
-            model,
-            thinking: None,
+            worktree: start.worktree.then_some(WorktreeParam::Enabled(true)),
+            model: start.model,
+            thinking: start.thinking,
             images: Vec::new(),
-            parent_id: None,
+            parent_id: start.parent_id,
             source: Some(source),
             notice,
+            role: None,
+        })
+        .await
+    }
+
+    /// A new agent in `project_id`'s directory with `role`, waiting for its first message;
+    /// `notice` opens its chat.
+    pub(crate) async fn create_with_role(
+        self: &Arc<Self>,
+        project_id: &str,
+        title: &str,
+        role: AgentRole,
+        model: Option<String>,
+        thinking: Option<String>,
+        notice: String,
+    ) -> ApiResult<AgentSummary> {
+        self.create(CreateParams {
+            project_id: Some(project_id.to_owned()),
+            cwd: None,
+            title: Some(title.to_owned()),
+            prompt: None,
+            worktree: None,
+            model,
+            thinking,
+            images: Vec::new(),
+            parent_id: None,
+            source: Some("coordinator"),
+            notice: Some(notice),
+            role: Some(role),
         })
         .await
     }
@@ -488,6 +532,7 @@ impl Agents {
             diff: None,
             subagents: 0,
             pinned_at: None,
+            role: p.role,
         };
         let mut state = State::new(summary, Life::Starting);
         if prompt.is_some() || !p.images.is_empty() {
@@ -546,6 +591,9 @@ impl Agents {
         };
         let agent = self.get(&p.id)?;
         self.refuse_while_draining()?;
+        // A coordinator begins every day with a fresh session.
+        let new_day = self.coordinator_new_day(&agent.id);
+        let context = if context == ContextMode::Keep && new_day.is_some() { ContextMode::NewDay } else { context };
         // A builtin that makes no sense through Coocoo: explain it in the chat, wake nothing.
         if let Some((command, reason)) = crate::slash::refused(p.message.trim_start()) {
             if agent.state.lock().life == Life::Stopped {
@@ -561,11 +609,18 @@ impl Agents {
         {
             // Prompts are accepted one at a time, so none lands between two sessions.
             let _gate = agent.prompt_gate.lock().await;
-            let fresh = {
+            // On its round nobody watches a coordinator; any other message ends that.
+            if p.trigger == Some("round") {
+                self.rounds.lock().insert(agent.id.clone());
+            } else {
+                self.rounds.lock().remove(&agent.id);
+            }
+            let (fresh, had_session) = {
                 let mut st = agent.state.lock();
                 if st.life == Life::Stopped {
                     return Err(ApiError::conflict("the agent is archived"));
                 }
+                let had_session = st.summary.session_file.is_some();
                 let fresh = st.fresh_start(context, slash, now_ms())?;
                 if !fresh {
                     // Going on in the fresh session settles it: no way back from here.
@@ -575,12 +630,20 @@ impl Agents {
                     }
                     st.begin_prompt();
                 }
-                fresh
+                (fresh, had_session)
             };
             if fresh {
-                let trigger = p.trigger.unwrap_or(if context == ContextMode::Auto { "auto" } else { "user" });
+                let trigger = p.trigger.unwrap_or(match context {
+                    ContextMode::Auto => "auto",
+                    ContextMode::NewDay => "day",
+                    _ => "user",
+                });
                 self.start_fresh(&agent, &p.message, images.clone(), trigger).await?;
                 agent.state.lock().begin_prompt();
+            }
+            // The coordinator's session of today begins with this prompt.
+            if let Some(day) = new_day.filter(|_| fresh || !had_session) {
+                self.coordinator_session_day(&agent.id, day);
             }
         }
         self.deliver(&agent, PendingPrompt { message: p.message, images, delivery }).await?;
@@ -613,6 +676,16 @@ impl Agents {
         self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, trigger: Some("schedule") }).await
     }
 
+    /// Prompt the coordinator `id` for its round, in a fresh omp session.
+    pub(crate) async fn prompt_round(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+        let context = Some("fresh".to_owned());
+        let sent = self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, trigger: Some("round") }).await;
+        if sent.is_err() {
+            self.rounds.lock().remove(id);
+        }
+        sent
+    }
+
     /// During a restart's drain no new turn may start ([`Agents::drain`]).
     pub(crate) fn refuse_while_draining(&self) -> ApiResult<()> {
         if self.draining.load(Ordering::Acquire) {
@@ -643,6 +716,11 @@ impl Agents {
             return Err(ApiError::invalid("`response` must be an object"));
         };
         let cancelled = body.get("cancelled") == Some(&Value::Bool(true));
+        // A confirmation of a coordinator's tool is Coocoo's own too: it never reaches omp.
+        let confirmed = body.get("confirmed") == Some(&Value::Bool(true));
+        if let Some(answered) = self.answer_confirmation(&agent, &p.request_id, confirmed, cancelled) {
+            return answered;
+        }
         // A secret request is Coocoo's own, not omp's: it is declined here or answered with
         // `secrets.provide` (so the value never passes through this method).
         let secret = agent.state.lock().requests.iter().any(|r| r.id == p.request_id && r.method == "secret");
@@ -857,6 +935,7 @@ impl Agents {
 
     async fn delete(&self, p: DeleteParams) -> ApiResult<Value> {
         let agent = self.get(&p.id)?;
+        self.coordinator_agent_gone(&agent);
         // Hibernate first: if removing the worktree fails, the agent stays intact and resumable.
         self.stop_process(&agent, Life::Hibernated, None).await?;
         let (project_id, worktree) = {
