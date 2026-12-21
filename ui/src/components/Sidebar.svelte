@@ -45,10 +45,9 @@
   /** Shown in the tree: archived agents only while open. */
   const listed = (a: AgentSummary) => a.status !== 'stopped' || key(a.hostId, a.id) === activeAgent;
 
-  /** A project's coordinator stays at the top of its project, pinned or not. */
-  const isPinned = (a: AgentSummary) => !!a.pinnedAt && a.role !== 'coordinator';
+  const isPinned = (a: AgentSummary) => !!a.pinnedAt;
 
-  /** Pinned agents, oldest pin first; they leave their project's list. */
+  /** Pinned agents (coordinators too), oldest pin first; they leave their project's list. */
   const pinned = $derived(
     fleet.agentList.filter((a) => isPinned(a) && listed(a)).sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0)),
   );
@@ -68,9 +67,11 @@
     return out;
   });
 
+  const projectOf = (a: AgentSummary) => (a.projectId ? fleet.projects[key(a.hostId, a.projectId)] : undefined);
+
   /** Where a pinned agent belongs, shown after its title. */
   function pinContext(a: AgentSummary): string | undefined {
-    const p = a.projectId ? fleet.projects[key(a.hostId, a.projectId)] : undefined;
+    const p = projectOf(a);
     return p ? (p.persona?.name ?? p.name) : undefined;
   }
 
@@ -107,15 +108,22 @@
   />
 {/snippet}
 
+{#snippet projectIcon(p: Project)}
+  {@const icon = p.persona ? undefined : fleet.projectIcon(p)}
+  {#if p.persona}<PersonaAvatar project={p} />{:else if icon}<img class="picon" src={icon} alt="" />{:else}<FolderGit2 size={14} />{/if}
+{/snippet}
+
 {#snippet agentRow(a: AgentSummary, depth: number, context?: string)}
   {@const k = key(a.hostId, a.id)}
+  <!-- Pinned, all coordinators are titled alike: their project's icon tells them apart. -->
+  {@const pinnedProject = context && a.role === 'coordinator' ? projectOf(a) : undefined}
   <div class="row agent" class:active={activeAgent === k} style:--depth={depth}>
     {#if renaming === `a:${k}`}
       <StatusDot state={agentState(a)} size={7} />
       {@render renameInput(a.title, 'Agent title', (title) => renameAgent(a, title))}
     {:else}
       <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={context ? `${a.title} · ${context}` : undefined}>
-        {#if a.role === 'coordinator'}<span class="coord" title="Coordinator"><Network size={13} /></span>{:else}<StatusDot state={agentState(a)} size={7} />{/if}
+        {#if pinnedProject}<span class="pcoord" title="Coordinator">{@render projectIcon(pinnedProject)}</span>{:else if a.role === 'coordinator'}<span class="coord" title="Coordinator"><Network size={13} /></span>{:else}<StatusDot state={agentState(a)} size={7} />{/if}
         <span class="ellipsis" class:unread={a.unread}>{a.title}</span>
         {#if context}<span class="ctx ellipsis">{context}</span>{/if}
         {#if a.role === 'coordinator'}<StatusDot state={agentState(a)} size={7} />{/if}
@@ -207,18 +215,17 @@
         {@const k = key(p.hostId, p.id)}
         {@const open = !collapsed[k]}
         {@const sum = summaryState(agents)}
-        {@const icon = p.persona ? undefined : fleet.projectIcon(p)}
         <div class="project">
           <div class="row prow" class:active={activeProject === k}>
             <button class="caret" class:open aria-label={open ? 'Collapse' : 'Expand'} aria-expanded={open} onclick={() => toggle(k)}>
               <ChevronRight size={13} />
             </button>
             {#if renaming === `p:${k}`}
-              {#if p.persona}<PersonaAvatar project={p} />{:else if icon}<img class="picon" src={icon} alt="" />{:else}<FolderGit2 size={14} />{/if}
+              {@render projectIcon(p)}
               {@render renameInput(p.name, 'Project name', (name) => renameProject(p, name))}
             {:else}
               <a class="plink" href={href({ name: 'project', host: p.hostId, id: p.id })} title={p.persona ? `${p.persona.name} · project ${p.name}` : undefined}>
-                {#if p.persona}<PersonaAvatar project={p} />{:else if icon}<img class="picon" src={icon} alt="" />{:else}<FolderGit2 size={14} />{/if}
+                {@render projectIcon(p)}
                 <span class="ellipsis">{p.persona?.name ?? p.name}</span>
               </a>
               {#if !open && sum}<StatusDot state={sum} size={6} />{/if}
@@ -494,6 +501,11 @@
   }
   .alink > .ellipsis {
     flex: 1;
+  }
+  .pcoord {
+    display: flex;
+    flex: none;
+    color: var(--violet);
   }
   .coord {
     display: flex;

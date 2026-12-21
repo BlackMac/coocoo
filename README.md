@@ -245,7 +245,8 @@ note out (`agents.prompt` with `context: "fresh"` and `handoff: "none"`) and bri
 
 In the project view, *Coordinator → Set up…* creates one agent with a special role in the project
 directory (one per project and host; off by default). You talk to it like to any agent, or from
-the line on its card in the project view.
+the line on its card in the project view. It heads its project in the sidebar; pin it (*Pin to top*)
+and it moves to the *Pinned* group, shown with the project's icon and name.
 
 - **Handing out work.** It messages an existing agent or starts a new one (`coocoo_spawn`), in its
   own worktree when another agent is at work in the project directory or the task is more than a
