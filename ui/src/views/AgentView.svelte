@@ -84,6 +84,8 @@
     { id: 'plan', label: 'Plan', icon: ListChecks },
     { id: 'info', label: 'Info', icon: Info },
   ];
+  /** Coocoo agents this one started that are working right now: they count in the Subagents badge. */
+  const childrenWorking = $derived(a ? fleet.childrenOf(host, id).filter((c) => c.status === 'running' || c.status === 'starting').length : 0);
   /** The board belongs to the project: agents without one have none. */
   const tabs = $derived(a?.projectId ? TABS : TABS.filter((t) => t.id !== 'board'));
 
@@ -195,7 +197,7 @@
               {#if t.id === 'changes' && a.diff?.files}<span class="cnt num">{a.diff.files}</span>{/if}
               {#if t.id === 'plan' && a.todos?.total}<span class="cnt num">{a.todos.done}/{a.todos.total}</span>{/if}
               {#if t.id === 'board' && todoCount}<span class="cnt num">{todoCount}</span>{/if}
-              {#if t.id === 'subagents' && a.subagents}<span class="cnt num run" title="{a.subagents} running">{a.subagents}</span>{/if}
+              {#if t.id === 'subagents' && a.subagents + childrenWorking}<span class="cnt num run" title="{a.subagents + childrenWorking} running">{a.subagents + childrenWorking}</span>{/if}
             </button>
           {/each}
         </div>

@@ -6,14 +6,30 @@
   import { router } from '../lib/router.svelte';
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
+  import { agentState, STATE_RANK } from '../lib/status';
   import type { AgentSummary, Subagent, TimelineItem } from '../lib/protocol';
-  import { MessageSquareText, Users } from '../lib/icons';
+  import { MessageSquareText, Network, Users } from '../lib/icons';
   import SubagentRow from '../agent/SubagentRow.svelte';
+  import ChildAgentRow from '../agent/ChildAgentRow.svelte';
   import SubagentDetail from './SubagentDetail.svelte';
 
   // Every subagent the agent started, newest call first, live: what each does right now, and a
-  // click away its transcript (`ui.subagentOpen`, also set by a click on one in the chat).
+  // click away its transcript (`ui.subagentOpen`, also set by a click on one in the chat). Above
+  // them the Coocoo agents it started (`coocoo_spawn`, their `parentId`), each a link to its chat.
   let { agent }: { agent: AgentSummary } = $props();
+
+  /** Archived child agents shown, most recently active first; older ones only as a count. */
+  const ARCHIVED_SHOWN = 5;
+  const children = $derived(fleet.childrenOf(agent.hostId, agent.id));
+  const activeChildren = $derived(
+    children
+      .filter((c) => c.status !== 'stopped')
+      .sort((x, y) => STATE_RANK[agentState(x)] - STATE_RANK[agentState(y)] || y.lastActivityAt - x.lastActivityAt),
+  );
+  const archivedChildren = $derived(children.filter((c) => c.status === 'stopped').sort((x, y) => y.lastActivityAt - x.lastActivityAt));
+  const shownChildren = $derived([...activeChildren, ...archivedChildren.slice(0, ARCHIVED_SHOWN)]);
+  const hiddenArchived = $derived(archivedChildren.length - Math.min(archivedChildren.length, ARCHIVED_SHOWN));
+  const working = $derived(activeChildren.filter((c) => agentState(c) === 'working').length);
 
   const host = $derived(agent.hostId);
   const k = $derived(key(agent.hostId, agent.id));
@@ -76,20 +92,42 @@
         onchat={() => showInChat(current.item)}
       />
     {/key}
-  {:else if !items && !error}
+  {:else if !items && !error && !shownChildren.length}
     <div class="empty"><span class="spinner"></span></div>
-  {:else if !flat.length}
+  {:else if !flat.length && !shownChildren.length}
     <div class="empty">
       <strong>{error ? 'Subagents not available' : 'No subagents yet'}</strong>
-      <span>{error ?? 'Subagents the agent starts (its task tool) show up here while they work, each with its transcript.'}</span>
+      <span>{error ?? 'Subagents the agent starts (its task tool) show up here while they work, each with its transcript, and so do the Coocoo agents it starts.'}</span>
     </div>
   {:else}
     <div class="summary faint num">
-      <Users size={13} />
-      <span>{flat.length} subagent{flat.length === 1 ? '' : 's'}</span>
-      {#if running}<span class="run">· {running} running</span>{/if}
+      {#if shownChildren.length}
+        <Network size={13} />
+        <span>{children.length} agent{children.length === 1 ? '' : 's'}</span>
+        {#if working}<span class="run">· {working} working</span>{/if}
+      {/if}
+      {#if flat.length}
+        <Users size={13} />
+        <span>{flat.length} subagent{flat.length === 1 ? '' : 's'}</span>
+        {#if running}<span class="run">· {running} running</span>{/if}
+      {/if}
     </div>
     <div class="list">
+      {#if shownChildren.length}
+        <section class="group">
+          <header class="kind" title="Coocoo agents this agent started, each with its own chat">
+            <Network size={12} /><span>Coocoo agents</span><span class="faint">{children.length}</span>
+          </header>
+          {#each shownChildren as c (c.id)}
+            <ChildAgentRow a={c} />
+          {/each}
+          {#if hiddenArchived}<div class="more faint">{hiddenArchived} older archived agent{hiddenArchived === 1 ? '' : 's'} not shown</div>{/if}
+        </section>
+        <header class="kind" title="Subagents of this agent's session (its task tool)">
+          <Users size={12} /><span>Session subagents</span><span class="faint">{flat.length}</span>
+        </header>
+        {#if !flat.length}<div class="more faint">{error ?? (items ? 'None yet' : 'Loading…')}</div>{/if}
+      {/if}
       {#each groups as g (g.item.id)}
         <section class="group">
           <header class="gh">
@@ -139,6 +177,26 @@
   }
   .group + .group {
     margin-top: 10px;
+  }
+  .kind {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px 2px;
+    color: var(--text-2);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .group + .kind {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .more {
+    padding: 4px 6px 0 28px;
+    font-size: var(--fs-xs);
   }
   .gh {
     display: flex;
