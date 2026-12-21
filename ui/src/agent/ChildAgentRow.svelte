@@ -8,9 +8,10 @@
   import { GitBranch } from '../lib/icons';
   import StatusDot from '../components/StatusDot.svelte';
 
-  // One Coocoo agent another agent started (its `parentId`): live state, its current task, model
+  // One Coocoo agent another agent started (its `parentId`) or handed work to: live state, its current task, model
   // and branch. A click opens its own chat; on phones the chat pane, not this panel.
-  let { a }: { a: AgentSummary } = $props();
+  // `reports`: the other agent is owed its report (it works for that one).
+  let { a, reports = false }: { a: AgentSummary; reports?: boolean } = $props();
 
   const st = $derived(agentState(a));
   const label = $derived(a.status === 'starting' ? 'Starting' : STATE_LABEL[st]);
@@ -18,11 +19,12 @@
 </script>
 
 <a class="child" data-state={st} href={href({ name: 'agent', host: a.hostId, id: a.id })} onclick={() => (ui.mobilePane = 'chat')} title="Open its chat">
-  <span class="st"><StatusDot state={st} size={7} /></span>
+  <span class="st"><StatusDot state={st} size={7} agent={a} /></span>
   <span class="main">
     <span class="line">
       <span class="name ellipsis" class:unread={a.unread}>{a.title}</span>
       {#if a.pendingRequests}<span class="badge">{a.pendingRequests}</span>{/if}
+      {#if reports}<span class="reports" title="It reports back when it is done">reports back</span>{/if}
       <span class="state">{label}</span>
     </span>
     {#if line}<span class="task ellipsis" title={line}>{line}</span>{/if}
@@ -81,6 +83,10 @@
   .state {
     flex: none;
     margin-left: auto;
+    color: var(--text-3);
+  }
+  .reports {
+    flex: none;
     color: var(--text-3);
   }
   [data-state='working'] .state {

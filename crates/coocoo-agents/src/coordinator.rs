@@ -570,6 +570,11 @@ impl Agents {
         if s.pinned_at.is_some() {
             why.push("the user pinned it".to_owned());
         }
+        match s.awaiting.len() {
+            0 => {}
+            1 => why.push("an agent works for it and reports back to it".to_owned()),
+            n => why.push(format!("{n} agents work for it and report back to it")),
+        }
         if let Some(name) = self.schedules.lock().iter().find(|x| x.agent_id.as_deref() == Some(s.id.as_str())).map(|x| x.name.clone()) {
             why.push(format!("the schedule “{name}” prompts it"));
         }
@@ -891,6 +896,9 @@ mod tests {
         assert_eq!(agents.keep_reasons(&working), ["it is working right now"]);
         let pinned = add(&agents, "pinned", "p", Life::Hibernated, |s| s.pinned_at = Some(1));
         assert_eq!(agents.keep_reasons(&pinned), ["the user pinned it"]);
+        let mut owed = add(&agents, "owed", "p", Life::Hibernated, |_| {});
+        owed.awaiting = vec!["idle".into(), "working".into()];
+        assert_eq!(agents.keep_reasons(&owed), ["2 agents work for it and report back to it"]);
 
         let scheduled = add(&agents, "scheduled", "p", Life::Hibernated, |_| {});
         let schedule: Schedule = serde_json::from_value(json!({

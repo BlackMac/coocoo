@@ -354,6 +354,8 @@ export interface AgentSummary {
   /** When the user pinned it to the top of the sidebar (Unix ms; `agents.pin`). */
   pinnedAt?: number;
   role?: AgentRole;
+  /** Agents of its host it handed work to (`coocoo_spawn`/`coocoo_send`) and is still owed a report by, in hand-out order. */
+  awaiting?: string[];
 }
 
 /** An image sent with a card (`boards.cardAdd`/`cardUpdate`): PNG, JPEG, GIF or WebP, ≤ 5 MiB. */

@@ -538,6 +538,7 @@ impl Agents {
             pinned_at: None,
             role: p.role,
             session_cut: None,
+            awaiting: Vec::new(),
         };
         let mut state = State::new(summary, Life::Starting);
         if prompt.is_some() || !p.images.is_empty() {

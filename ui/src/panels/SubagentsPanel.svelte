@@ -15,12 +15,14 @@
 
   // Every subagent the agent started, newest call first, live: what each does right now, and a
   // click away its transcript (`ui.subagentOpen`, also set by a click on one in the chat). Above
-  // them the Coocoo agents it started (`coocoo_spawn`, their `parentId`), each a link to its chat.
+  // them the Coocoo agents it started (`coocoo_spawn`, their `parentId`) or handed work to and is
+  // owed a report by (`awaiting`), each a link to its chat.
   let { agent }: { agent: AgentSummary } = $props();
 
   /** Archived child agents shown, most recently active first; older ones only as a count. */
   const ARCHIVED_SHOWN = 5;
-  const children = $derived(fleet.childrenOf(agent.hostId, agent.id));
+  const children = $derived(fleet.delegatesOf(agent.hostId, agent.id));
+  const awaiting = $derived(new Set(agent.awaiting ?? []));
   const activeChildren = $derived(
     children
       .filter((c) => c.status !== 'stopped')
@@ -115,11 +117,11 @@
     <div class="list">
       {#if shownChildren.length}
         <section class="group">
-          <header class="kind" title="Coocoo agents this agent started, each with its own chat">
+          <header class="kind" title="Coocoo agents this agent started or handed work to, each with its own chat">
             <Network size={12} /><span>Coocoo agents</span><span class="faint">{children.length}</span>
           </header>
           {#each shownChildren as c (c.id)}
-            <ChildAgentRow a={c} />
+            <ChildAgentRow a={c} reports={awaiting.has(c.id)} />
           {/each}
           {#if hiddenArchived}<div class="more faint">{hiddenArchived} older archived agent{hiddenArchived === 1 ? '' : 's'} not shown</div>{/if}
         </section>

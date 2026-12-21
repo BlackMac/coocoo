@@ -28,7 +28,7 @@ import type {
   UiResponse,
 } from './protocol';
 import { href } from './router.svelte';
-import { agentState } from './status';
+import { agentState, delegation, type Delegation } from './status';
 import { parseError } from './providerError';
 import { clientId, device } from './track';
 import type { Draft, ImageChip } from './ui.svelte';
@@ -357,6 +357,17 @@ export class Fleet {
 
   childrenOf(host: string, id: string): AgentSummary[] {
     return Object.values(this.agents).filter((a) => a.hostId === host && a.parentId === id);
+  }
+
+  /** The agents working for `a`: those it handed work to and is owed a report by. */
+  delegation(a: AgentSummary): Delegation | undefined {
+    return delegation(a, (id) => this.agents[key(a.hostId, id)]);
+  }
+
+  /** The Coocoo agents an agent started (`parentId`) and those it handed work to (`awaiting`). */
+  delegatesOf(host: string, id: string): AgentSummary[] {
+    const awaiting = new Set(this.agents[key(host, id)]?.awaiting ?? []);
+    return Object.values(this.agents).filter((a) => a.hostId === host && (a.parentId === id || awaiting.has(a.id)));
   }
 
   /** Timeline for an agent; created and loaded on first access, LRU-evicted beyond a few. */

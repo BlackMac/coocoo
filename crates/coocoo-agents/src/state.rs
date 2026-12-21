@@ -445,6 +445,14 @@ impl State {
         self.summary.pending_requests = self.requests.len() as u32;
         self.summary.subagents = self.subagents.len() as u32;
         self.summary.todos = todo_summary(&self.todos);
+        self.sync_awaiting();
+    }
+
+    /// Mirror [`State::awaiting`] into the summary; call after changing it.
+    pub fn sync_awaiting(&mut self) {
+        if !self.summary.awaiting.iter().eq(self.awaiting.iter().map(|a| &a.agent_id)) {
+            self.summary.awaiting = self.awaiting.iter().map(|a| a.agent_id.clone()).collect();
+        }
     }
 
     pub fn touch(&mut self) {
@@ -622,6 +630,7 @@ pub(crate) mod tests {
             pinned_at: None,
             role: None,
             session_cut: None,
+            awaiting: Vec::new(),
             id: "a1".into(),
             host_id: "h".into(),
             project_id: None,

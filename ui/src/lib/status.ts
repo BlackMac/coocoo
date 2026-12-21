@@ -14,6 +14,37 @@ export function agentState(a: AgentSummary): AgentState {
   return a.status === 'hibernated' ? 'hibernated' : 'idle';
 }
 
+/** Agents an agent handed work to and is still owed a report by (`awaiting`), e.g. a coordinator's. */
+export interface Delegation {
+  /** How they stand, most urgent first: one waits for the user, one failed, else they work. */
+  state: 'needs' | 'error' | 'working';
+  agents: AgentSummary[];
+  /** "2 agents working for it: A, B · 1 needs you" */
+  label: string;
+}
+
+/** `a`'s delegation; `lookup` resolves an agent id of its host. Unknown or archived agents do not count. */
+export function delegation(a: AgentSummary, lookup: (id: string) => AgentSummary | undefined): Delegation | undefined {
+  if (!a.awaiting?.length) return undefined;
+  const agents: AgentSummary[] = [];
+  let needs = 0;
+  let error = 0;
+  for (const id of a.awaiting) {
+    const d = lookup(id);
+    if (!d || d.status === 'stopped') continue;
+    agents.push(d);
+    const s = agentState(d);
+    if (s === 'needs') needs++;
+    else if (s === 'error') error++;
+  }
+  if (!agents.length) return undefined;
+  const n = agents.length;
+  const parts = [`${n} agent${n === 1 ? '' : 's'} working for it: ${agents.map((d) => d.title).join(', ')}`];
+  if (needs) parts.push(`${needs} need${needs === 1 ? 's' : ''} you`);
+  if (error) parts.push(`${error} failed`);
+  return { state: needs ? 'needs' : error ? 'error' : 'working', agents, label: parts.join(' · ') };
+}
+
 export const STATE_LABEL: Record<AgentState, string> = {
   needs: 'Needs you',
   error: 'Error',

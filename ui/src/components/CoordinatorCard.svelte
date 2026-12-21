@@ -5,6 +5,7 @@
   import { agentState, STATE_LABEL } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import { Network, Settings } from '../lib/icons';
+  import DelegationChip from './DelegationChip.svelte';
 
   // A project's coordinator: its state, the last and the next round, what the project's other
   // agents are doing, and a line to tell it something. Switched off, an offer to set it up.
@@ -14,6 +15,7 @@
   const on = $derived(!!c?.enabled);
   const agent = $derived(c ? fleet.agent(host, c.agentId) : undefined);
   const st = $derived(agent ? agentState(agent) : undefined);
+  const delegated = $derived(agent ? fleet.delegation(agent) : undefined);
   const worktrees = $derived(fleet.project(host, projectId)?.git?.worktrees);
 
   const stats = $derived.by(() => {
@@ -82,6 +84,7 @@
         <div class="row head">
           <span class="name">Coordinator</span>
           {#if st}<span class="pill" data-state={st}>{STATE_LABEL[st]}</span>{/if}
+          {#if delegated}<DelegationChip d={delegated} />{/if}
           <span class="faint ellipsis" class:bad={c.lastRound?.outcome === 'failed'} title={rounds}>{rounds}</span>
         </div>
         <div class="preview ellipsis">{agent?.preview || ' '}</div>

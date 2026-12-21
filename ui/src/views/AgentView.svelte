@@ -18,6 +18,7 @@
   import { errorInTimeline, parseError } from '../lib/providerError';
   import { Ellipsis, FileDiff, FolderOpen, Globe, Image, Info, ListChecks, PanelRight, SquareKanban, Terminal, MessageSquareText, Users } from '../lib/icons';
   import StatusDot from '../components/StatusDot.svelte';
+  import DelegationChip from '../components/DelegationChip.svelte';
   import InlineEdit from '../components/InlineEdit.svelte';
   import Menu from '../components/Menu.svelte';
   import { agentMenu, deleteAgent, renameAgent } from '../lib/menus';
@@ -84,8 +85,10 @@
     { id: 'plan', label: 'Plan', icon: ListChecks },
     { id: 'info', label: 'Info', icon: Info },
   ];
-  /** Coocoo agents this one started that are working right now: they count in the Subagents badge. */
-  const childrenWorking = $derived(a ? fleet.childrenOf(host, id).filter((c) => c.status === 'running' || c.status === 'starting').length : 0);
+  /** Coocoo agents this one started or handed work to that are working right now: they count in the Subagents badge. */
+  const childrenWorking = $derived(a ? fleet.delegatesOf(host, id).filter((c) => c.status === 'running' || c.status === 'starting').length : 0);
+  /** Agents working for this one (it is owed their reports); the Subagents tab lists them. */
+  const delegated = $derived(a ? fleet.delegation(a) : undefined);
   /** The board belongs to the project: agents without one have none. */
   const tabs = $derived(a?.projectId ? TABS : TABS.filter((t) => t.id !== 'board'));
 
@@ -147,9 +150,10 @@
   <div class="agent" class:resizing={dragging} class:panel-open={ui.panel.open} style:--panel-w="{ui.panel.width}px" data-mobile={ui.mobilePane}>
     <section class="chat">
       <header class="ahead">
-        <StatusDot state={st} />
+        <StatusDot state={st} agent={a} />
         <h1><InlineEdit value={a.title} label="Agent title" onsave={(title) => renameAgent(a, title)} /></h1>
         <span class="state" data-state={st}>{STATE_LABEL[st]}</span>
+        {#if delegated}<DelegationChip d={delegated} onclick={() => ui.showPanel('subagents', by)} />{/if}
         {#if git}<GitChip agent={a} {git} oncleanup={() => deleteAgent(a, true, true)} />{/if}
         <span class="meta num">
           <span title={a.model}>{modelName(a.model)}</span>

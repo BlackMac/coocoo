@@ -628,6 +628,11 @@ pub struct AgentSummary {
     /// A special job it has in its project (`coordinators.set`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<AgentRole>,
+    /// Agents of this host it handed work to (`coocoo_spawn`, `coocoo_send`) and is still owed a
+    /// report by, in hand-out order: they work for it, and it continues by itself once they
+    /// report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting: Vec<String>,
 }
 
 /// Where an agent's current omp session begins in its chat ([`AgentSummary::session_cut`]).

@@ -405,7 +405,10 @@ coordinator off.
   reports of agents that ended unseen (`error` after a crash, or active since the hand-out without
   a restart mark) become due, those of deleted or archived agents are dropped, and due reports go
   out to owners that are not resumed (resumed ones get them at the end of that turn). Work handed
-  out on a daily round says so in its report (nobody watching).
+  out on a daily round says so in its report (nobody watching). The owner's `AgentSummary.awaiting`
+  lists the ids of the agents it is owed a report by, in hand-out order (omitted when none); every
+  change (hand-out, report, `coocoo_wait`, archive/delete of the agent, settling on start) is an
+  `agent.updated` of the owner. Clients show that agents work for it while it is idle itself.
 - **Its tools** (registered only for the role, checked again on every call; own project and host
   only): `coocoo_agent_archive`, `coocoo_agent_delete` (the agent with its worktree and branch;
   agents without a worktree are archived instead), `coocoo_models` (`agents.models`). Its

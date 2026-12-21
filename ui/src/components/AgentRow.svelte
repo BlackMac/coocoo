@@ -38,11 +38,11 @@
 
 <a class="arow" data-state={st} href={href({ name: 'agent', host: a.hostId, id: a.id })}>
   <span class="c-dot" class:coord={coordinator} title={coordinator ? 'Coordinator' : undefined}>
-    {#if coordinator}<Network size={14} />{:else}<StatusDot state={st} />{/if}
+    {#if coordinator}<Network size={14} />{:else}<StatusDot state={st} agent={a} />{/if}
   </span>
   <span class="c-main">
     <span class="title" class:unread={a.unread}>
-      {#if coordinator}<StatusDot state={st} size={7} />{/if}
+      {#if coordinator}<StatusDot state={st} size={7} agent={a} />{/if}
       <span class="ellipsis">{a.title}</span>
       {#if a.pendingRequests}<span class="badge">{a.pendingRequests}</span>{/if}
     </span>

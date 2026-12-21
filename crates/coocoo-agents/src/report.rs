@@ -163,6 +163,7 @@ impl Agents {
             let mut st = owner_agent.state.lock();
             if !st.awaiting.iter().any(|a| a.agent_id == target) {
                 st.awaiting.push(Awaited { agent_id: target.to_owned(), since: now_ms(), quiet, told_waiting: false });
+                st.sync_awaiting();
             }
         }
         self.changed(&owner_agent);
@@ -185,6 +186,7 @@ impl Agents {
             let before = st.awaiting.len() + st.reports.len();
             st.awaiting.retain(|a| a.agent_id != target);
             st.reports.retain(|r| r.agent_id != target);
+            st.sync_awaiting();
             st.awaiting.len() + st.reports.len() != before
         };
         if changed {
@@ -195,7 +197,11 @@ impl Agents {
     /// `target` was archived or deleted: nobody waits for it any more.
     pub(crate) fn reports_target_gone(&self, target: &str) {
         for owner in self.owners_of(target) {
-            owner.state.lock().awaiting.retain(|a| a.agent_id != target);
+            {
+                let mut st = owner.state.lock();
+                st.awaiting.retain(|a| a.agent_id != target);
+                st.sync_awaiting();
+            }
             self.changed(&owner);
         }
     }
@@ -220,6 +226,7 @@ impl Agents {
                     let mut st = owner.state.lock();
                     let quiet = st.awaiting.iter().any(|a| a.agent_id == agent.id && a.quiet);
                     st.awaiting.retain(|a| a.agent_id != agent.id);
+                    st.sync_awaiting();
                     st.reports.push(Report { quiet, ..report.clone() });
                 }
                 self.changed(&owner);
@@ -347,6 +354,7 @@ impl Agents {
                     st.awaiting.retain(|a| a.agent_id != *id);
                     st.reports.extend(report.clone());
                 }
+                st.sync_awaiting();
                 !st.reports.is_empty()
             };
             if !settled.is_empty() {
@@ -428,6 +436,55 @@ mod tests {
         // A later turn of w reports nothing: the work was reported.
         agents.report_turn_end(&w, Some(PromptStatus::Completed));
         assert!(c.state.lock().reports.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `awaiting` of the next `agent.updated` event of `owner` on `events`.
+    async fn awaiting_event(events: &mut tokio::sync::broadcast::Receiver<Arc<coocoo_proto::bus::BusEvent>>, owner: &str) -> Vec<String> {
+        let wait = async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.name != coocoo_proto::events::AGENT_UPDATED {
+                    continue;
+                }
+                let envelope: serde_json::Value = serde_json::from_str(&event.json).unwrap();
+                let summary: AgentSummary = serde_json::from_value(envelope["data"].clone()).unwrap();
+                if summary.id == owner {
+                    return summary.awaiting;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait).await.expect("an agent.updated event of the owner")
+    }
+
+    #[tokio::test]
+    async fn the_summary_lists_who_works_for_the_owner_and_updates_follow_it() {
+        let root = temp();
+        let agents = fleet(&root);
+        let mut events = agents.emitter.subscribe();
+        let c = add(&agents, "c", Life::Live, |_| {});
+        let w = add(&agents, "w", Life::Live, busy);
+        for id in ["v", "u"] {
+            add(&agents, id, Life::Live, busy);
+        }
+        assert!(c.summary().awaiting.is_empty());
+        for target in ["w", "v", "u"] {
+            agents.await_report("c", target);
+        }
+        assert_eq!(c.summary().awaiting, ["w", "v", "u"], "in hand-out order");
+        assert_eq!(awaiting_event(&mut events, "c").await, ["w", "v", "u"]);
+        // A report settles its agent.
+        finish(&w, "done");
+        agents.report_turn_end(&w, Some(PromptStatus::Completed));
+        assert_eq!(c.summary().awaiting, ["v", "u"]);
+        // So does coocoo_wait taking the answer, and the agent being archived or deleted.
+        agents.report_collected("c", "v");
+        assert_eq!(c.summary().awaiting, ["u"]);
+        agents.reports_target_gone("u");
+        assert!(c.summary().awaiting.is_empty());
+        // Reported to the clients once the coalesced update goes out (reporting w starts the
+        // owner's turn here, which fails without a process: the update is what counts).
+        assert!(awaiting_event(&mut events, "c").await.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -584,6 +641,7 @@ mod tests {
         );
         let awaiting: Vec<String> = c.state.lock().awaiting.iter().map(|a| a.agent_id.clone()).collect();
         assert_eq!(awaiting, ["paused"]);
+        assert_eq!(c.summary().awaiting, ["paused"], "the summary follows the record after a restart");
         // The coordinator is resumed after the restart: the reports go out at the end of that
         // turn, once.
         let (reports, _) = agents.due_reports(&c).unwrap();

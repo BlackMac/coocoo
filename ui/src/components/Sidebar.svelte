@@ -119,14 +119,14 @@
   {@const pinnedProject = context && a.role === 'coordinator' ? projectOf(a) : undefined}
   <div class="row agent" class:active={activeAgent === k} style:--depth={depth}>
     {#if renaming === `a:${k}`}
-      <StatusDot state={agentState(a)} size={7} />
+      <StatusDot state={agentState(a)} size={7} agent={a} />
       {@render renameInput(a.title, 'Agent title', (title) => renameAgent(a, title))}
     {:else}
       <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={context ? `${a.title} · ${context}` : undefined}>
-        {#if pinnedProject}<span class="pcoord" title="Coordinator">{@render projectIcon(pinnedProject)}</span>{:else if a.role === 'coordinator'}<span class="coord" title="Coordinator"><Network size={13} /></span>{:else}<StatusDot state={agentState(a)} size={7} />{/if}
+        {#if pinnedProject}<span class="pcoord" title="Coordinator">{@render projectIcon(pinnedProject)}</span>{:else if a.role === 'coordinator'}<span class="coord" title="Coordinator"><Network size={13} /></span>{:else}<StatusDot state={agentState(a)} size={7} agent={a} />{/if}
         <span class="ellipsis" class:unread={a.unread}>{a.title}</span>
         {#if context}<span class="ctx ellipsis">{context}</span>{/if}
-        {#if a.role === 'coordinator'}<StatusDot state={agentState(a)} size={7} />{/if}
+        {#if a.role === 'coordinator'}<StatusDot state={agentState(a)} size={7} agent={a} />{/if}
         {#if a.pendingRequests}<span class="badge sm">{a.pendingRequests}</span>{/if}
       </a>
       <span class="more">
