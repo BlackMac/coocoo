@@ -97,6 +97,8 @@ impl Agents {
     /// After a start: tell every agent the previous daemon paused or interrupted that the restart
     /// is done (wakes it). Must run inside the runtime, after the orchestrator is set.
     pub fn resume_after_restart(self: &Arc<Self>) {
+        // No dialog outlived the old daemon: close the copies passed on, offer them again later.
+        self.relays_after_restart();
         // Before the marks are taken: what a resumed agent is due goes out at its turn end.
         self.reports_after_restart();
         let marked: Vec<(Arc<Agent>, RestartMark)> = self

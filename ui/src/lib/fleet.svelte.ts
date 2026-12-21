@@ -261,7 +261,11 @@ export class Fleet {
     for (const a of this.agentList) {
       const k = key(a.hostId, a.id);
       const reqs = this.requests[k] ?? [];
-      for (const r of reqs) out.push({ kind: 'request', agentKey: k, agent: a, request: r, ts: r.createdAt });
+      for (const r of reqs) {
+        // A copy passed on to a coordinator's chat: listed once, with the agent that asks.
+        if (r.relay && this.requests[key(a.hostId, r.relay.agentId)]?.some((o) => o.id === r.relay?.requestId)) continue;
+        out.push({ kind: 'request', agentKey: k, agent: a, request: r, ts: r.createdAt });
+      }
       if (reqs.length) continue;
       const st = agentState(a);
       if (st === 'error') out.push({ kind: 'error', agentKey: k, agent: a, ts: a.lastActivityAt });
@@ -361,7 +365,8 @@ export class Fleet {
 
   /** The agents working for `a`: those it handed work to and is owed a report by. */
   delegation(a: AgentSummary): Delegation | undefined {
-    return delegation(a, (id) => this.agents[key(a.hostId, id)]);
+    const passedOn = new Set((this.requests[key(a.hostId, a.id)] ?? []).flatMap((r) => (r.relay ? [r.relay.agentId] : [])));
+    return delegation(a, (id) => this.agents[key(a.hostId, id)], passedOn);
   }
 
   /** The Coocoo agents an agent started (`parentId`) and those it handed work to (`awaiting`). */

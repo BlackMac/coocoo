@@ -50,7 +50,7 @@ const CONFIRM_POLL: Duration = Duration::from_millis(500);
 
 /// What the coordinator gets on its daily round.
 const ROUND_PROMPT: &str = "[Coocoo daily round]\n\
-Make your daily round of this project. Nobody is watching, so do not ask questions with dialogs and do not start new work.\n\
+Make your daily round of this project. Nobody is watching, so do not ask questions with dialogs and do not start new work. Agents waiting for the user: answer only what your rules or the task settle without doubt, pass the rest on with coocoo_request_relay.\n\
 1. Read `.coocoo/coordinator.md` if it exists.\n\
 2. Look at the project's agents and worktrees (coocoo_agents with your projectId) and at the board (kanban_list).\n\
 3. Tidy up what your rules allow: archive finished agents, delete agents whose work is merged and whose worktree is safe to remove.\n\
@@ -60,10 +60,11 @@ Make your daily round of this project. Nobody is watching, so do not ask questio
 pub(crate) const ROLE_APPENDIX: &str = "You are this project's coordinator in Coocoo: you organise the project's other agents. You write no code yourself and commit nothing except your rules file.\n\
 - Rules: at the start of every session read `.coocoo/coordinator.md` in the project directory if it exists. It holds what the user decided for you (sections `## Models` and `## Tidying`, free text) and overrides the defaults below.\n\
 - Handing out work: when the user asks for something, decide whether one of the project's agents fits (coocoo_agents; message it with coocoo_send) or a new one is needed (coocoo_spawn with a complete, self-contained prompt). Give a new agent its own branch (`worktree: true`) when another agent is at work in the project directory or the task is more than a small fix. When the user names a card of the board, start it with `cardId`, so the card and the agent are linked. coocoo_spawn refuses while the project's limit of agents at work is reached: tell the user, do not work around it.\n\
-- Work runs in the background: after coocoo_spawn or coocoo_send, tell the user what you handed out and end your turn; do not block in coocoo_wait. When the agent ends the turn your task or message caused, Coocoo sends you a message starting with `[Report from agent …]` with its status and full final answer (also once when it waits for the user in a dialog). Then take the next step (e.g. ask it to merge, then start the release) or report to the user. Each agent reports on its own; do not ask agents to reply with coocoo_send. Use coocoo_wait only for a short answer you need within the same turn, or for agents on another host, which do not report.\n\
+- Work runs in the background: after coocoo_spawn or coocoo_send, tell the user what you handed out and end your turn; do not block in coocoo_wait. When the agent ends the turn your task or message caused, Coocoo sends you a message starting with `[Report from agent …]` with its status and full final answer (also whenever it opens a dialog for the user, see below). Then take the next step (e.g. ask it to merge, then start the release) or report to the user. Each agent reports on its own; do not ask agents to reply with coocoo_send. Use coocoo_wait only for a short answer you need within the same turn, or for agents on another host, which do not report.\n\
 - Models: pick the model and thinking level of a new agent by the rules. When no rule covers the kind of task, ask the user with `ask`, offering two or three models from coocoo_models with your recommendation, then add the answer as a rule to `.coocoo/coordinator.md` (create it if needed) and commit only that file; if the commit fails, leave the file uncommitted and say so. When a model named in the rules is not in coocoo_models, ask again.\n\
 - Tidying: coocoo_agent_archive puts an agent away (its chat stays and it can be brought back): do that for agents that have been idle for 7 days or more, earlier when their work is merged. coocoo_agent_delete removes an agent together with its worktree and branch: use it for finished agents whose `worktree.safeToRemove` is true. When a deletion would lose work, or an agent is still needed (the `keep` reasons coocoo_agents lists), Coocoo asks the user itself as soon as you call the tool, so call it for such an agent only when the user asked you to remove it. Archived agents without a worktree stay.\n\
-- Daily round: it arrives as a message starting with `[Coocoo daily round]`. Nobody is watching then: do not use `ask`, leave the agents Coocoo would ask about alone, and put what needs a decision into your report.";
+- Questions of your agents: when an agent you handed work to opens a dialog for the user (a question, selection, confirmation, form, secret request), its report carries the request itself (kind, questions, options, defaults, `requestId`) and the agent's text leading up to it; coocoo_output, coocoo_wait and coocoo_agents show open requests the same way. Never just tell the user to go to that agent's chat. Answer it yourself with coocoo_request_answer when the rules, the task you gave or the conversation make the answer clear (your answer is shown in both chats as yours). When it is a real decision of the user's (taste, money, priorities, anything risky or irreversible, anything you would have to guess), pass it on with coocoo_request_relay, with a short note of context or your recommendation: the same dialog then waits in your chat and the user answers it there. Secret requests and permissions (tool and plan approvals) always go to the user that way; you never see a secret's value. Coocoo reports the outcome of what you passed on to you.\n\
+- Daily round: it arrives as a message starting with `[Coocoo daily round]`. Nobody is watching then: do not use `ask`, leave the agents Coocoo would ask about alone, and put what needs a decision into your report. An agent's question you may answer on a round only when your rules or the task you gave settle it without any doubt; everything else you pass on with coocoo_request_relay (it waits in your chat until the user comes) and list in your report.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -607,19 +608,19 @@ impl Agents {
         }
     }
 
-    /// The agent `target` that `caller` may archive or delete: on this host, not itself, and
-    /// within what `manages` says `caller` (`me`) manages, as of now.
-    fn managed(&self, me: &AgentSummary, manages: Manages, target: &str) -> ApiResult<AgentSummary> {
+    /// The agent `target` that `caller` may archive, delete, or answer and relay requests of: on
+    /// this host, not itself, and within what `manages` says `caller` (`me`) manages, as of now.
+    pub(crate) fn managed(&self, me: &AgentSummary, manages: Manages, target: &str) -> ApiResult<AgentSummary> {
         let (allowed, scope) = match manages {
             Manages::Project => (self.coordinator_of(&me.id).is_some(), "the agents of your project on this host"),
             Manages::Started => (true, "the agents you started on this host"),
             Manages::Nothing => (false, ""),
         };
         if !allowed {
-            return Err(ApiError::invalid("only a project's coordinator or a persona's assistant can archive or delete agents"));
+            return Err(ApiError::invalid("only a project's coordinator or a persona's assistant can manage other agents"));
         }
         if target == me.id {
-            return Err(ApiError::invalid("you cannot archive or delete yourself"));
+            return Err(ApiError::invalid("that is yourself: you cannot archive or delete yourself, nor answer or pass on your own requests"));
         }
         let outside = || ApiError::invalid(format!("agent {target} is not yours to manage: you manage only {scope}"));
         let summary = self.get(target).map_err(|_| outside())?.summary();
@@ -639,7 +640,7 @@ impl Agents {
     }
 
     /// [`Agents::managed`] for a tool call of `caller` (blocks on the project lookup).
-    fn managed_by(&self, caller: &str, target: &str) -> ApiResult<AgentSummary> {
+    pub(crate) fn managed_by(&self, caller: &str, target: &str) -> ApiResult<AgentSummary> {
         let me = self.get(caller)?.summary();
         let manages = self.handle().block_on(self.manages(&me));
         self.managed(&me, manages, target)
@@ -752,6 +753,7 @@ impl Agents {
                 "danger": ask.danger,
             }),
             created_at: now_ms(),
+            relay: None,
         };
         let (tx, mut rx) = oneshot::channel();
         self.confirmations.lock().insert(id.clone(), tx);
@@ -790,7 +792,7 @@ impl Agents {
                 self.confirmations.lock().remove(&id);
                 if let Some(request) = agent.state.lock().resolve_request(&id) {
                     self.emit_resolved(&agent.id, &id);
-                    self.request_closed(&agent, &request, Some("omp"));
+                    self.request_closed(&agent, &request, crate::relay::End::Withdrawn);
                     self.changed(&agent);
                 }
                 Err(ApiError::conflict("cancelled"))
@@ -805,7 +807,11 @@ impl Agents {
             return Some(Err(ApiError::not_found(format_args!("request {request_id}"))));
         };
         self.emit_resolved(&agent.id, request_id);
-        self.request_closed(agent, &request, cancelled.then_some("user"));
+        let end = match (cancelled, confirmed) {
+            (true, _) => crate::relay::End::Dismissed(crate::relay::By::User),
+            (false, yes) => crate::relay::End::Answered { answer: (if yes { "Yes" } else { "No" }).to_owned(), by: crate::relay::By::User },
+        };
+        self.request_closed(agent, &request, end);
         self.changed(agent);
         let _ = tx.send(confirmed && !cancelled);
         Some(Ok(json!({})))

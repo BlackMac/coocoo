@@ -8,8 +8,10 @@
 //! answer) is queued at the owner ([`Report`], also in `meta.json`) and delivered as a message
 //! like `coocoo_send`'s: an owner between turns starts a new turn with it, a busy one gets it
 //! once its turn ends (several due reports go out as one message). An agent that opens a dialog
-//! for the user is reported once per hand-out as waiting; its final answer follows when it is
-//! done.
+//! for the user is reported as waiting, once per dialog, with what it asks ([`crate::relay`]:
+//! the owner may answer it or pass it on); a waiting report whose dialog closed before it went
+//! out is dropped. Its final answer follows when it is done. A dialog the owner passed on to
+//! the user reports how it ended.
 //!
 //! - Collecting the answer with `coocoo_wait` drops the report ([`Agents::report_collected`]).
 //! - A message to an agent that is itself owed a report by the sender is the answer to that
@@ -21,7 +23,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use coocoo_proto::util::{now_ms, preview};
+use coocoo_proto::util::now_ms;
 use coocoo_proto::{AgentStatus, UiRequest};
 use omp_rpc::PromptStatus;
 use serde::{Deserialize, Serialize};
@@ -29,8 +31,8 @@ use serde::{Deserialize, Serialize};
 use crate::Agents;
 use crate::state::{Agent, Life, State};
 
-/// Longest question quoted in a waiting report, in bytes.
-const QUESTION_BYTES: usize = 300;
+/// How a waiting report ends: what the owner may do about it.
+const WAITING_NEXT: &str = "Answer it yourself with coocoo_request_answer when the project's rules, your task or the conversation make the answer clear; pass it on to the user with coocoo_request_relay when it is their decision (a secret or a permission always is). If you do neither, it waits for the user in the agent's own chat. Its final answer is reported once it is done.";
 
 /// An agent the owner handed work to and is owed a report by.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,9 +44,6 @@ pub(crate) struct Awaited {
     /// Handed out on the owner's daily round, when nobody watches.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
-    /// The owner was told that the agent waits for the user.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub told_waiting: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +55,8 @@ pub(crate) enum Outcome {
     Error,
     /// Blocked on a dialog for the user; the turn goes on.
     Waiting,
+    /// A dialog the owner passed on to the user was closed ([`crate::relay`]).
+    Closed,
 }
 
 /// A report due to the owner.
@@ -65,7 +66,8 @@ pub(crate) struct Report {
     pub agent_id: String,
     pub title: String,
     pub outcome: Outcome,
-    /// The final answer; for [`Outcome::Waiting`] what the dialog asks.
+    /// The final answer; for [`Outcome::Waiting`] what the dialog asks, for
+    /// [`Outcome::Closed`] how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +75,9 @@ pub(crate) struct Report {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
     pub at: i64,
+    /// The dialog a [`Outcome::Waiting`] or [`Outcome::Closed`] report is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 impl State {
@@ -102,6 +107,7 @@ impl State {
             error: (outcome == Outcome::Error).then(|| self.summary.error.clone()).flatten(),
             quiet: false,
             at: now_ms(),
+            request_id: None,
         })
     }
 }
@@ -116,12 +122,15 @@ pub(crate) fn report_message(reports: &[Report], host: &str) -> String {
                 Outcome::Aborted => "stopped: its turn was aborted",
                 Outcome::Error => "ended with an error",
                 Outcome::Waiting => "is waiting for the user",
+                Outcome::Closed => "the request you passed on to the user is closed",
             };
             let mut text = format!("[Report from agent “{}” (agentId {}, host {host}) via Coocoo: {what}]", r.title, r.agent_id);
             if let Some(error) = &r.error {
                 text.push_str(&format!("\n\nError: {error}"));
             }
             match (r.outcome, &r.text) {
+                (Outcome::Waiting, Some(request)) if r.request_id.is_some() => text.push_str(&format!("\n\n{request}\n\n{WAITING_NEXT}")),
+                (Outcome::Closed, Some(how)) => text.push_str(&format!("\n\n{how}")),
                 (Outcome::Waiting, question) => {
                     if let Some(question) = question {
                         text.push_str(&format!("\n\nIt asks: {question}"));
@@ -141,12 +150,18 @@ pub(crate) fn report_message(reports: &[Report], host: &str) -> String {
     parts.join("\n\n")
 }
 
-/// What a dialog asks, for a waiting report.
-fn question(request: &UiRequest) -> Option<String> {
-    ["title", "message", "question"]
-        .iter()
-        .find_map(|key| request.payload.get(*key)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
-        .map(|s| preview(s, QUESTION_BYTES))
+/// What a waiting report says about `request`: the agent's text leading up to it (`lead`) and
+/// the request itself.
+fn waiting_text(lead: Option<&str>, request: &UiRequest) -> String {
+    let mut text = String::new();
+    if let Some(lead) = lead {
+        text.push_str("Its last text before asking:\n");
+        text.push_str(lead);
+        text.push_str("\n\n");
+    }
+    text.push_str("The request:\n");
+    text.push_str(&serde_json::to_string_pretty(&crate::relay::request_view(request, true)).unwrap_or_default());
+    text
 }
 
 impl Agents {
@@ -162,7 +177,7 @@ impl Agents {
         {
             let mut st = owner_agent.state.lock();
             if !st.awaiting.iter().any(|a| a.agent_id == target) {
-                st.awaiting.push(Awaited { agent_id: target.to_owned(), since: now_ms(), quiet, told_waiting: false });
+                st.awaiting.push(Awaited { agent_id: target.to_owned(), since: now_ms(), quiet });
                 st.sync_awaiting();
             }
         }
@@ -219,6 +234,7 @@ impl Agents {
             // The turn a restart paused: it goes on afterwards.
             return;
         }
+        self.relay_turn_ended(agent);
         let report = agent.state.lock().turn_report(&agent.id, stop);
         if let Some(report) = report {
             for owner in self.owners_of(&agent.id) {
@@ -236,31 +252,38 @@ impl Agents {
         self.deliver_reports(agent);
     }
 
-    /// `agent` opened `request` for the user: tell its owners once per hand-out.
+    /// `agent` opened `request` for the user: tell its owners, with what it asks.
     pub(crate) fn report_waiting(&self, agent: &Arc<Agent>, request: &UiRequest) {
         if self.draining.load(Ordering::Acquire) {
             return;
         }
-        let (title, text) = {
-            let st = agent.state.lock();
-            (st.summary.title.clone(), question(request))
-        };
-        for owner in self.owners_of(&agent.id) {
+        let owners = self.owners_of(&agent.id);
+        if owners.is_empty() {
+            return;
+        }
+        let title = agent.summary().title;
+        let text = waiting_text(crate::relay::lead_text(agent).as_deref(), request);
+        for owner in owners {
             let told = {
                 let mut st = owner.state.lock();
-                let Some(entry) = st.awaiting.iter_mut().find(|a| a.agent_id == agent.id && !a.told_waiting) else { continue };
-                entry.told_waiting = true;
-                let quiet = entry.quiet;
-                st.reports.push(Report {
-                    agent_id: agent.id.clone(),
-                    title: title.clone(),
-                    outcome: Outcome::Waiting,
-                    text: text.clone(),
-                    error: None,
-                    quiet,
-                    at: now_ms(),
-                });
-                true
+                let quiet = st.awaiting.iter().find(|a| a.agent_id == agent.id).map(|a| a.quiet);
+                let known = st.reports.iter().any(|r| r.agent_id == agent.id && r.request_id.as_deref() == Some(request.id.as_str()));
+                match quiet {
+                    Some(quiet) if !known => {
+                        st.reports.push(Report {
+                            agent_id: agent.id.clone(),
+                            title: title.clone(),
+                            outcome: Outcome::Waiting,
+                            text: Some(text.clone()),
+                            error: None,
+                            quiet,
+                            at: now_ms(),
+                            request_id: Some(request.id.clone()),
+                        });
+                        true
+                    }
+                    _ => false,
+                }
             };
             if told {
                 self.changed(&owner);
@@ -270,8 +293,8 @@ impl Agents {
     }
 
     /// Take the reports due to `owner` now and the message that carries them. A waiting report
-    /// whose agent no longer waits is dropped.
-    fn due_reports(&self, owner: &Arc<Agent>) -> Option<(Vec<Report>, String)> {
+    /// whose dialog closed meanwhile is dropped.
+    pub(crate) fn due_reports(&self, owner: &Arc<Agent>) -> Option<(Vec<Report>, String)> {
         if self.draining.load(Ordering::Acquire) {
             return None;
         }
@@ -282,7 +305,11 @@ impl Agents {
         self.changed(owner);
         let reports: Vec<Report> = taken
             .into_iter()
-            .filter(|r| r.outcome != Outcome::Waiting || self.summary(&r.agent_id).is_some_and(|s| s.status == AgentStatus::Waiting))
+            .filter(|r| match (r.outcome, &r.request_id) {
+                (Outcome::Waiting, Some(id)) => self.get(&r.agent_id).is_ok_and(|a| a.state.lock().requests.iter().any(|q| q.id == *id)),
+                (Outcome::Waiting, None) => self.summary(&r.agent_id).is_some_and(|s| s.status == AgentStatus::Waiting),
+                _ => true,
+            })
             .collect();
         if reports.is_empty() {
             return None;
@@ -565,16 +592,20 @@ mod tests {
             id: "r".into(),
             agent_id: "w".into(),
             method: "select".into(),
-            payload: serde_json::json!({ "title": "Which database?" }),
+            payload: serde_json::json!({ "title": "Which database?", "options": ["SQLite", "Postgres"] }),
             created_at: 0,
+            relay: None,
         };
         w.state.lock().add_request(request.clone());
         agents.report_waiting(&w, &request);
         agents.report_waiting(&w, &request);
-        assert_eq!(c.state.lock().reports.len(), 1, "told once per hand-out");
+        assert_eq!(c.state.lock().reports.len(), 1, "told once per dialog");
         c.state.lock().outstanding = 0;
         let (_, message) = agents.due_reports(&c).unwrap();
-        assert!(message.contains("via Coocoo: is waiting for the user]\n\nIt asks: Which database?"), "{message}");
+        assert!(message.contains("via Coocoo: is waiting for the user]\n\nThe request:\n"), "{message}");
+        for part in ["\"requestId\": \"r\"", "\"title\": \"Which database?\"", "\"Postgres\"", "coocoo_request_answer", "coocoo_request_relay"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
         w.state.lock().resolve_request("r");
         c.state.lock().outstanding = 1;
         finish(&w, "SQLite it is.");

@@ -856,7 +856,9 @@ pub struct TimelinePage {
 /// is the matching omp reply body without `type`/`id`:
 /// `{ "value": String }` (select/input/editor), `{ "confirmed": bool }` (confirm),
 /// `{ "answers": [{ "id", "selectedOptions": [String], "customInput"? }] }` (ask),
-/// or `{ "cancelled": true }` (any, also declines a `secret`).
+/// `{ "data": { name: value } }` (form), or `{ "cancelled": true }` (any, also declines a
+/// `secret`). A relayed copy ([`UiRequest::relay`]) is answered the same way, under the id of
+/// the agent whose chat shows it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiRequest {
@@ -865,6 +867,25 @@ pub struct UiRequest {
     pub method: String,
     pub payload: Value,
     pub created_at: i64,
+    /// Set on a copy of another agent's request that a coordinator (or a persona's assistant)
+    /// passed on to the user in its own chat: answering the copy answers the original, and both
+    /// close once either is answered. `agent_id` is then the agent whose chat shows the copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RequestRelay>,
+}
+
+/// Where a relayed [`UiRequest`] comes from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestRelay {
+    /// The agent that asked.
+    pub agent_id: String,
+    pub agent_title: String,
+    /// The request in that agent's chat.
+    pub request_id: String,
+    /// What the relaying agent added (context, a recommendation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use coocoo_proto::insights::TOOL_AGENT;
 use coocoo_proto::util::{now_ms, preview};
-use coocoo_proto::{AgentSummary, ApiError, DoneAction, Emitter, ItemKind, Orchestrator, TaskSummary, Worktree, events};
+use coocoo_proto::{AgentSummary, ApiError, DoneAction, Emitter, ItemKind, Orchestrator, TaskSummary, UiRequest, Worktree, events};
 use omp_rpc::{HostTool, HostToolContext, HostToolError, HostToolOutput, ToolLoadMode};
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
@@ -83,6 +83,18 @@ impl ToolEnv {
     /// `None` = this daemon.
     fn host(&self, args: &Map<String, Value>) -> Option<String> {
         str_arg(args, "host").filter(|h| *h != self.orchestrator.local_host_id())
+    }
+
+    /// The open requests in an `agents.output` result, as this agent reads them.
+    fn request_views(&self, output: &Value) -> Vec<Value> {
+        let manager = self.manages != Manages::Nothing;
+        output["requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| serde_json::from_value::<UiRequest>(r.clone()).ok())
+            .map(|r| crate::relay::request_view(&r, manager))
+            .collect()
     }
 
     /// Whether the agents it hands work to report back by themselves (checked per call: a
@@ -218,6 +230,22 @@ impl ToolEnv {
                 };
                 if !keep.is_empty() {
                     entry["keep"] = json!(keep);
+                }
+                if let (Some(agents), Some(id)) = (&local, a["id"].as_str()) {
+                    // What it asks, not just how many dialogs it has open.
+                    let manager = self.manages != Manages::Nothing;
+                    let requests: Vec<Value> = agents.open_requests(id).iter().map(|r| crate::relay::request_view(r, manager)).collect();
+                    if !requests.is_empty() {
+                        entry["requests"] = Value::Array(requests);
+                    }
+                    let relayed: Vec<Value> = agents
+                        .relayed_by(id)
+                        .into_iter()
+                        .map(|(_, from)| json!({ "agentId": from.agent_id, "title": from.agent_title, "requestId": from.request_id }))
+                        .collect();
+                    if !relayed.is_empty() {
+                        entry["relayed"] = Value::Array(relayed);
+                    }
                 }
                 entry
             })
@@ -370,7 +398,29 @@ impl ToolEnv {
         let host = self.host(&args);
         let id = required(&args, "agentId")?;
         let output = self.call(host, "agents.output", json!({ "id": id }))?;
-        Ok(text(&json!({ "agentId": id, "status": output["status"], "text": output.get("text") })))
+        let mut report = json!({ "agentId": id, "status": output["status"], "text": output.get("text") });
+        let requests = self.request_views(&output);
+        if !requests.is_empty() {
+            report["requests"] = Value::Array(requests);
+        }
+        Ok(text(&report))
+    }
+
+    /// `coocoo_request_answer`: answer another agent's open request for the user.
+    fn request_answer(&self, args: Map<String, Value>) -> ToolResult {
+        let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
+        let target = required(&args, "agentId")?;
+        let request_id = required(&args, "requestId")?;
+        let response = args.get("response").cloned().ok_or_else(|| err("`response` is required"))?;
+        agents.request_answer_tool(&self.agent_id, &target, &request_id, response).map(HostToolOutput::Text).map_err(|e| Box::new(e) as HostToolError)
+    }
+
+    /// `coocoo_request_relay`: pass another agent's open request on to the user in this chat.
+    fn request_relay(&self, args: Map<String, Value>) -> ToolResult {
+        let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
+        let target = required(&args, "agentId")?;
+        let request_id = required(&args, "requestId")?;
+        agents.request_relay_tool(&self.agent_id, &target, &request_id, str_arg(&args, "note")).map(HostToolOutput::Text).map_err(|e| Box::new(e) as HostToolError)
     }
 
     fn wait(&self, args: Map<String, Value>, ctx: &HostToolContext) -> ToolResult {
@@ -385,11 +435,23 @@ impl ToolEnv {
         let mut updates = self.emitter.subscribe();
         let needle = format!("\"id\":\"{id}\"");
         let orchestrator = self.orchestrator.clone();
+        // One that manages others can answer or pass on what the agent asks: it hears of that
+        // at once instead of waiting for the user.
+        let manager = self.manages != Manages::Nothing;
+        // What it passed on already waits for the user in its own chat: no reason to return.
+        let local = if host.is_none() { self.agents.upgrade() } else { None };
+        let unhandled = |output: &Value| {
+            let relayed: Vec<String> = local
+                .as_ref()
+                .map(|agents| agents.relayed_by(&self.agent_id).into_iter().filter(|(_, from)| from.agent_id == id).map(|(_, from)| from.request_id).collect())
+                .unwrap_or_default();
+            output["requests"].as_array().into_iter().flatten().any(|r| r["id"].as_str().is_some_and(|rid| !relayed.iter().any(|x| x == rid)))
+        };
         let result: Result<(Value, bool), ApiError> = self.handle.block_on(async {
             loop {
                 let output = orchestrator.call(host.clone(), "agents.output".to_owned(), json!({ "id": id })).await?;
                 let status = output["status"].as_str().unwrap_or_default();
-                if DONE_STATUSES.contains(&status) {
+                if DONE_STATUSES.contains(&status) || (manager && status == "waiting" && unhandled(&output)) {
                     return Ok((output, false));
                 }
                 let now = Instant::now();
@@ -414,7 +476,9 @@ impl ToolEnv {
             }
         });
         let (output, timed_out) = result.map_err(|e| Box::new(e) as HostToolError)?;
+        let waiting = output["status"] == "waiting";
         if !timed_out
+            && !waiting
             && host.is_none()
             && let Some(agents) = self.agents.upgrade()
         {
@@ -422,6 +486,15 @@ impl ToolEnv {
             agents.report_collected(&self.agent_id, &id);
         }
         let mut report = json!({ "agentId": id, "status": output["status"], "text": output.get("text") });
+        let requests = self.request_views(&output);
+        if !requests.is_empty() {
+            report["requests"] = Value::Array(requests);
+        }
+        if waiting && manager && !timed_out {
+            report["note"] = Value::String(
+                "It waits for the user: answer with coocoo_request_answer or pass it on with coocoo_request_relay, then wait again if you need its final answer.".to_owned(),
+            );
+        }
         if timed_out {
             report["timedOut"] = Value::Bool(true);
             report["note"] = Value::String(format!(
@@ -1031,7 +1104,7 @@ pub(crate) fn host_tools(
     // An agent that manages others hands work out and ends its turn; the report comes by itself.
     let reports = manages != Manages::Nothing;
     let spawn_doc = if reports {
-        "Start a new, independent coding agent (a full omp session the user can watch and talk to) on this or another host, and give it a task. Returns immediately with its agentId. For an agent on this host Coocoo reports back to you by itself: when the agent ends the turn this task caused (finished or failed), you get a message with its status and full final answer, starting a new turn of yours if you are idle (once if it waits for the user in a dialog). So hand the work out, tell the user, and end your turn; agents on other hosts do not report, wait for those with coocoo_wait. Use worktree=true for changes that must not collide with other agents (own git branch and directory). Without projectId/cwd the agent starts in your own project. Give `prompt`, or `cardId` to start a card of the project's Kanban board instead (the card is the task and moves to Doing)."
+        "Start a new, independent coding agent (a full omp session the user can watch and talk to) on this or another host, and give it a task. Returns immediately with its agentId. For an agent on this host Coocoo reports back to you by itself: when the agent ends the turn this task caused (finished or failed), you get a message with its status and full final answer, starting a new turn of yours if you are idle (also whenever it opens a dialog for the user, with what it asks, so you can answer it or pass it on). So hand the work out, tell the user, and end your turn; agents on other hosts do not report, wait for those with coocoo_wait. Use worktree=true for changes that must not collide with other agents (own git branch and directory). Without projectId/cwd the agent starts in your own project. Give `prompt`, or `cardId` to start a card of the project's Kanban board instead (the card is the task and moves to Doing)."
     } else {
         "Start a new, independent coding agent (a full omp session the user can watch and talk to) on this or another host, and give it a task. Returns immediately with its agentId; use coocoo_wait to collect the result. Use worktree=true for changes that must not collide with other agents (own git branch and directory). Without projectId/cwd the agent starts in your own project. Give `prompt`, or `cardId` to start a card of the project's Kanban board instead (the card is the task and moves to Doing)."
     };
@@ -1041,9 +1114,9 @@ pub(crate) fn host_tools(
         "Send a message to another agent; the receiver sees who sent it. An idle agent starts a new turn with it (hibernated agents resume automatically). While it works, `mode` decides: `followUp` (default) queues the message until its current turn ends; `aside` hands it over at its next step, after the running tool calls, without interrupting or skipping anything (cooperative: the agent folds it into its work); `steer` interrupts after the running tool call and skips its remaining tool calls of that step, for a correction that must not wait. Use coocoo_wait afterwards for the answer."
     };
     let wait_doc = if reports {
-        "Block until another agent finished its current work (status idle, error, hibernated or stopped) or the timeout passes, then return its status and full final answer. An agent in status `waiting` needs the user and keeps this call waiting. Agents you hand work to on this host report back by themselves, so use this only when you need a short answer within this turn, or for an agent on another host; an answer collected here is not reported again."
+        "Block until another agent finished its current work (status idle, error, hibernated or stopped) or the timeout passes, then return its status and full final answer. It also returns when the agent waits for the user (status `waiting`), with what it asks in `requests` (kind, question, options, defaults, `requestId`), so you can answer it (coocoo_request_answer) or pass it on (coocoo_request_relay); requests you passed on already do not end the wait. Agents you hand work to on this host report back by themselves, so use this only when you need a short answer within this turn, or for an agent on another host; an answer collected here is not reported again."
     } else {
-        "Block until another agent finished its current work (status idle, error, hibernated or stopped) or the timeout passes, then return its status and full final answer. An agent in status `waiting` needs the user and keeps this call waiting."
+        "Block until another agent finished its current work (status idle, error, hibernated or stopped) or the timeout passes, then return its status and full final answer. An agent in status `waiting` needs the user and keeps this call waiting; on a timeout `requests` shows what it asks."
     };
     let tool = |name: &str, label: &str, description: &str, parameters: Value, run: fn(&ToolEnv, Map<String, Value>, &HostToolContext) -> ToolResult| {
         let env = env.clone();
@@ -1073,7 +1146,7 @@ pub(crate) fn host_tools(
         tool(
             "coocoo_agents",
             "Coocoo agents",
-            "List the coding agents on a host with their status (starting, running, idle, waiting = blocked on the user, error, hibernated, stopped = archived), title, working directory, model, cost so far, last activity, the summary of their current task and a preview of their last answer. An agent in its own worktree has `worktree`: uncommitted files (`changed`), commits its base branch lacks (`baseAhead`, unless `changesInBase`: merged by squash or rebase) and `safeToRemove` (nothing would be lost with it). `keep` lists why somebody still relies on an agent of this host. Your own entry has self=true.",
+            "List the coding agents on a host with their status (starting, running, idle, waiting = blocked on the user, error, hibernated, stopped = archived), title, working directory, model, cost so far, last activity, the summary of their current task and a preview of their last answer. An agent in its own worktree has `worktree`: uncommitted files (`changed`), commits its base branch lacks (`baseAhead`, unless `changesInBase`: merged by squash or rebase) and `safeToRemove` (nothing would be lost with it). For agents of this host, `keep` lists why somebody still relies on an agent, `requests` what it asks the user right now (kind, question, options, defaults, `requestId`), and `relayed` the requests of others it passed on to the user. Your own entry has self=true.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1142,7 +1215,7 @@ pub(crate) fn host_tools(
         tool(
             "coocoo_output",
             "Agent output",
-            "Return another agent's current status and the full text of its last answer without waiting.",
+            "Return another agent's current status and the full text of its last answer without waiting; while it waits for the user, `requests` shows what it asks (kind, question, options, defaults, `requestId`).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1441,6 +1514,38 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 &format!("Delete {theirs}, together with its worktree and branch. It happens right away when nothing is lost (`worktree.safeToRemove`) and nobody relies on the agent. Otherwise Coocoo shows the user what would be lost and deletes only after they confirmed; the result tells you what they chose. Agents without a worktree cannot be deleted here: archive them."),
                 agent_id,
                 |env, args, ctx| env.agent_delete(args, ctx),
+            ),
+            tool(
+                "coocoo_request_answer",
+                "Answer for the user",
+                &format!("Answer an open request of {theirs} for the user: a question, selection, confirmation, input or form it put into its chat (`requests` in coocoo_output, coocoo_wait, coocoo_agents and in Coocoo's waiting reports). The agent continues with your answer; its chat and yours show that you gave it in the user's name. Do it only when the project's rules, the task or the conversation make the answer clear; a real decision of the user's goes to them with coocoo_request_relay. Secret requests, permissions (tool and plan approvals) and Coocoo's own confirmations are the user's alone and are refused. `response` takes the form the request's `answerWith` names: {{\"answers\": [{{\"id\", \"selectedOptions\": [labels], \"customInput\"?}}]}} (ask), {{\"value\"}} (select, input, editor), {{\"confirmed\": bool}} (confirm), {{\"data\": {{name: value}}}} (form), or {{\"cancelled\": true}} to dismiss it."),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "agentId": { "type": "string", "description": "The agent that asks." },
+                        "requestId": { "type": "string", "description": "`requestId` of the open request." },
+                        "response": { "type": "object", "description": "The answer, as the request's `answerWith` says." }
+                    },
+                    "required": ["agentId", "requestId", "response"],
+                    "additionalProperties": false
+                }),
+                |env, args, _| env.request_answer(args),
+            ),
+            tool(
+                "coocoo_request_relay",
+                "Pass on to the user",
+                &format!("Pass an open request of {theirs} on to the user: the same dialog (form, options, images; a secret request's input field) appears in your chat, marked with the agent it comes from, plus your `note`. The user's answer goes straight to the agent, which continues; the request stays answerable in the agent's own chat too, and the first answer counts. Returns at once: end your turn, Coocoo reports the outcome to you (the answer; for a secret only whether it was saved or declined, never the value). Works on your daily round too: the dialog waits until the user comes."),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "agentId": { "type": "string", "description": "The agent that asks." },
+                        "requestId": { "type": "string", "description": "`requestId` of the open request." },
+                        "note": { "type": "string", "description": "Short context or your recommendation, shown with the dialog." }
+                    },
+                    "required": ["agentId", "requestId"],
+                    "additionalProperties": false
+                }),
+                |env, args, _| env.request_relay(args),
             ),
             tool(
                 "coocoo_models",

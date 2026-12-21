@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::Agents;
+use crate::relay::{By, End};
 use crate::state::{Agent, Life};
 
 const MAX_NAME: usize = 100;
@@ -94,7 +95,7 @@ pub(crate) struct Waiter {
     tx: oneshot::Sender<Answer>,
 }
 
-enum Answer {
+pub(crate) enum Answer {
     Provided(Saved),
     Declined,
 }
@@ -106,7 +107,7 @@ struct FileSpec {
 }
 
 /// What saving a secret did.
-struct Saved {
+pub(crate) struct Saved {
     info: SecretInfo,
     /// Characters of the value.
     length: usize,
@@ -887,6 +888,7 @@ impl Agents {
             method: "secret".to_owned(),
             payload: serde_json::to_value(&payload).map_err(ApiError::internal)?,
             created_at: now_ms(),
+            relay: None,
         };
         let (tx, mut rx) = oneshot::channel();
         self.secret_waiters.lock().insert(request.id.clone(), Waiter { agent_id: agent.id.clone(), name: name.clone(), file, tx });
@@ -905,6 +907,7 @@ impl Agents {
         self.emitter.emit(events::AGENT_REQUEST, &request);
         self.record_agent(&agent, "request.ask", |event| event.meta("method", "secret").meta("questions", 1));
         self.changed(&agent);
+        self.request_opened(&agent, &request);
 
         let answer = handle.block_on(async {
             loop {
@@ -931,7 +934,7 @@ impl Agents {
                 let resolved = agent.state.lock().resolve_request(&request.id);
                 if let Some(request) = resolved {
                     self.emit_resolved(&agent.id, &request.id);
-                    self.request_closed(&agent, &request, Some("omp"));
+                    self.request_closed(&agent, &request, End::Withdrawn);
                     self.changed(&agent);
                 }
                 Ok(format!("The request for {name} was cancelled."))
@@ -969,49 +972,84 @@ End your turn now with a one-line note; Coocoo restarts your session and tells y
     }
 
     /// `secrets.provide`: save the value the user typed for an open request and hand the agent
-    /// the outcome. A failed save (bad path…) leaves the request open.
+    /// the outcome. A failed save (bad path…) leaves the request open. `p.id`/`p.request_id`
+    /// may name a copy another agent passed on ([`crate::relay`]): the value then goes to the
+    /// store for the asking agent, and the agent with the copy learns only that it was saved.
     async fn provide_secret(self: &Arc<Self>, p: ProvideParams) -> ApiResult<Value> {
-        let agent = self.get(&p.id)?;
-        let (name, file) = {
-            let waiters = self.secret_waiters.lock();
-            let waiter = waiters.get(&p.request_id).filter(|w| w.agent_id == p.id);
-            let waiter = waiter.ok_or_else(|| ApiError::not_found(format_args!("secret request {}", p.request_id)))?;
-            (waiter.name.clone(), waiter.file.clone())
+        let shown = self.get(&p.id)?;
+        let (agent, request_id, by) = match self.relay_of(&shown, &p.request_id) {
+            Some(relay) if relay_is_secret(&shown, &p.request_id) => (self.get(&relay.agent_id)?, relay.request_id, By::Relay(shown.id.clone())),
+            Some(_) => return Err(ApiError::invalid("this request is no secret request")),
+            None => (shown.clone(), p.request_id.clone(), By::User),
         };
         check_value(&p.value)?;
         let summary = agent.summary();
         let project_id = summary.project_id.clone().ok_or_else(|| ApiError::conflict("the agent left its project"))?;
+        // Claimed while saving, so an answer in the other chat cannot save a second value.
+        let waiter = {
+            let mut waiters = self.secret_waiters.lock();
+            match waiters.get(&request_id) {
+                Some(w) if w.agent_id == agent.id => waiters.remove(&request_id),
+                _ => None,
+            }
+        };
+        let Some(waiter) = waiter else {
+            if by != By::User {
+                // Answered or withdrawn meanwhile: the copy must not linger.
+                self.drop_relay(&shown, &p.request_id);
+            }
+            return Err(ApiError::not_found(format_args!("secret request {}", p.request_id)));
+        };
         let spec = SetSpec {
             project_id,
-            name,
+            name: waiter.name.clone(),
             value: Some(p.value),
-            file: file.map(|f| (PathBuf::from(&summary.cwd), f)),
+            file: waiter.file.clone().map(|f| (PathBuf::from(&summary.cwd), f)),
             by: Some(AgentRef { id: summary.id.clone(), title: summary.title.clone() }),
         };
         let me = self.clone();
-        let saved = tokio::task::spawn_blocking(move || me.save_secret(spec)).await.map_err(ApiError::internal)??;
-        let waiter = self.secret_waiters.lock().remove(&p.request_id);
-        let resolved = agent.state.lock().resolve_request(&p.request_id);
+        let saved = match tokio::task::spawn_blocking(move || me.save_secret(spec)).await.map_err(ApiError::internal) {
+            Ok(Ok(saved)) => saved,
+            Ok(Err(err)) | Err(err) => {
+                // Still open: the user may try again.
+                self.secret_waiters.lock().insert(request_id, waiter);
+                return Err(err);
+            }
+        };
+        let resolved = agent.state.lock().resolve_request(&request_id);
         if let Some(request) = &resolved {
             self.emit_resolved(&agent.id, &request.id);
-            self.request_closed(&agent, request, None);
+            // Only that it was saved: the value never reaches another agent.
+            self.request_closed(&agent, request, End::Answered { answer: "saved".to_owned(), by });
             self.changed(&agent);
         }
-        if let Some(waiter) = waiter {
-            let _ = waiter.tx.send(Answer::Provided(saved));
-        }
+        let _ = waiter.tx.send(Answer::Provided(saved));
         Ok(json!({}))
     }
 
-    /// The user declined an open secret request (`agents.respond` with `cancelled`).
-    pub(crate) fn decline_secret(&self, agent: &Arc<Agent>, request_id: &str) -> ApiResult<Value> {
+    /// A `coocoo_secret_request` of `agent_id` for `name` waiting on request `request_id`,
+    /// without the tool call around it.
+    #[cfg(test)]
+    pub(crate) fn test_secret_waiter(&self, agent_id: &str, request_id: &str, name: &str) -> oneshot::Receiver<Answer> {
+        let (tx, rx) = oneshot::channel();
+        self.secret_waiters.lock().insert(request_id.to_owned(), Waiter { agent_id: agent_id.to_owned(), name: name.to_owned(), file: None, tx });
+        rx
+    }
+
+    /// The user declined an open secret request (`agents.respond` with `cancelled`), in the
+    /// asking agent's chat or (`by`) in a copy passed on.
+    pub(crate) fn decline_secret(&self, agent: &Arc<Agent>, request_id: &str, by: By) -> ApiResult<Value> {
         let waiter = self.secret_waiters.lock().remove(request_id);
+        if waiter.is_none() && agent.state.lock().requests.iter().any(|r| r.id == request_id) {
+            // `secrets.provide` is saving a value for it right now: that answer came first.
+            return Err(ApiError::conflict("the secret is being saved"));
+        }
         let resolved = agent.state.lock().resolve_request(request_id);
         let Some(request) = resolved else {
             return Err(ApiError::not_found(format_args!("request {request_id}")));
         };
         self.emit_resolved(&agent.id, &request.id);
-        self.request_closed(agent, &request, Some("user"));
+        self.request_closed(agent, &request, End::Dismissed(by));
         self.changed(agent);
         if let Some(waiter) = waiter {
             let _ = waiter.tx.send(Answer::Declined);
@@ -1069,6 +1107,11 @@ Continue where you left off. Use the value only through the variable or the file
             }
         });
     }
+}
+
+/// Whether the copy `relay_id` in `owner`'s chat is one of a secret request.
+fn relay_is_secret(owner: &Agent, relay_id: &str) -> bool {
+    owner.state.lock().relays.iter().any(|r| r.id == relay_id && r.method == "secret")
 }
 
 /// The env vars an omp process gets for `entries`: each secret, plus a shadow variable that

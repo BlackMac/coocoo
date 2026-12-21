@@ -23,24 +23,37 @@ export interface Delegation {
   label: string;
 }
 
-/** `a`'s delegation; `lookup` resolves an agent id of its host. Unknown or archived agents do not count. */
-export function delegation(a: AgentSummary, lookup: (id: string) => AgentSummary | undefined): Delegation | undefined {
+/**
+ * `a`'s delegation; `lookup` resolves an agent id of its host. Unknown or archived agents do not
+ * count. `passedOn`: ids of agents whose request `a` passed on to the user in its own chat.
+ */
+export function delegation(
+  a: AgentSummary,
+  lookup: (id: string) => AgentSummary | undefined,
+  passedOn: ReadonlySet<string> = new Set(),
+): Delegation | undefined {
   if (!a.awaiting?.length) return undefined;
   const agents: AgentSummary[] = [];
   let needs = 0;
+  let here = 0;
   let error = 0;
   for (const id of a.awaiting) {
     const d = lookup(id);
     if (!d || d.status === 'stopped') continue;
     agents.push(d);
     const s = agentState(d);
-    if (s === 'needs') needs++;
-    else if (s === 'error') error++;
+    if (s === 'needs') {
+      needs++;
+      if (passedOn.has(d.id)) here++;
+    } else if (s === 'error') error++;
   }
   if (!agents.length) return undefined;
   const n = agents.length;
   const parts = [`${n} agent${n === 1 ? '' : 's'} working for it: ${agents.map((d) => d.title).join(', ')}`];
-  if (needs) parts.push(`${needs} need${needs === 1 ? 's' : ''} you`);
+  if (needs) {
+    const where = !here ? '' : here === needs ? ' (passed on to this chat)' : ` (${here} passed on to this chat)`;
+    parts.push(`${needs} need${needs === 1 ? 's' : ''} you${where}`);
+  }
   if (error) parts.push(`${error} failed`);
   return { state: needs ? 'needs' : error ? 'error' : 'working', agents, label: parts.join(' · ') };
 }

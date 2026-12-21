@@ -260,6 +260,16 @@ and it moves to the *Pinned* group, shown with the project's icon and name.
   agents work for it: blue while they work, amber when one waits for you, red after an error; its
   tooltip names them, and a click on the count in the chat header opens the *Subagents* tab, which
   lists them.
+- **Questions of its agents.** When an agent it handed work to asks you something (a question,
+  a choice, a form, a secret), the coordinator gets the question itself. It answers when its
+  rules, the task or your conversation settle it; both chats show the answer as given by the
+  coordinator. A real decision of yours it passes on: the same dialog, marked with the agent it
+  comes from and with the coordinator's note, appears in the coordinator's chat, and your answer
+  goes straight to the agent. The dialog stays answerable in the agent's chat as well; whichever
+  you answer first counts. Secrets and permissions (tool and plan approvals) are always passed
+  on, never answered by the coordinator, and a secret's value goes from the dialog to Coocoo's
+  store only: the coordinator learns that it was saved, never the value. Confirmations Coocoo
+  asks about the coordinator's own actions stay with you.
 - **Models.** Which model and thinking level a new agent gets follows the rules in
   `.coocoo/coordinator.md` in the project (free text, sections `## Models` and `## Tidying`; the
   settings dialog shows and edits it). When no rule covers a kind of task, the coordinator asks

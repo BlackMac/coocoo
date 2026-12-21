@@ -471,6 +471,22 @@ export interface UiRequest {
   /** The omp `extension_ui_request` frame verbatim. */
   payload: UiRequestPayload;
   createdAt: number;
+  /**
+   * A copy of another agent's request that this agent (a coordinator or a persona's assistant)
+   * passed on to the user: answering it (`agents.respond`/`secrets.provide` with this agent's id
+   * and this request's id) answers the original; both close once either is answered.
+   */
+  relay?: RequestRelay;
+}
+
+export interface RequestRelay {
+  /** The agent that asked (same host). */
+  agentId: string;
+  agentTitle: string;
+  /** The request in that agent's chat. */
+  requestId: string;
+  /** Context or a recommendation from the agent that passed it on. */
+  note?: string;
 }
 
 export interface TodoTask {

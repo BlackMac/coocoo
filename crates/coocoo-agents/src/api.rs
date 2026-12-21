@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::process::{call, client_error};
+use crate::relay::{By, End};
 use crate::state::{Agent, ContextMode, Delivery, Life, PendingPrompt, State};
 use crate::timeline;
 use crate::{Agents, branch, transcript, usage, write_meta};
@@ -286,7 +287,7 @@ impl Agents {
                 let IdParams { id } = params(p)?;
                 let agent = self.get(&id)?;
                 let st = agent.state.lock();
-                Ok(json!({ "status": st.summary.status, "text": st.last_output }))
+                Ok(json!({ "status": st.summary.status, "text": st.last_output, "requests": st.requests }))
             }
             "agents.markRead" => {
                 let IdParams { id } = params(p)?;
@@ -360,6 +361,7 @@ impl Agents {
                 self.stop_process(&agent, Life::Stopped, Some("Archived".to_owned())).await?;
                 self.coordinator_agent_gone(&agent);
                 self.reports_target_gone(&agent.id);
+                self.relays_owner_gone(&agent);
                 ok(agent.summary())
             }
             "agents.delete" => self.delete(params(p)?).await,
@@ -729,45 +731,73 @@ impl Agents {
         Ok(json!({ "removed": result.removed }))
     }
 
+    /// `agents.respond`: the user answers a dialog in agent `p.id`'s chat, or a copy of another
+    /// agent's request passed on there ([`crate::relay`]), which answers the original.
     fn respond(&self, p: RespondParams) -> ApiResult<Value> {
-        let agent = self.get(&p.id)?;
-        let Value::Object(mut body) = p.response else {
+        let shown = self.get(&p.id)?;
+        let Value::Object(body) = p.response else {
             return Err(ApiError::invalid("`response` must be an object"));
         };
         let cancelled = body.get("cancelled") == Some(&Value::Bool(true));
-        // A confirmation of a coordinator's tool is Coocoo's own too: it never reaches omp.
-        let confirmed = body.get("confirmed") == Some(&Value::Bool(true));
-        if let Some(answered) = self.answer_confirmation(&agent, &p.request_id, confirmed, cancelled) {
-            return answered;
-        }
+        let (agent, request_id, by) = match self.relay_of(&shown, &p.request_id) {
+            Some(relay) => match self.get(&relay.agent_id) {
+                Ok(agent) if agent.state.lock().requests.iter().any(|r| r.id == relay.request_id) => {
+                    (agent, relay.request_id, By::Relay(shown.id.clone()))
+                }
+                _ => {
+                    self.drop_relay(&shown, &p.request_id);
+                    return Err(ApiError::conflict("that request was answered or withdrawn meanwhile"));
+                }
+            },
+            None => {
+                // A confirmation of a coordinator's tool is Coocoo's own: it never reaches omp,
+                // and is never passed on.
+                let confirmed = body.get("confirmed") == Some(&Value::Bool(true));
+                if let Some(answered) = self.answer_confirmation(&shown, &p.request_id, confirmed, cancelled) {
+                    return answered;
+                }
+                (shown.clone(), p.request_id.clone(), By::User)
+            }
+        };
         // A secret request is Coocoo's own, not omp's: it is declined here or answered with
         // `secrets.provide` (so the value never passes through this method).
-        let secret = agent.state.lock().requests.iter().any(|r| r.id == p.request_id && r.method == "secret");
+        let secret = agent.state.lock().requests.iter().any(|r| r.id == request_id && r.method == "secret");
         if secret {
             if !cancelled {
                 return Err(ApiError::invalid("answer a secret request with secrets.provide"));
             }
-            return self.decline_secret(&agent, &p.request_id);
+            return self.decline_secret(&agent, &request_id, by);
         }
-        body.insert("id".to_owned(), Value::String(p.request_id.clone()));
-        let response = ExtensionUiResponse::from_value(Value::Object(body)).map_err(|e| ApiError::invalid(e.to_string()))?;
-        let client = {
-            let st = agent.state.lock();
-            if !st.requests.iter().any(|r| r.id == p.request_id) {
-                return Err(ApiError::not_found(format_args!("request {}", p.request_id)));
-            }
-            st.proc.as_ref().map(|proc| proc.client.clone())
-        };
-        let client = client.ok_or_else(|| ApiError::conflict("the agent process is not running"))?;
-        // Queues the frame for the writer thread; does not block.
-        client.send(&RpcInbound::ExtensionUiResponse(response)).map_err(client_error)?;
-        let resolved = agent.state.lock().resolve_request(&p.request_id);
-        if let Some(request) = resolved {
-            self.emit_resolved(&agent.id, &p.request_id);
-            self.request_closed(&agent, &request, cancelled.then_some("user"));
-            self.changed(&agent);
-        }
+        self.answer_dialog(&agent, &request_id, body, by)?;
         Ok(json!({}))
+    }
+
+    /// Answer omp dialog `request_id` of `agent` with `body` (omp's reply without `type`/`id`)
+    /// on behalf of `by`; returns the answer as readable text. The request is taken first, so of
+    /// two answers (its own chat, a copy passed on, a managing agent) only the first goes out.
+    pub(crate) fn answer_dialog(&self, agent: &Arc<Agent>, request_id: &str, mut body: serde_json::Map<String, Value>, by: By) -> ApiResult<String> {
+        let cancelled = body.get("cancelled") == Some(&Value::Bool(true));
+        body.insert("id".to_owned(), Value::String(request_id.to_owned()));
+        let response = ExtensionUiResponse::from_value(Value::Object(body.clone())).map_err(|e| ApiError::invalid(e.to_string()))?;
+        let (client, request) = {
+            let mut st = agent.state.lock();
+            if !st.requests.iter().any(|r| r.id == request_id) {
+                return Err(ApiError::not_found(format_args!("request {request_id} (answered or withdrawn)")));
+            }
+            let client = st.proc.as_ref().map(|proc| proc.client.clone()).ok_or_else(|| ApiError::conflict("the agent process is not running"))?;
+            let request = st.resolve_request(request_id).expect("checked above");
+            (client, request)
+        };
+        // Queues the frame for the writer thread; does not block. It fails only once the
+        // process is gone, which drops its dialogs anyway.
+        let sent = client.send(&RpcInbound::ExtensionUiResponse(response)).map_err(client_error);
+        self.emit_resolved(&agent.id, request_id);
+        let answer = crate::relay::answer_text(&request, &body);
+        let end = if cancelled { End::Dismissed(by) } else { End::Answered { answer: answer.clone(), by } };
+        self.request_closed(agent, &request, end);
+        self.changed(agent);
+        sent?;
+        Ok(answer)
     }
 
     async fn timeline(&self, p: TimelineParams) -> ApiResult<Value> {
@@ -955,6 +985,7 @@ impl Agents {
     async fn delete(&self, p: DeleteParams) -> ApiResult<Value> {
         let agent = self.get(&p.id)?;
         self.coordinator_agent_gone(&agent);
+        self.relays_owner_gone(&agent);
         // Hibernate first: if removing the worktree fails, the agent stays intact and resumable.
         self.stop_process(&agent, Life::Hibernated, None).await?;
         let (project_id, worktree) = {

@@ -200,9 +200,9 @@ fails, nothing hibernates in that round.
 | `agents.prompt` | `{ id, message, mode?: "auto" \| "steer" \| "aside" \| "followUp", images?: ImageInput[], context?: "keep" \| "auto" \| "fresh", handoff?: "auto" \| "none" }` | `{}` — `context`: whether the prompt starts a new task in a fresh omp session, see “Fresh context” below (default `keep`); `handoff: "none"` starts that session without Coocoo's handoff note. `auto`: prompt when idle, follow-up when running; `steer` interrupts a running turn after its running tool call (the step's remaining tool calls are skipped); `aside` reaches it at the next step without interrupting or skipping anything (no queue chip); idle agents start a turn in every mode; wakes hibernated agents; `unavailable` while the daemon drains for a restart (running agents are asked to pause, see ARCHITECTURE.md). A message over 200 kB (any prompt the daemon sends, also the first one of `agents.create`) is saved in full to `<agent dir>/messages/<ms>.txt`; the agent gets the path with the first and last 4 kB, and a `notice` item says where it went |
 | `agents.abort` | `{ id }` | `{}` |
 | `agents.removeQueued` | `{ id, queue: "steering" \| "followUp", message }` | `{ removed }` — withdraws a queued steer or follow-up before the agent gets it; `message` is the entry's text as `AgentDetail.queuedSteering`/`queuedFollowUp` lists it. The first `AgentDetail.queuedLiveSteered` steering entries already reached the running model and cannot be removed. `removed: false` once it was delivered (or the process is gone) |
-| `agents.respond` | `{ id, requestId, response }` | `{}` — see `UiRequest` docs for `response` shapes; for a `secret` request only `{ cancelled: true }` (decline) is accepted, the value goes through `secrets.provide` |
+| `agents.respond` | `{ id, requestId, response }` | `{}` — see `UiRequest` docs for `response` shapes; for a `secret` request only `{ cancelled: true }` (decline) is accepted, the value goes through `secrets.provide`; a copy passed on (`UiRequest.relay`, see `coordinators`) answers the original, first answer wins (an error once it was answered elsewhere) |
 | `agents.timeline` | `{ id, before?: seq, limit? (200) }` | `TimelinePage` — a `user` item's `images` (`TimelineImage[]`: `name`, `mime`, `size`, `width?`, `height?`) are the message's images as the agent got them (omp scales them to at most 1568 px and usually re-encodes them as WebP); a `tool` item's `images` are the images of its result (browser screenshots, image files the agent read), likewise as the agent got them. A tool item that started subagents also carries the images their tool calls returned (`subagent`: its id, `toolCall`: the call's item id in `agents.subagentTimeline`, `title`: the call's intent or tool name), read from their session files (omp's blob store for `blob:sha256:` data) on each update of the item, so they arrive while the subagents run. Fetch each with `agents.image`. Items from before images were stored end in `[N image(s)]` (tool output: `[image]`) instead |
-| `agents.output` | `{ id }` | `{ status: AgentStatus, text: String? }` — full last assistant text |
+| `agents.output` | `{ id }` | `{ status: AgentStatus, text: String?, requests: UiRequest[] }` — full last assistant text and the agent's open dialogs |
 | `agents.markRead` | `{ id }` | `{}` |
 | `agents.rename` | `{ id, title }` | `AgentSummary` |
 | `agents.pin` | `{ id, pinned: bool }` | `AgentSummary` — `pinnedAt` (Unix ms) set when pinned, cleared when unpinned; pinning a pinned agent keeps its `pinnedAt`. Clients list pinned agents first, oldest pin on top |
@@ -392,8 +392,11 @@ coordinator off.
   followed by the error and the full final answer (`agents.output`). An owner between turns
   (also `hibernated` or `error`) starts a turn with it; a busy one, or one with a dialog open,
   gets it when that turn ends, several due reports in one message. An agent that opens a dialog
-  (`agent.request` of omp) is reported once per hand-out as `is waiting for the user` with what
-  it asks (dropped if it no longer waits when delivered); its final answer follows later. A
+  (an omp `agent.request` or a `secret` request) is reported once per dialog as `is waiting for
+  the user`, with the agent's text leading up to it and the request itself as JSON (`requestId`,
+  `kind` = method, the payload without `type`/`id`/`timeout` and with long data URIs cut,
+  `answerWith`: how to answer it), dropped if that dialog closed before delivery; its final
+  answer follows later. A
   `coocoo_send` message that owes a report ends with a note telling the receiver that its final
   answer goes back by itself, so it need not reply with `coocoo_send`.
   Not owed: messages to an agent on another host (the tool result says to `coocoo_wait` there),
@@ -409,6 +412,37 @@ coordinator off.
   lists the ids of the agents it is owed a report by, in hand-out order (omitted when none); every
   change (hand-out, report, `coocoo_wait`, archive/delete of the agent, settling on start) is an
   `agent.updated` of the owner. Clients show that agents work for it while it is idle itself.
+- **Requests of the agents it manages.** The same agents (the coordinator: any agent of its
+  project on its host; an assistant: the agents it started) can have their open requests
+  answered or passed on, never the managing agent's own:
+  - `coocoo_request_answer { agentId, requestId, response }` answers for the user with an
+    `agents.respond` body, checked against the request (ask: every question answered with known
+    option labels or `customInput`; select: one of `options`; confirm: `confirmed`; input/editor:
+    `value`; form: `data`; or `cancelled`). The asking agent's chat gets a notice
+    `Answered by “<title>” for the user: <answer>`. Refused: `secret` requests, permissions
+    (`select` with `approval: true` or `planFilePath`: tool and plan approvals) and Coocoo's own
+    confirmations (above). Tool and plan approvals may be passed on; omp's login prompts cannot be
+    told apart from other `input`s and count as ordinary input (Coocoo starts no omp login).
+  - `coocoo_request_relay { agentId, requestId, note? }` puts a copy of the request into the
+    managing agent's chat: a `UiRequest` with a new `id`, its own `agentId`, the original
+    `method`/`payload` and `relay: { agentId, agentTitle, requestId, note? }`, announced with
+    `agent.request`. Copies are kept apart from the agent's own dialogs (`meta.json` `relays`):
+    they appear in `AgentDetail.requests` and count in `pendingRequests` (so the agent shows
+    “needs you”), but do not set `status: waiting`, hold back its reports or go with its process.
+    The client answers a copy like any request, under the managing agent's id: `agents.respond`,
+    and for a `secret` copy `secrets.provide` (value to the store only) or `{ cancelled: true }`.
+    The original stays answerable; the first answer wins (the request is taken before its answer
+    is sent; a secret's waiter is claimed while saving), and closing the original closes every
+    copy (`agent.requestResolved`) with a notice in that chat and a report
+    (`the request you passed on to the user is closed`) with the answer; for a secret only that it
+    was saved or declined. Withdrawn originals (omp cancel, aborted tool call) and ones gone with
+    the process close their copies the same way. Copies cannot outlive the daemon: the next start
+    closes them with a notice and marks the asking agent (`relayAgain` in its `meta.json`); the
+    request it opens in its next turn is passed on to the same chat again. Archiving or deleting
+    the managing agent drops its copies.
+  - `coocoo_output`, `coocoo_wait` (`agents.output` carries `requests`) and `coocoo_agents` (for
+    this host's agents; plus `relayed`) list open requests in the same form. For a managing agent
+    `coocoo_wait` also returns when the agent waits on a request it has not passed on yet.
 - **Its tools** (registered only for the role, checked again on every call; own project and host
   only): `coocoo_agent_archive`, `coocoo_agent_delete` (the agent with its worktree and branch;
   agents without a worktree are archived instead), `coocoo_models` (`agents.models`). Its
@@ -432,7 +466,10 @@ coordinator off.
   text: read `.coocoo/coordinator.md` first, when to message an existing agent or start a new one,
   when to give it its own worktree, to end its turn after handing out work and act on the reports,
   to ask for the model of a kind of task once and note the answer as a rule in that file, when to
-  archive and delete, and to write no code itself.
+  archive and delete, to write no code itself, and what to do with its agents' requests: answer
+  when the rules, the task or the conversation settle it, pass real decisions of the user's (and
+  always secrets and permissions) on with a note, never send the user to the other chat; on a
+  round answer only what the rules or the task settle without doubt.
 
 ### secrets — `coocoo-agents` (secrets for agents, per project)
 Stored on the project's host in `<data_dir>/secrets/<projectId>.json` (directory 0700, file 0600,
@@ -448,7 +485,7 @@ the user), createdAt, updatedAt }`, a `SecretFile` `{ path (absolute), relPath, 
 | `secrets.list` | `{ projectId }` | `SecretInfo[]` sorted by name |
 | `secrets.set` | `{ projectId, name, value, file?: { path, format? ("dotenv") } }` | `SecretInfo` — creates or replaces; replacing rewrites every listed file (records of files whose directory is gone, e.g. a removed worktree, are dropped); `file` (relative to the project directory) is written in addition |
 | `secrets.remove` | `{ projectId, name }` | `{}` — also removes its `NAME=` line from dotenv files and deletes raw files that still hold exactly the value |
-| `secrets.provide` | `{ id, requestId, value }` | `{}` — answers agent `id`'s `secret` request: saves like `secrets.set` (into the agent's directory, `addedBy` = the agent) and resolves the request; on an error (path, git) the request stays open |
+| `secrets.provide` | `{ id, requestId, value }` | `{}` — answers agent `id`'s `secret` request: saves like `secrets.set` (into the agent's directory, `addedBy` = the agent) and resolves the request; on an error (path, git) the request stays open. For a copy passed on to agent `id` (`UiRequest.relay`) it saves for the asking agent; the agent with the copy learns only that it was saved |
 
 Files: the path must stay below the directory (no absolute path, `..`, `.git`; existing symlinks
 that lead outside and a target that is not a regular file are refused; missing parent directories
@@ -640,11 +677,13 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   `coocoo_agents` leaves archived agents out unless `archived: true` and lists per agent
   `lastActivityAt` (ISO 8601), `model`, `costUsd`, `pendingRequests`, `pinned`, `role?`, for an
   agent in a worktree `worktree: { path, changed, baseAhead, changesInBase, safeToRemove }` (or
-  `{ path, missing: true }`), and for this host's agents `keep`: why somebody still relies on it.
+  `{ path, missing: true }`), and for this host's agents `keep`: why somebody still relies on it,
+  `requests`: its open requests with their content, `relayed`: requests of others it passed on.
+  `coocoo_output` and `coocoo_wait` add `requests` too.
   `coocoo_spawn` takes `thinking` and, instead of `prompt`, `cardId`: the card is started through
   `boards.cardStart` (with `parentId`), so it moves to Doing and names its agent. A project's
-  coordinator and a persona's assistant also get `coocoo_agent_archive`, `coocoo_agent_delete`
-  and `coocoo_models` (see `coordinators`). Further:
+  coordinator and a persona's assistant also get `coocoo_agent_archive`, `coocoo_agent_delete`,
+  `coocoo_models`, `coocoo_request_answer` and `coocoo_request_relay` (see `coordinators`). Further:
   `coocoo_insights` (read-only: the Stats/Workflows numbers by section — usage, workflows,
   friction, features, sequences, events — for a period, project and host),
   `coocoo_actions` (read-only: the project's parsed `.coocoo/actions.toml` and its problems; the tool description carries the file format),

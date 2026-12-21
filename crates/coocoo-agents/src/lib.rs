@@ -25,6 +25,7 @@ mod image;
 mod long_message;
 mod mapper;
 mod process;
+mod relay;
 mod report;
 mod restart;
 mod sandbox;
@@ -268,7 +269,7 @@ impl Agents {
                 st.take_process(Life::Hibernated)
             };
             for request in &requests {
-                self.request_closed(&agent, request, Some("process"));
+                self.request_closed(&agent, request, relay::End::Shutdown);
             }
             teardown.push(tokio::task::spawn_blocking(move || {
                 drop(proc);
@@ -360,23 +361,11 @@ impl Agents {
         }
     }
 
-    /// A dialog was answered (`cancel` = `None`) or cancelled (`user`, `omp`, `process`).
-    fn request_closed(&self, agent: &Agent, request: &UiRequest, cancel: Option<&'static str>) {
-        let kind = if cancel.is_some() { "request.cancel" } else { "request.answer" };
-        self.record_agent(agent, kind, |event| {
-            let event = event.ms(now_ms() - request.created_at).meta("method", request.method.as_str());
-            match cancel {
-                Some(reason) => event.meta("reason", reason),
-                None => event,
-            }
-        });
-    }
-
     /// Dialogs dropped with the agent's process: gone for the clients, cancelled in the log.
     fn requests_dropped(&self, agent: &Agent, requests: &[UiRequest]) {
         for request in requests {
             self.emit_resolved(&agent.id, &request.id);
-            self.request_closed(agent, request, Some("process"));
+            self.request_closed(agent, request, relay::End::Gone);
         }
     }
 

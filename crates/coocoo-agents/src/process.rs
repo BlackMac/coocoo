@@ -923,7 +923,7 @@ impl Sink for LiveSink<'_> {
             Effect::Request { id, method, mut payload } => {
                 self.secrets.redactor(agents).redact_value(&mut payload);
                 let questions = payload.get("questions").and_then(Value::as_array).map_or(1, Vec::len);
-                let request = UiRequest { id, agent_id: agent.id.clone(), method, payload, created_at: now_ms() };
+                let request = UiRequest { id, agent_id: agent.id.clone(), method, payload, created_at: now_ms(), relay: None };
                 let added = self.update(|st| {
                     st.add_request(request.clone());
                     true
@@ -934,7 +934,7 @@ impl Sink for LiveSink<'_> {
                         event.meta("method", request.method.as_str()).meta("questions", questions)
                     });
                     agents.changed(agent);
-                    agents.report_waiting(agent, &request);
+                    agents.request_opened(agent, &request);
                 }
             }
             Effect::Resolve { id } => {
@@ -945,7 +945,7 @@ impl Sink for LiveSink<'_> {
                 }) {
                     agents.emit_resolved(&agent.id, &id);
                     if let Some(request) = &resolved {
-                        agents.request_closed(agent, request, Some("omp"));
+                        agents.request_closed(agent, request, crate::relay::End::Withdrawn);
                     }
                     agents.changed(agent);
                 }

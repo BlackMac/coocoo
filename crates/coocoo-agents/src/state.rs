@@ -16,6 +16,7 @@ use omp_rpc::{Client, ImageContent, PromptStatus};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::relay::RelayAgain;
 use crate::report::{Awaited, Report};
 use crate::timeline::Timeline;
 
@@ -171,6 +172,11 @@ pub(crate) struct Meta {
     /// Reports due to this agent that it has not got yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<Report>,
+    /// Other agents' requests this one passed on to the user ([`crate::relay`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<UiRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_again: Option<RelayAgain>,
 }
 
 /// Error of an agent whose process died with the daemon in the middle of a turn.
@@ -231,6 +237,13 @@ pub(crate) struct State {
     pub awaiting: Vec<Awaited>,
     /// Reports due to this agent, delivered once it is between turns.
     pub reports: Vec<Report>,
+    /// Copies of other agents' requests this one passed on to the user: shown in its chat
+    /// (`AgentDetail.requests`, counted in `pendingRequests`) but not its own dialogs, so they
+    /// neither block its turns nor go with its process ([`crate::relay`]).
+    pub relays: Vec<UiRequest>,
+    /// The relay of this agent's request was cut off (restart, crash): its next request is
+    /// passed on to the same agent again.
+    pub relay_again: Option<RelayAgain>,
 }
 
 impl State {
@@ -266,6 +279,8 @@ impl State {
             handoff: None,
             awaiting: Vec::new(),
             reports: Vec::new(),
+            relays: Vec::new(),
+            relay_again: None,
         };
         state.sync();
         state
@@ -293,6 +308,8 @@ impl State {
         state.handoff = meta.handoff;
         state.awaiting = meta.awaiting;
         state.reports = meta.reports;
+        state.relays = meta.relays;
+        state.relay_again = meta.relay_again;
         if state.summary.context_tokens.is_none()
             && let (Some(percent), Some(window)) = (state.summary.context_percent, state.context_window)
         {
@@ -320,6 +337,8 @@ impl State {
             handoff: self.handoff.clone(),
             awaiting: self.awaiting.clone(),
             reports: self.reports.clone(),
+            relays: self.relays.clone(),
+            relay_again: self.relay_again.clone(),
         }
     }
 
@@ -400,7 +419,7 @@ impl State {
             queued_steering: self.queued_steering.clone(),
             queued_follow_up: self.queued_follow_up.clone(),
             queued_live_steered: self.queued_live_steered,
-            requests: self.requests.clone(),
+            requests: self.requests.iter().chain(&self.relays).cloned().collect(),
             context_window: self.context_window,
         }
     }
@@ -442,7 +461,7 @@ impl State {
     /// Recompute derived summary fields.
     pub fn sync(&mut self) {
         self.summary.status = self.derive();
-        self.summary.pending_requests = self.requests.len() as u32;
+        self.summary.pending_requests = (self.requests.len() + self.relays.len()) as u32;
         self.summary.subagents = self.subagents.len() as u32;
         self.summary.todos = todo_summary(&self.todos);
         self.sync_awaiting();
@@ -674,6 +693,8 @@ pub(crate) mod tests {
             handoff: None,
             awaiting: Vec::new(),
             reports: Vec::new(),
+            relays: Vec::new(),
+            relay_again: None,
         }
     }
 
@@ -684,6 +705,7 @@ pub(crate) mod tests {
             method: "confirm".into(),
             payload: serde_json::Value::Null,
             created_at: 0,
+            relay: None,
         }
     }
 

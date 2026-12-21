@@ -6,6 +6,7 @@
   import { formData, sanitizeForm } from '../lib/form';
   import { MessageSquareText, Check, KeyRound } from '../lib/icons';
   import SecretRequest from './SecretRequest.svelte';
+  import { href } from '../lib/router.svelte';
 
   let { request, host, compact = false }: { request: UiRequest; host: string; compact?: boolean } = $props();
 
@@ -83,6 +84,12 @@
     <span class="kind">{p.method === 'secret' ? 'Secret requested' : p.method === 'ask' ? (p.questions.length > 1 ? `${p.questions.length} questions` : 'Question') : p.method === 'form' ? 'Question' : p.method === 'confirm' ? 'Confirmation' : p.method === 'select' && p.approval ? 'Approval requested' : 'Input requested'}</span>
     <button class="btn ghost sm dismiss" disabled={busy} onclick={() => respond({ cancelled: true })}>{p.method === 'secret' ? 'Decline' : 'Dismiss'}</button>
   </div>
+  {#if request.relay}
+    <div class="relay">
+      Passed on from <a href={href({ name: 'agent', host, id: request.relay.agentId })}>{request.relay.agentTitle}</a>; your answer goes to it.
+    </div>
+    {#if request.relay.note}<blockquote class="note">{request.relay.note}</blockquote>{/if}
+  {/if}
 
   {#if p.method === 'secret'}
     <SecretRequest {request} {host} {compact} ondone={drop} />
@@ -185,6 +192,21 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
+  }
+  .relay {
+    color: var(--text-2);
+    font-size: var(--fs-sm);
+  }
+  .relay a {
+    color: inherit;
+    font-weight: 600;
+  }
+  .note {
+    margin: 0;
+    padding-left: 10px;
+    border-left: 2px solid var(--border);
+    color: var(--text-2);
+    white-space: pre-wrap;
   }
   .dismiss {
     margin-left: auto;
