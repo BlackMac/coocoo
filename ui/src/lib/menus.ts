@@ -7,7 +7,7 @@ import { fleet, key } from './fleet.svelte';
 import { editorLink, openEditor } from './editor.svelte';
 import { folderLabel, openFolder } from './external';
 import { fetchProject } from './git.svelte';
-import { Archive, ArrowDownToLine, Code, Copy, FolderOpen, Moon, Pencil, Pin, PinOff, Plus, Trash2 } from './icons';
+import { Archive, ArrowDownToLine, Code, Copy, FolderGit2, FolderOpen, Moon, Pencil, Pin, PinOff, Plus, Settings, Trash2 } from './icons';
 import type { AgentSummary, Project } from './protocol';
 import { router } from './router.svelte';
 import { ui } from './ui.svelte';
@@ -54,12 +54,24 @@ export function deleteAgent(a: AgentSummary, removeWorktree: boolean, deleteBran
   };
 }
 
-/** `rename` adds a Rename entry (the pages rename in place, by clicking the title). */
+/**
+ * `rename` adds a Rename entry (the pages rename in place, by clicking the title). A coordinator
+ * has its own section in the sidebar, so pinning means nothing for it; it gets its settings and
+ * its project instead.
+ */
 export function agentMenu(a: AgentSummary, rename?: () => void): MenuItem[] {
+  const projectId = a.role === 'coordinator' ? fleet.project(a.hostId, a.projectId)?.id : undefined;
   return [
-    a.pinnedAt
-      ? { label: 'Unpin', icon: PinOff, run: () => pinAgent(a, false) }
-      : { label: 'Pin to top', icon: Pin, run: () => pinAgent(a, true) },
+    ...(projectId
+      ? [
+          { label: 'Config', icon: Settings, run: () => (ui.dialog = { kind: 'coordinator', hostId: a.hostId, projectId }) },
+          { label: 'Open Project', icon: FolderGit2, run: () => openProject(a.hostId, projectId) },
+        ]
+      : [
+          a.pinnedAt
+            ? { label: 'Unpin', icon: PinOff, run: () => pinAgent(a, false) }
+            : { label: 'Pin to top', icon: Pin, run: () => pinAgent(a, true) },
+        ]),
     ...(rename ? [{ label: 'Rename', icon: Pencil, run: rename }] : []),
     ...openItems(a.hostId, a.cwd),
     { label: 'Hibernate', icon: Moon, disabled: ['hibernated', 'stopped'].includes(a.status), run: () => lifecycle(a, 'agents.hibernate', 'Hibernate') },
@@ -67,6 +79,12 @@ export function agentMenu(a: AgentSummary, rename?: () => void): MenuItem[] {
     { label: 'Delete', icon: Trash2, danger: true, run: () => deleteAgent(a, false) },
     ...(a.worktree ? [{ label: 'Delete with worktree', icon: Trash2, danger: true, run: () => deleteAgent(a, true) }] : []),
   ];
+}
+
+/** Opens the project's page and shows its row in the sidebar tree. */
+export function openProject(host: string, id: string) {
+  router.go({ name: 'project', host, id });
+  ui.revealProject = { key: key(host, id), n: (ui.revealProject?.n ?? 0) + 1 };
 }
 
 /** Pinned agents head the sidebar on every device (`agents.pin`). */

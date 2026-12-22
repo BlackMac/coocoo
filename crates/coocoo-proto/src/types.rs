@@ -1194,6 +1194,10 @@ pub struct SchedulesEvent {
 #[serde(rename_all = "camelCase")]
 pub struct Coordinator {
     pub project_id: String,
+    /// The project's directory, which tells a project added again apart from a new one. Empty
+    /// for records written before it was kept.
+    #[serde(default)]
+    pub project_path: String,
     /// The coordinator agent ([`AgentSummary::role`]); while switched off an ordinary agent.
     pub agent_id: String,
     pub enabled: bool,

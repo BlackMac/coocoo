@@ -109,6 +109,9 @@ class Ui {
   imageFocus = $state<{ agent: string; name: string; n: number } | null>(null);
   /** The subagent each agent's (key) Subagents tab shows (`<tool item id>/<subagent id>`); none: the list. */
   subagentOpen = $state<Record<string, string | null>>({});
+  /** A project (key) the sidebar should show in its tree (expanded, filtered in, scrolled to);
+   *  `n` tells repeated requests apart. */
+  revealProject = $state<{ key: string; n: number } | null>(null);
   /** An agent (key) whose composer should open its model picker (an error block asked for another model). */
   modelPicker = $state<string | null>(null);
   /** Terminal font size in px (pinch on a touch screen changes it). */

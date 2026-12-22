@@ -120,6 +120,10 @@ struct CreateParams {
     /// Not a request parameter: `coordinators.set` gives it.
     #[serde(skip)]
     role: Option<AgentRole>,
+    /// Not a request parameter: it starts hibernated, without a process, until its first
+    /// message (an agent the daemon sets up on its own, see [`Agents::project_added`]).
+    #[serde(skip)]
+    dormant: bool,
 }
 
 /// How an agent the daemon creates itself starts ([`Agents::create_started`]).
@@ -417,12 +421,14 @@ impl Agents {
             source: Some(source),
             notice,
             role: None,
+            dormant: false,
         })
         .await
     }
 
     /// A new agent in `project_id`'s directory with `role`, waiting for its first message;
-    /// `notice` opens its chat.
+    /// `notice` opens its chat. A `dormant` one starts no process before that message.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_with_role(
         self: &Arc<Self>,
         project_id: &str,
@@ -431,6 +437,7 @@ impl Agents {
         model: Option<String>,
         thinking: Option<String>,
         notice: String,
+        dormant: bool,
     ) -> ApiResult<AgentSummary> {
         self.create(CreateParams {
             project_id: Some(project_id.to_owned()),
@@ -445,6 +452,7 @@ impl Agents {
             source: Some("coordinator"),
             notice: Some(notice),
             role: Some(role),
+            dormant,
         })
         .await
     }
@@ -550,7 +558,7 @@ impl Agents {
             session_cut: None,
             awaiting: Vec::new(),
         };
-        let mut state = State::new(summary, Life::Starting);
+        let mut state = State::new(summary, if p.dormant { Life::Hibernated } else { Life::Starting });
         if prompt.is_some() || !p.images.is_empty() {
             let images = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
             state.pending.push(PendingPrompt { message: prompt.unwrap_or_default(), images, delivery: Delivery::FollowUp });
@@ -581,11 +589,13 @@ impl Agents {
             // Before the process starts, so it precedes the prompt in the chat.
             self.push_item(&agent, ItemKind::Notice, notice).await;
         }
-        let me = self.clone();
-        tokio::spawn(async move {
-            // Failures are recorded on the agent (status error + timeline item).
-            let _ = me.ensure_live(&agent).await;
-        });
+        if !p.dormant {
+            let me = self.clone();
+            tokio::spawn(async move {
+                // Failures are recorded on the agent (status error + timeline item).
+                let _ = me.ensure_live(&agent).await;
+            });
+        }
         Ok(summary)
     }
 

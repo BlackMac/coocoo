@@ -470,6 +470,68 @@ async fn openai_api() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A project new to the host gets a coordinator that sleeps until its first message; adding the
+/// same directory again changes nothing; removed and added again, one that was on is replaced and
+/// one that was off (even with its agent deleted) stays off; a persona project gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_projects_get_a_coordinator() {
+    let home = TempHome::new("coordinator");
+    let daemon = start(&home, "127.0.0.1:0").await;
+    let mut client = Client::connect(&daemon).await;
+    let coordinators = |list: &Value| list.as_array().unwrap().iter().filter(|a| a["role"] == json!("coordinator")).cloned().collect::<Vec<_>>();
+
+    let repo = home.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let project = client.call(None, "projects.add", json!({ "path": repo })).await.unwrap();
+    let pid = project["id"].as_str().unwrap().to_owned();
+    let agents = client.call(None, "agents.list", json!({})).await.unwrap();
+    let found = coordinators(&agents);
+    assert_eq!(found.len(), 1, "{agents}");
+    assert_eq!(found[0]["projectId"], json!(pid));
+    assert_eq!(found[0]["status"], json!("hibernated"), "no process before its first message");
+    let list = client.call(None, "coordinators.list", json!({ "projectId": pid })).await.unwrap();
+    assert_eq!(list[0]["enabled"], json!(true), "{list}");
+    assert!(list[0]["lookedAt"].is_i64(), "the first round waits for news: {list}");
+
+    // The same directory again: the same project, no second coordinator.
+    let again = client.call(None, "projects.add", json!({ "path": repo })).await.unwrap();
+    assert_eq!(again["id"], json!(pid));
+    assert_eq!(coordinators(&client.call(None, "agents.list", json!({})).await.unwrap()).len(), 1);
+
+    // Removed while on and added again: the new project gets its own, the old agent is ordinary.
+    let old_agent = found[0]["id"].clone();
+    client.call(None, "projects.remove", json!({ "id": pid })).await.unwrap();
+    let readded = client.call(None, "projects.add", json!({ "path": repo })).await.unwrap();
+    let pid = readded["id"].as_str().unwrap().to_owned();
+    let all = client.call(None, "coordinators.list", json!({})).await.unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(all[0]["projectId"], json!(pid));
+    let found = coordinators(&client.call(None, "agents.list", json!({})).await.unwrap());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["projectId"], json!(pid));
+    assert_ne!(found[0]["id"], old_agent);
+
+    // Switched off and its agent deleted, removed and added again: it stays off.
+    client.call(None, "coordinators.set", json!({ "projectId": pid, "enabled": false })).await.unwrap();
+    client.call(None, "agents.delete", json!({ "id": found[0]["id"] })).await.unwrap();
+    client.call(None, "projects.remove", json!({ "id": pid })).await.unwrap();
+    let readded = client.call(None, "projects.add", json!({ "path": repo })).await.unwrap();
+    let none = client.call(None, "coordinators.list", json!({ "projectId": readded["id"] })).await.unwrap();
+    assert_eq!(none, json!([]));
+    assert_eq!(coordinators(&client.call(None, "agents.list", json!({})).await.unwrap()), Vec::<Value>::new());
+
+    // A persona project's assistant manages agents already.
+    let persona = home.0.join("persona");
+    std::fs::create_dir_all(persona.join(".coocoo")).unwrap();
+    std::fs::write(persona.join(".coocoo/persona.toml"), "name = \"Orlando\"\n").unwrap();
+    let project = client.call(None, "projects.add", json!({ "path": persona })).await.unwrap();
+    assert_eq!(project["persona"]["name"], json!("Orlando"), "{project}");
+    let none = client.call(None, "coordinators.list", json!({ "projectId": project["id"] })).await.unwrap();
+    assert_eq!(none, json!([]));
+
+    daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_daemon_fleet() {
     let home_a = TempHome::new("a");
@@ -519,6 +581,9 @@ async fn two_daemon_fleet() {
     assert_eq!(listed.as_array().unwrap().len(), 1);
     let local = client.call(None, "projects.list", json!({})).await.unwrap();
     assert_eq!(local.as_array().unwrap().len(), 0);
+    // B sets up the new project's coordinator itself.
+    let coordinators = client.call(Some(&b_id), "coordinators.list", json!({ "projectId": project["id"] })).await.unwrap();
+    assert_eq!(coordinators.as_array().unwrap().len(), 1, "{coordinators}");
 
     // Stream subscription through the link: B's stats reach A's client.
     client.call(Some(&b_id), "stats.watch", json!({ "enabled": true })).await.unwrap();

@@ -13,7 +13,7 @@ use coocoo_proto::error::{ok, params};
 use coocoo_proto::orchestrator::BoxFuture;
 use coocoo_proto::insights::{ORIGIN, Origin, TOOL_AGENT, current_origin};
 use coocoo_proto::{
-    ApiError, ApiResult, ConnSink, Emitter, HostInfo, HostKind, Orchestrator, PROTOCOL_VERSION, Paths, Response,
+    ApiError, ApiResult, ConnSink, Emitter, HostInfo, HostKind, Orchestrator, PROTOCOL_VERSION, Paths, Project, Response,
     events,
 };
 use coocoo_workspace::{Stats, Terminals, Workspace};
@@ -269,6 +269,7 @@ impl App {
             "hosts" => self.hosts(method, params).await,
             "stats" => self.stats.dispatch(method, params, &caller.sink).await,
             "terminal" => self.terminals.dispatch(method, params, &caller.sink).await,
+            "projects" if method == "projects.add" => self.add_project(params).await,
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
             "agents" | "boards" | "schedules" | "secrets" | "coordinators" => self.agents.dispatch(method, params).await,
@@ -277,6 +278,19 @@ impl App {
             "insights" => self.insights_method(caller, method, params).await,
             _ => Err(ApiError::unknown_method(method)),
         }
+    }
+
+    /// `projects.add`; a project new to this host gets its coordinator
+    /// ([`Agents::project_added`]), however it was added.
+    async fn add_project(self: &Arc<Self>, params: Value) -> ApiResult<Value> {
+        let known: Vec<String> = self.workspace.projects().into_iter().map(|p| p.id).collect();
+        let added = self.workspace.dispatch("projects.add", params).await?;
+        if let Ok(project) = Project::deserialize(&added)
+            && !known.contains(&project.id)
+        {
+            self.agents.project_added(&project).await;
+        }
+        Ok(added)
     }
 
     async fn system(self: &Arc<Self>, caller: &Caller, method: &str, p: Value) -> ApiResult<Value> {

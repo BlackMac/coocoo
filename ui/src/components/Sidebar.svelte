@@ -1,11 +1,12 @@
 <script lang="ts">
-   import { coordinatorFirst, fleet, key } from '../lib/fleet.svelte';
+  import { tick, untrack } from 'svelte';
+   import { fleet, key, splitKey } from '../lib/fleet.svelte';
   import { desktopUpdate } from '../lib/desktop-update.svelte';
    import { href, router } from '../lib/router.svelte';
   import { agentState, STATE_RANK, type AgentState } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import type { AgentSummary, Project } from '../lib/protocol';
-  import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, Moon, Network, Plus, Search, Server, Sun, Bot } from '../lib/icons';
+  import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, Moon, Plus, Search, Server, Sun, Bot } from '../lib/icons';
   import { agentMenu, projectMenu, renameAgent, renameProject } from '../lib/menus';
   import StatusDot from './StatusDot.svelte';
   import HostDot from './HostDot.svelte';
@@ -15,7 +16,9 @@
   /** Desktop installers (deb, AppImage, dmg, nsis) built by .github/workflows/desktop-release.yml. */
   const DESKTOP_DOWNLOAD_URL = 'https://github.com/BlackMac/coocoo/releases/latest';
 
+  /** Collapsed projects (by key) and sections (`section:<name>`). */
   const COLLAPSE_KEY = 'coocoo.collapsed';
+  const PROJECTS_SECTION = 'section:projects';
   let collapsed = $state<Record<string, boolean>>(JSON.parse(localStorage.getItem(COLLAPSE_KEY) ?? '{}'));
 
   function toggle(k: string) {
@@ -45,9 +48,25 @@
   /** Shown in the tree: archived agents only while open. */
   const listed = (a: AgentSummary) => a.status !== 'stopped' || key(a.hostId, a.id) === activeAgent;
 
-  const isPinned = (a: AgentSummary) => !!a.pinnedAt;
+  const projectOf = (a: AgentSummary) => fleet.project(a.hostId, a.projectId);
 
-  /** Pinned agents (coordinators too), oldest pin first; they leave their project's list. */
+  /** A removed project's coordinator has no project to be listed under: an ordinary row. */
+  const isCoordinator = (a: AgentSummary) => a.role === 'coordinator' && !!projectOf(a);
+  const isPinned = (a: AgentSummary) => !!a.pinnedAt && !isCoordinator(a);
+
+  /** Every coordinator of the fleet, by project name; they leave Pinned and their project's list.
+   *  Read from `fleet.agents`: `agentList` follows the host filter, this section does not. */
+  const coordinators = $derived(
+    Object.values(fleet.agents)
+      .filter((a) => isCoordinator(a) && listed(a))
+      .map((a) => {
+        const p = projectOf(a)!;
+        return { a, p, name: p.persona?.name ?? p.name, host: fleet.hosts[a.hostId]?.name ?? a.hostId };
+      })
+      .sort((x, y) => x.name.localeCompare(y.name) || x.host.localeCompare(y.host)),
+  );
+
+  /** Pinned agents, oldest pin first; they leave their project's list. */
   const pinned = $derived(
     fleet.agentList.filter((a) => isPinned(a) && listed(a)).sort((a, b) => (a.pinnedAt ?? 0) - (b.pinnedAt ?? 0)),
   );
@@ -56,10 +75,10 @@
     const out: Group[] = [];
     for (const h of fleet.hostList) {
       if (fleet.hostFilter && h.id !== fleet.hostFilter) continue;
-      const agents = fleet.agentList.filter((a) => a.hostId === h.id && !isPinned(a) && listed(a));
+      const agents = fleet.agentList.filter((a) => a.hostId === h.id && !isPinned(a) && !isCoordinator(a) && listed(a));
       const projects = fleet.projectList
         .filter((p) => p.hostId === h.id)
-        .map((p) => ({ p, agents: coordinatorFirst(agents.filter((a) => a.projectId === p.id)) }));
+        .map((p) => ({ p, agents: agents.filter((a) => a.projectId === p.id) }));
       const loose = agents.filter((a) => !a.projectId || !fleet.projects[key(h.id, a.projectId)]);
       if (!projects.length && !loose.length && !h.online) continue;
       out.push({ hostId: h.id, name: h.name, online: h.online, projects, loose });
@@ -67,7 +86,20 @@
     return out;
   });
 
-  const projectOf = (a: AgentSummary) => (a.projectId ? fleet.projects[key(a.hostId, a.projectId)] : undefined);
+  const projectsOpen = $derived(!collapsed[PROJECTS_SECTION]);
+  let tree = $state<HTMLDivElement>();
+
+  // "Open Project": the project's row comes into view, whatever hid it.
+  $effect(() => {
+    const r = ui.revealProject;
+    if (!r) return;
+    untrack(() => {
+      const [host] = splitKey(r.key);
+      if (fleet.hostFilter && fleet.hostFilter !== host) fleet.hostFilter = null;
+      if (collapsed[PROJECTS_SECTION]) toggle(PROJECTS_SECTION);
+    });
+    void tick().then(() => tree?.querySelector(`[data-project="${CSS.escape(r.key)}"]`)?.scrollIntoView({ block: 'nearest' }));
+  });
 
   /** Where a pinned agent belongs, shown after its title. */
   function pinContext(a: AgentSummary): string | undefined {
@@ -113,20 +145,34 @@
   {#if p.persona}<PersonaAvatar project={p} />{:else if icon}<img class="picon" src={icon} alt="" />{:else}<FolderGit2 size={14} />{/if}
 {/snippet}
 
+<!-- A coordinator is named by its project (its host small beside it): they are all titled alike. -->
+{#snippet coordinatorRow(a: AgentSummary, p: Project, name: string, host: string)}
+  <div class="row agent coordinator" class:active={activeAgent === key(a.hostId, a.id)} style:--depth={0}>
+    <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={`Coordinator of ${name} · ${host}`}>
+      <span class="cicon">{@render projectIcon(p)}</span>
+      <span class="cname ellipsis" class:unread={a.unread}>{name}</span>
+      <span class="chost ellipsis">{host}</span>
+      <span class="fill"></span>
+      <StatusDot state={agentState(a)} size={7} agent={a} />
+      {#if a.pendingRequests}<span class="badge sm">{a.pendingRequests}</span>{/if}
+    </a>
+    <span class="more">
+      <Menu label="Coordinator actions" items={agentMenu(a)}>{#snippet trigger()}<Ellipsis size={14} />{/snippet}</Menu>
+    </span>
+  </div>
+{/snippet}
+
 {#snippet agentRow(a: AgentSummary, depth: number, context?: string)}
   {@const k = key(a.hostId, a.id)}
-  <!-- Pinned, all coordinators are titled alike: their project's icon tells them apart. -->
-  {@const pinnedProject = context && a.role === 'coordinator' ? projectOf(a) : undefined}
   <div class="row agent" class:active={activeAgent === k} style:--depth={depth}>
     {#if renaming === `a:${k}`}
       <StatusDot state={agentState(a)} size={7} agent={a} />
       {@render renameInput(a.title, 'Agent title', (title) => renameAgent(a, title))}
     {:else}
       <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={context ? `${a.title} · ${context}` : undefined}>
-        {#if pinnedProject}<span class="pcoord" title="Coordinator">{@render projectIcon(pinnedProject)}</span>{:else if a.role === 'coordinator'}<span class="coord" title="Coordinator"><Network size={13} /></span>{:else}<StatusDot state={agentState(a)} size={7} agent={a} />{/if}
+        <StatusDot state={agentState(a)} size={7} agent={a} />
         <span class="ellipsis" class:unread={a.unread}>{a.title}</span>
         {#if context}<span class="ctx ellipsis">{context}</span>{/if}
-        {#if a.role === 'coordinator'}<StatusDot state={agentState(a)} size={7} agent={a} />{/if}
         {#if a.pendingRequests}<span class="badge sm">{a.pendingRequests}</span>{/if}
       </a>
       <span class="more">
@@ -194,20 +240,29 @@
     </button>
   </nav>
 
-  <div class="tree">
+  <div class="tree" bind:this={tree}>
     {#if pinned.length}
       <div class="tree-head"><span>Pinned</span></div>
       {#each pinned as a (key(a.hostId, a.id))}
         {@render agentRow(a, 0, pinContext(a))}
       {/each}
     {/if}
+    {#if coordinators.length}
+      <div class="tree-head"><span>Coordinators</span></div>
+      {#each coordinators as { a, p, name, host } (key(a.hostId, a.id))}
+        {@render coordinatorRow(a, p, name, host)}
+      {/each}
+    {/if}
     <div class="tree-head">
-      <span>Projects</span>
+      <button class="section" aria-expanded={projectsOpen} onclick={() => toggle(PROJECTS_SECTION)}>
+        <span class="caret" class:open={projectsOpen} aria-hidden="true"><ChevronRight size={12} /></span>
+        Projects
+      </button>
       <button class="btn ghost icon sm" title="Add project" aria-label="Add project" onclick={() => (ui.dialog = { kind: 'addProject', hostId: fleet.hostFilter ?? undefined })}>
         <Plus size={14} />
       </button>
     </div>
-    {#each groups as g (g.hostId)}
+    {#each projectsOpen ? groups : [] as g (g.hostId)}
       {#if fleet.hostList.length > 1 && !fleet.hostFilter}
         <div class="host-label"><HostDot online={g.online} size={5} />{g.name}</div>
       {/if}
@@ -215,7 +270,7 @@
         {@const k = key(p.hostId, p.id)}
         {@const open = !collapsed[k]}
         {@const sum = summaryState(agents)}
-        <div class="project">
+        <div class="project" data-project={k}>
           <div class="row prow" class:active={activeProject === k}>
             <button class="caret" class:open aria-label={open ? 'Collapse' : 'Expand'} aria-expanded={open} onclick={() => toggle(k)}>
               <ChevronRight size={13} />
@@ -502,17 +557,48 @@
   .alink > .ellipsis {
     flex: 1;
   }
-  .pcoord {
+  .cicon {
     display: flex;
     flex: none;
     color: var(--violet);
   }
-  .coord {
+  /* The project name gives way last: the host shrinks (and goes) first. */
+  .coordinator .alink > .cname {
+    flex: 0 1 auto;
+  }
+  .coordinator .alink > .chost {
+    flex: 0 1000 auto;
+    min-width: 0;
+    margin-left: -3px;
+    color: var(--text-3);
+    font-size: var(--fs-xs);
+  }
+  .coordinator .fill {
+    flex: 1 0 0;
+    margin-left: -8px;
+  }
+  .tree-head .section {
     display: flex;
-    flex: none;
-    /* Takes the room of the status dot it stands for, so titles stay aligned. */
-    margin: 0 -3px;
-    color: var(--violet);
+    align-items: center;
+    gap: 4px;
+    height: 100%;
+    margin-left: -6px;
+    padding: 0 4px 0 2px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    cursor: pointer;
+  }
+  .tree-head .section:hover {
+    color: var(--text);
+  }
+  .tree-head .caret {
+    width: 14px;
+    height: 14px;
   }
   /* The "…" menu shows on hover (always on touch screens) and while open; on hover it takes the
      place of the agent count. */

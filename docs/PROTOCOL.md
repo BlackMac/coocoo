@@ -70,7 +70,7 @@ Push delivery: each daemon pushes only its own agents' events (`agent.request` �
 |---|---|---|
 | `projects.list` | – | `Project[]` |
 | `projects.get` | `{ id }` | `Project` |
-| `projects.add` | `{ path, name?, create?: bool, cloneUrl? }` | `Project` (directory must exist; git optional). `create`: make `path` as a new directory first (`conflict` if it exists). `cloneUrl`: `git clone` it into `path` first (`path` must not exist or be empty; up to 600 s). Both create missing parents |
+| `projects.add` | `{ path, name?, create?: bool, cloneUrl? }` | `Project` (directory must exist; git optional). `create`: make `path` as a new directory first (`conflict` if it exists). `cloneUrl`: `git clone` it into `path` first (`path` must not exist or be empty; up to 600 s). Both create missing parents. A project new to the host gets a coordinator (see `coordinators`) |
 | `projects.update` | `{ id, name?, devUrls? }` | `Project` |
 | `projects.remove` | `{ id }` | `{}` (never touches files) |
 | `projects.refresh` | `{ id }` | `Project` (recomputes `git`, `icon`, `actions` and `persona`) |
@@ -356,12 +356,22 @@ run is also a `schedule.run` usage-log event.
 
 ### coordinators — `coocoo-agents` (one coordinating agent per project)
 Stored per host in `<data_dir>/coordinators.json`. A project's `Coordinator` (`projectId`,
-`agentId`, `enabled`, `time` (`HH:MM`), `timezone`, `maxAgents`, `lastRound?`, `nextRoundAt?`,
+`projectPath` (its directory; empty in records written before it was kept), `agentId`, `enabled`, `time` (`HH:MM`), `timezone`, `maxAgents`, `lastRound?`, `nextRoundAt?`,
 `lookedAt?`, `sessionDay?`, `createdAt`, `updatedAt`) names one agent in the project directory
 whose `AgentSummary.role` is `coordinator`: it hands out work to the project's other agents,
 tidies up finished ones and makes a round once a day. Switched off, the record stays (with its
 settings) and the agent is an ordinary one again. Archiving or deleting the agent switches the
 coordinator off.
+
+A project new to the host (`projects.add`, also when forwarded from a linked host) gets a
+coordinator set up as by `coordinators.set` with the defaults, before the call returns (its
+`agent.updated` and `project.coordinator` events come first), except for a project with a
+`persona` and a directory (`projectPath`) whose latest coordinator was switched off, which stays
+off (the new project has none). One that was on when its project was removed is replaced: its
+record goes and its agent loses the role. The new agent is
+created `hibernated` (no process before its first message) and its `lookedAt` is the time it was
+set up, so its first round is skipped while nothing happens in the project. A failure is logged
+and does not fail `projects.add`.
 
 | Method | Params | Result |
 |---|---|---|

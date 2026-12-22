@@ -654,6 +654,8 @@ export interface Schedule {
 /** A project's coordinator (`coordinators.*`). The record stays when it is switched off
  *  (`enabled: false`) so its settings survive. */
 export interface Coordinator {
+  /** The project's directory; empty for records of older daemons. */
+  projectPath?: string;
   projectId: string;
   /** The coordinator agent. With `enabled: false` it is an ordinary agent again (or gone). */
   agentId: string;

@@ -264,7 +264,67 @@ impl Agents {
     async fn coordinator_set(self: &Arc<Self>, p: SetParams) -> ApiResult<Coordinator> {
         // One at a time, so a project never ends up with two coordinator agents.
         let _setup = self.coordinator_setup.lock().await;
-        self.project(&p.project_id).await?;
+        self.coordinator_set_locked(p, false).await
+    }
+
+    /// A project was just added to this host: it gets a coordinator, switched on, whose agent
+    /// starts no process before its first message and whose first round waits until something
+    /// happens in the project, so setting it up costs no model call. Left out: a project with a
+    /// persona (its assistant manages agents already), and a directory whose coordinator was
+    /// switched off before the project was removed. One that was on is replaced: it belongs to
+    /// the removed project, so its agent becomes an ordinary one. A failure is logged; the
+    /// project stays added.
+    pub async fn project_added(self: &Arc<Self>, project: &Project) {
+        if project.persona.is_some() {
+            return;
+        }
+        self.runtime.get_or_init(tokio::runtime::Handle::current);
+        let _setup = self.coordinator_setup.lock().await;
+        let mut earlier = self.coordinators.lock().clone();
+        if earlier.iter().any(|c| c.project_id == project.id) {
+            return;
+        }
+        earlier.retain(|c| {
+            if c.project_path.is_empty() {
+                self.get(&c.agent_id).is_ok_and(|agent| same_dir(&agent.state.lock().summary.cwd, &project.path))
+            } else {
+                same_dir(&c.project_path, &project.path)
+            }
+        });
+        if let Some(last) = earlier.iter().max_by_key(|c| c.updated_at) {
+            if !last.enabled {
+                return;
+            }
+            let replaced: Vec<String> = earlier.iter().map(|c| c.project_id.clone()).collect();
+            if let Err(err) = self.edit_coordinators(|list| {
+                list.retain(|c| !replaced.contains(&c.project_id));
+                Ok(((), replaced.clone()))
+            }) {
+                tracing::warn!(project = %project.id, %err, "could not replace the removed project's coordinator");
+                return;
+            }
+            for agent in earlier.iter().filter_map(|c| self.get(&c.agent_id).ok()) {
+                self.set_role(&agent, false).await;
+            }
+        }
+        let p = SetParams {
+            project_id: project.id.clone(),
+            enabled: Some(true),
+            time: None,
+            timezone: None,
+            model: None,
+            thinking: None,
+            max_agents: None,
+        };
+        if let Err(err) = self.coordinator_set_locked(p, true).await {
+            tracing::warn!(project = %project.id, %err, "could not set up the new project's coordinator");
+        }
+    }
+
+    /// [`Self::coordinator_set`] while holding `coordinator_setup`; `auto`: set up by the daemon
+    /// itself ([`Self::project_added`]).
+    async fn coordinator_set_locked(self: &Arc<Self>, p: SetParams, auto: bool) -> ApiResult<Coordinator> {
+        let project = self.project(&p.project_id).await?;
         let time = p.time.as_deref().map(clean_time).transpose()?;
         let timezone = match p.timezone.as_deref().map(str::trim).filter(|z| !z.is_empty()) {
             Some(zone) => {
@@ -305,7 +365,8 @@ impl Agents {
             }
             None if enabled => {
                 let notice = "This is the project's coordinator: tell it what should happen, and it hands the work to other agents and tidies up after them.";
-                let summary = self.create_with_role(&p.project_id, TITLE, AgentRole::Coordinator, model, thinking, notice.to_owned()).await?;
+                let summary =
+                    self.create_with_role(&p.project_id, TITLE, AgentRole::Coordinator, model, thinking, notice.to_owned(), auto).await?;
                 Some(self.get(&summary.id)?)
             }
             None => None,
@@ -317,6 +378,7 @@ impl Agents {
                 Some(at) => list[at].clone(),
                 None => Coordinator {
                     project_id: p.project_id.clone(),
+                    project_path: String::new(),
                     agent_id: String::new(),
                     enabled,
                     time: DEFAULT_TIME.to_owned(),
@@ -330,6 +392,7 @@ impl Agents {
                     updated_at: now,
                 },
             };
+            c.project_path = project.path;
             if let Some(time) = time {
                 c.time = time;
             }
@@ -337,9 +400,10 @@ impl Agents {
                 c.timezone = zone;
             }
             if let Some(agent) = agent.as_ref().filter(|agent| agent.id != c.agent_id) {
-                // A new agent: it has seen nothing yet, and its session begins today.
+                // A new agent: it has seen nothing yet (set up by the daemon: its first round
+                // waits until something happens), and its session begins today.
                 c.agent_id = agent.id.clone();
-                (c.looked_at, c.session_day) = (None, local_day(&c.timezone, now));
+                (c.looked_at, c.session_day) = (auto.then_some(now), local_day(&c.timezone, now));
             }
             if let Some(max) = p.max_agents {
                 c.max_agents = max;
@@ -1012,6 +1076,7 @@ mod tests {
     fn coordinator(time: &str, enabled: bool) -> Coordinator {
         Coordinator {
             project_id: "p".into(),
+            project_path: String::new(),
             agent_id: "a".into(),
             enabled,
             time: time.into(),

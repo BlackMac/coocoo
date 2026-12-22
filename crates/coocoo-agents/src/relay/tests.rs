@@ -31,6 +31,7 @@ fn fleet(root: &std::path::Path) -> Arc<Agents> {
         next_round_at: None,
         looked_at: None,
         session_day: None,
+        project_path: String::new(),
         created_at: 0,
         updated_at: 0,
     });
