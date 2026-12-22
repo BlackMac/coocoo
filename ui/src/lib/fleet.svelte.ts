@@ -10,6 +10,8 @@ import type {
   BrowserProfileInfo,
   Coordinator,
   CoordinatorRules,
+  FleetRole,
+  FleetState,
   HostInfo,
   HostStats,
   ImageInput,
@@ -205,6 +207,17 @@ export class Fleet {
   coordinators = $state<Record<string, Coordinator>>({});
   /** Hosts whose daemon knows `coordinators.*`. */
   #coordinatorHosts = $state<Record<string, boolean>>({});
+  /** `fleet.get` per host (missing: its daemon is too old), kept current by `fleet.updated`. */
+  fleets = $state<Record<string, FleetState>>({});
+  /** The Fleet Coordinators the hosts name: one, or two that met when hosts were linked. */
+  fleetRoles = $derived.by<FleetRole[]>(() => {
+    const roles = new Map<string, FleetRole>();
+    for (const [host, s] of Object.entries(this.fleets)) {
+      // Its own host knows best.
+      if (s.role && (s.role.hostId === host || !roles.has(key(s.role.hostId, s.role.agentId)))) roles.set(key(s.role.hostId, s.role.agentId), s.role);
+    }
+    return [...roles.values()];
+  });
   /** Secrets (names and files, never values) per `host:projectId`, kept current by `project.secrets`. */
   secrets = $state<Record<string, SecretInfo[]>>({});
   /** Slash-command catalogs per `host:agentId`, loaded on demand and kept current by `agent.commands`. */
@@ -265,7 +278,7 @@ export class Fleet {
       const reqs = this.requests[k] ?? [];
       for (const r of reqs) {
         // A copy passed on to a coordinator's chat: listed once, with the agent that asks.
-        if (r.relay && this.requests[key(a.hostId, r.relay.agentId)]?.some((o) => o.id === r.relay?.requestId)) continue;
+        if (r.relay && this.requests[key(r.relay.hostId ?? a.hostId, r.relay.agentId)]?.some((o) => o.id === r.relay?.requestId)) continue;
         out.push({ kind: 'request', agentKey: k, agent: a, request: r, ts: r.createdAt });
       }
       if (reqs.length) continue;
@@ -368,13 +381,13 @@ export class Fleet {
   /** The agents working for `a`: those it handed work to and is owed a report by. */
   delegation(a: AgentSummary): Delegation | undefined {
     const passedOn = new Set((this.requests[key(a.hostId, a.id)] ?? []).flatMap((r) => (r.relay ? [r.relay.agentId] : [])));
-    return delegation(a, (id) => this.agents[key(a.hostId, id)], passedOn);
+    return delegation(a, (id) => this.agents[key(a.hostId, id)] ?? Object.values(this.agents).find((x) => x.id === id), passedOn);
   }
 
   /** The Coocoo agents an agent started (`parentId`) and those it handed work to (`awaiting`). */
   delegatesOf(host: string, id: string): AgentSummary[] {
     const awaiting = new Set(this.agents[key(host, id)]?.awaiting ?? []);
-    return Object.values(this.agents).filter((a) => a.hostId === host && (a.parentId === id || awaiting.has(a.id)));
+    return Object.values(this.agents).filter((a) => (a.hostId === host && a.parentId === id) || awaiting.has(a.id));
   }
 
   /** Timeline for an agent; created and loaded on first access, LRU-evicted beyond a few. */
@@ -653,6 +666,19 @@ export class Fleet {
     return this.call('coordinators.rulesSave', { projectId, text }, host);
   }
 
+  /** Makes a project's coordinator the Fleet Coordinator, or an ordinary one again. */
+  async setFleetRole(host: string, projectId: string, enabled: boolean): Promise<void> {
+    this.fleets[host] = await this.call('fleet.set', { projectId, enabled }, host, 90_000);
+  }
+
+  /** Switches a Fleet Coordinator off; one out of reach is released by the hosts that follow it. */
+  async endFleetRole(role: FleetRole): Promise<void> {
+    if (this.hosts[role.hostId]?.online) return this.setFleetRole(role.hostId, role.projectId, false);
+    for (const [host, s] of Object.entries(this.fleets)) {
+      if (s.role?.agentId === role.agentId && this.hosts[host]?.online) this.fleets[host] = await this.call('fleet.release', undefined, host);
+    }
+  }
+
   #putCoordinator(host: string, c: Coordinator): Coordinator {
     this.coordinators[key(host, c.projectId)] = c;
     this.#coordinatorHosts[host] = true;
@@ -784,14 +810,17 @@ export class Fleet {
 
   async #loadHost(host: string) {
     if (this.models[host]) this.refreshModels(host).catch(() => {});
-    const [projects, agents, profiles, terminals, coordinators] = await Promise.all([
+    const [projects, agents, profiles, terminals, coordinators, fleetState] = await Promise.all([
       this.call('projects.list', undefined, host).catch(() => null),
       this.call('agents.list', undefined, host).catch(() => null),
       this.call('browser.profiles', undefined, host).catch(() => null),
       this.call('terminal.list', undefined, host).catch(() => null),
       // Daemons before coordinators answer with an error: their projects show none.
       this.call('coordinators.list', {}, host).catch(() => null),
+      this.call('fleet.get', undefined, host).catch(() => null),
     ]);
+    if (fleetState) this.fleets[host] = fleetState;
+    else delete this.fleets[host];
     this.#coordinatorHosts[host] = !!coordinators;
     this.#replace(this.coordinators, host, coordinators ?? [], (c) => c.projectId);
     if (projects) this.#replace(this.projects, host, projects, (p) => p.id);
@@ -826,6 +855,7 @@ export class Fleet {
 
   /** Drops data of hosts that are gone from the fleet. */
   #pruneHosts() {
+    for (const host of Object.keys(this.fleets)) if (!this.hosts[host]) delete this.fleets[host];
     for (const store of [this.projects, this.agents, this.profiles, this.requests, this.details, this.terminals, this.outbox, this.coordinators] as Record<string, unknown>[]) {
       for (const k of Object.keys(store)) if (!this.hosts[splitKey(k)[0]]) delete store[k];
     }
@@ -948,6 +978,9 @@ export class Fleet {
     });
     c.on('project.coordinator', (co, host) => {
       this.#putCoordinator(host, co);
+    });
+    c.on('fleet.updated', (s, host) => {
+      this.fleets[host] = s;
     });
     c.on('project.secrets', ({ projectId, secrets }, host) => {
       this.secrets[key(host, projectId)] = secrets;

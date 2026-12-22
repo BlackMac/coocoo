@@ -354,7 +354,9 @@ export interface AgentSummary {
   /** When the user pinned it to the top of the sidebar (Unix ms; `agents.pin`). */
   pinnedAt?: number;
   role?: AgentRole;
-  /** Agents of its host it handed work to (`coocoo_spawn`/`coocoo_send`) and is still owed a report by, in hand-out order. */
+  /** It is the Fleet Coordinator (`FleetRole`). */
+  fleet?: boolean;
+  /** Agents (also of linked hosts) it handed work to (`coocoo_spawn`/`coocoo_send`) and is still owed a report by, in hand-out order. */
   awaiting?: string[];
 }
 
@@ -480,11 +482,13 @@ export interface UiRequest {
 }
 
 export interface RequestRelay {
-  /** The agent that asked (same host). */
+  /** The agent that asked. */
   agentId: string;
   agentTitle: string;
   /** The request in that agent's chat. */
   requestId: string;
+  /** Its host, when it is another one than the chat's (Fleet Coordinator). */
+  hostId?: string;
   /** Context or a recommendation from the agent that passed it on. */
   note?: string;
 }
@@ -672,6 +676,34 @@ export interface Coordinator {
   nextRoundAt?: number;
   createdAt: number;
   updatedAt: number;
+}
+
+/** The Fleet Coordinator as a host knows it (`fleet.*`); every host follows one at most. */
+export interface FleetRole {
+  hostId: string;
+  hostName: string;
+  projectId: string;
+  projectName: string;
+  agentId: string;
+  /** When the user granted the role (Unix ms). */
+  since: number;
+}
+
+/** A linked host as the Fleet Coordinator's daemon sees it. */
+export interface FleetHost {
+  hostId: string;
+  name: string;
+  state: 'joined' | 'offline' | 'outdated' | 'conflict' | 'error';
+  /** With `conflict`: the one it follows. */
+  other?: FleetRole;
+  /** With `error`. */
+  error?: string;
+}
+
+export interface FleetState {
+  role?: FleetRole;
+  /** The linked hosts, on the Fleet Coordinator's own host. */
+  hosts?: FleetHost[];
 }
 
 /** What changing a project's folder did (`projects.setPath`). */
@@ -1561,6 +1593,13 @@ export interface Methods {
   'coordinators.run': [{ projectId: string }, Coordinator];
   'coordinators.rules': [{ projectId: string }, CoordinatorRules];
   'coordinators.rulesSave': [{ projectId: string; text: string }, CoordinatorRules];
+  /** The Fleet Coordinator this host follows. */
+  'fleet.get': [Empty | undefined, FleetState];
+  /** The user makes the project's coordinator the Fleet Coordinator or takes that away;
+   *  `conflict` while another one has the role. */
+  'fleet.set': [{ projectId: string; enabled: boolean }, FleetState];
+  /** This host stops following a Fleet Coordinator of another host (one that is gone). */
+  'fleet.release': [Empty | undefined, FleetState];
   /** Sorted by name; values are never returned. */
   'secrets.list': [{ projectId: string }, SecretInfo[]];
   /** Create or replace; replacing rewrites every listed file; `file` (relative to the project) is written too. */
@@ -1612,6 +1651,7 @@ export interface Events {
   'project.board': { projectId: string; board: Board };
   'project.schedules': { projectId: string; schedules: Schedule[] };
   'project.coordinator': Coordinator;
+  'fleet.updated': FleetState;
   'project.secrets': { projectId: string; secrets: SecretInfo[] };
   'agent.commands': { agentId: string; commands: SlashCommand[] };
   'browser.updated': BrowserProfileInfo;

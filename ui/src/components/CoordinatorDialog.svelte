@@ -4,6 +4,7 @@
   import { ui } from '../lib/ui.svelte';
   import type { CoordinatorRules, ModelInfo, ParamsOf } from '../lib/protocol';
   import Dialog from './Dialog.svelte';
+  import FleetSection from './FleetSection.svelte';
   import ModelPicker from './ModelPicker.svelte';
   import { browserZone } from './ScheduleDialog.svelte';
   import { Play } from '../lib/icons';
@@ -21,6 +22,8 @@
 
   // Opened from "Set up…" while off: on is what the user came for.
   let enabled = $state(true);
+  const wasFleet = untrack(() => !!agent?.fleet);
+  let isFleet = $state(wasFleet);
   let time = $state(seed.time);
   let maxAgents = $state(seed.maxAgents);
   let model = $state(seed.model);
@@ -81,6 +84,9 @@
       const params = changes();
       if (params) await fleet.setCoordinator(hostId, params);
       if (rules && rulesText !== rules.text) rules = await fleet.saveCoordinatorRules(hostId, projectId, rulesText);
+      // Last: granting it may move the round, and is refused while another one has the role.
+      const fleetOn = isFleet && enabled;
+      if (fleetOn !== wasFleet && (enabled || !wasOn)) await fleet.setFleetRole(hostId, projectId, fleetOn);
       ui.submitDialog();
     } catch (err) {
       ui.error('Could not save the coordinator', err);
@@ -116,6 +122,8 @@
       <input type="checkbox" bind:checked={enabled} />
       <span>On for this project</span>
     </label>
+
+    <FleetSection {hostId} {projectId} available={enabled} bind:on={isFleet} />
 
     <div class="row2">
       <label class="field">

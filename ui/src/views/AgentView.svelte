@@ -153,6 +153,15 @@
         <StatusDot state={st} agent={a} />
         <h1><InlineEdit value={a.title} label="Agent title" onsave={(title) => renameAgent(a, title)} /></h1>
         <span class="state" data-state={st}>{STATE_LABEL[st]}</span>
+        {#if a.fleet && a.projectId}
+          {@const two = fleet.fleetRoles.length > 1}
+          <button
+            class="chip fleet"
+            class:two
+            title={two ? 'There are two Fleet Coordinators: switch one off' : 'Leads the coordinators of all projects on this and the linked hosts · settings'}
+            onclick={() => (ui.dialog = { kind: 'coordinator', hostId: host, projectId: a.projectId! })}>Fleet Coordinator</button
+          >
+        {/if}
         {#if delegated}<DelegationChip d={delegated} onclick={() => ui.showPanel('subagents', by)} />{/if}
         {#if git}<GitChip agent={a} {git} oncleanup={() => deleteAgent(a, true, true)} />{/if}
         <span class="meta num">
@@ -232,6 +241,18 @@
 {/if}
 
 <style>
+  .chip.fleet {
+    flex: none;
+    border-color: color-mix(in srgb, var(--violet) 35%, transparent);
+    background: var(--violet-soft);
+    color: var(--violet);
+    cursor: pointer;
+  }
+  .chip.fleet.two {
+    border-color: color-mix(in srgb, var(--amber) 35%, transparent);
+    background: var(--amber-soft);
+    color: var(--amber);
+  }
   .agent {
     flex: 1;
     min-height: 0;

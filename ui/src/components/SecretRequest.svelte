@@ -39,7 +39,7 @@
   }
 </script>
 
-<div class="title"><code class="name">{p.name}</code> <span class="muted">for project</span> <strong>{p.projectName}</strong></div>
+<div class="title"><code class="name">{p.name}</code> <span class="muted">for project</span> <strong>{p.projectName}</strong>{#if request.relay?.hostId}<span class="muted">kept on {fleet.host(request.relay.hostId)?.name ?? request.relay.hostId} only</span>{/if}</div>
 <blockquote class="why">{p.description}</blockquote>
 <ul class="targets">
   <li><Check size={12} /><span>Environment variable <code>${p.name}</code> for all agents of this project</span></li>

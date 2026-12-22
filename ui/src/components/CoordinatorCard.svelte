@@ -82,7 +82,7 @@
       <div class="ico"><Network size={16} /></div>
       <div class="grow">
         <div class="row head">
-          <span class="name">Coordinator</span>
+          <span class="name">{agent?.fleet ? 'Fleet Coordinator' : 'Coordinator'}</span>
           {#if st}<span class="pill" data-state={st}>{STATE_LABEL[st]}</span>{/if}
           {#if delegated}<DelegationChip d={delegated} />{/if}
           <span class="faint ellipsis" class:bad={c.lastRound?.outcome === 'failed'} title={rounds}>{rounds}</span>

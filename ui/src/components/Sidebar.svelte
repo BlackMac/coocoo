@@ -54,7 +54,7 @@
   const isCoordinator = (a: AgentSummary) => a.role === 'coordinator' && !!projectOf(a);
   const isPinned = (a: AgentSummary) => !!a.pinnedAt && !isCoordinator(a);
 
-  /** Every coordinator of the fleet, by project name; they leave Pinned and their project's list.
+  /** Every coordinator of the fleet, the Fleet Coordinator first, then by project name; they leave Pinned and their project's list.
    *  Read from `fleet.agents`: `agentList` follows the host filter, this section does not. */
   const coordinators = $derived(
     Object.values(fleet.agents)
@@ -63,7 +63,7 @@
         const p = projectOf(a)!;
         return { a, p, name: p.persona?.name ?? p.name, host: fleet.hosts[a.hostId]?.name ?? a.hostId };
       })
-      .sort((x, y) => x.name.localeCompare(y.name) || x.host.localeCompare(y.host)),
+      .sort((x, y) => Number(!!y.a.fleet) - Number(!!x.a.fleet) || x.name.localeCompare(y.name) || x.host.localeCompare(y.host)),
   );
 
   /** Pinned agents, oldest pin first; they leave their project's list. */
@@ -148,9 +148,12 @@
 <!-- A coordinator is named by its project (its host small beside it): they are all titled alike. -->
 {#snippet coordinatorRow(a: AgentSummary, p: Project, name: string, host: string)}
   <div class="row agent coordinator" class:active={activeAgent === key(a.hostId, a.id)} style:--depth={0}>
-    <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={`Coordinator of ${name} · ${host}`}>
+    <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={a.fleet ? `Fleet Coordinator · ${name} · ${host}` : `Coordinator of ${name} · ${host}`}>
       <span class="cicon">{@render projectIcon(p)}</span>
       <span class="cname ellipsis" class:unread={a.unread}>{name}</span>
+      {#if a.fleet}
+        <span class="fleet" class:two={fleet.fleetRoles.length > 1} title={fleet.fleetRoles.length > 1 ? 'There are two Fleet Coordinators: switch one off in its Config' : undefined}>Fleet</span>
+      {/if}
       <span class="chost ellipsis">{host}</span>
       <span class="fill"></span>
       <StatusDot state={agentState(a)} size={7} agent={a} />
@@ -579,6 +582,20 @@
     margin-left: -3px;
     color: var(--text-3);
     font-size: var(--fs-xs);
+  }
+  .fleet {
+    flex: none;
+    padding: 0 6px;
+    border-radius: 99px;
+    background: var(--violet-soft);
+    color: var(--violet);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    line-height: 16px;
+  }
+  .fleet.two {
+    background: var(--amber-soft);
+    color: var(--amber);
   }
   .coordinator .fill {
     flex: 1 0 0;

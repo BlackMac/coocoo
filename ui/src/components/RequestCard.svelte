@@ -86,7 +86,7 @@
   </div>
   {#if request.relay}
     <div class="relay">
-      Passed on from <a href={href({ name: 'agent', host, id: request.relay.agentId })}>{request.relay.agentTitle}</a>; your answer goes to it.
+      Passed on from <a href={href({ name: 'agent', host: request.relay.hostId ?? host, id: request.relay.agentId })}>{request.relay.agentTitle}</a>{request.relay.hostId ? ` on ${fleet.host(request.relay.hostId)?.name ?? request.relay.hostId}` : ''}; your answer goes to it.
     </div>
     {#if request.relay.note}<blockquote class="note">{request.relay.note}</blockquote>{/if}
   {/if}
