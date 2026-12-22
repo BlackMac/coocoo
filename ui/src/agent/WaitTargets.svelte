@@ -8,10 +8,14 @@
   import { onlyServices, targetLabel } from '../lib/wait';
 
   // Below a running wait: each thing it waits for with how long that runs already and its last
-  // sign of life, and the agent's own reason. A single target is named in the row above.
-  let { wait, host, reason }: { wait: ToolWait; host: string | undefined; reason?: string } = $props();
+  // sign of life. Without a reason a single target is named in the row above.
+  let { wait, host }: { wait: ToolWait; host: string | undefined } = $props();
 
   const targets = $derived(wait.targets ?? []);
+  const named = $derived(!!wait.reason || targets.length > 1);
+
+  /** Names alone do not say what they are. */
+  const KIND: Partial<Record<WaitTarget['kind'], string>> = { agent: 'agent ', subagent: 'subagent ', reply: 'reply from ' };
 
   function facts(t: WaitTarget): string[] {
     const out: string[] = [];
@@ -33,13 +37,13 @@
   }
 </script>
 
-{#if targets.length || reason}
+{#if targets.length}
   <div class="targets">
     {#each targets as t (`${t.kind}:${t.host ?? ''}:${t.id}`)}
       {@const f = facts(t)}
-      {#if targets.length > 1 || f.length}
+      {#if named || f.length}
         <div class="t">
-          {#if targets.length > 1}<span class="label ellipsis" class:mono={t.kind === 'command'} title={t.command ?? t.label}>{targetLabel(t, (x) => fleet.awaited(host, x))}</span>{/if}
+          {#if named}<span class="label ellipsis" class:mono={t.kind === 'command' && !t.title} title={t.command ?? t.label}>{KIND[t.kind] ?? ''}{targetLabel(t, (x) => fleet.awaited(host, x))}</span>{/if}
           <span class="facts num">
             {f.join(' · ')}{#if t.kind === 'agent' && fleet.awaited(host, t)}{f.length ? ' · ' : ''}<a href={href({ name: 'agent', host: t.host ?? host ?? '', id: t.id })}>open</a>{/if}
           </span>
@@ -47,7 +51,6 @@
       {/if}
     {/each}
     {#if onlyServices(wait)}<div class="warn">Services normally run until someone stops them, so this wait may never end by itself. Stop the agent's turn if nothing else is due.</div>{/if}
-    {#if reason}<div class="reason">Reason given: {reason}</div>{/if}
   </div>
 {/if}
 
@@ -72,8 +75,7 @@
   .warn {
     color: var(--amber);
   }
-  .facts,
-  .reason {
+  .facts {
     overflow-wrap: anywhere;
   }
 </style>

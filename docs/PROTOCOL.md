@@ -729,17 +729,25 @@ agents stay in the statistics.
 
 ## What an agent waits for
 
-A tool item of omp's `wait` or of `coocoo_wait` carries `tool.wait` = `{ since, targets? }`, and
-while the call runs `AgentSummary.wait` has the same in short (no `command`, `lastOutputAt`,
-`activity`; labels ≤ 160 bytes; several calls at once are merged). The agent's status stays
+A tool item of omp's `wait` or of `coocoo_wait` carries `tool.wait` = `{ reason?, since, targets? }`,
+and while the call runs `AgentSummary.wait` has the same in short (no `command`, `lastOutputAt`,
+`activity`; labels ≤ 160 bytes; several calls at once are merged, their reasons joined with ` · `). The agent's status stays
 `running`: `waiting` means blocked on the user.
 
+- `reason` (one line, ≤ 240 bytes) says why, in the agent's words; clients show it first and the
+  targets below. Both calls require it and are refused without one: `coocoo_wait` by the daemon,
+  omp's `wait` by an omp extension the daemon loads into every agent (`--extension
+  <agent dir>/wait-reason.js`), which puts the parameter in front of omp's own tool. When an omp
+  does not take the extension, the agent starts and waits without it, and `reason` is the call's
+  intent if it has one. It is also unset for agents whose process started before the update, and
+  for older sessions; then clients show the targets.
 - `since` (Unix ms) is the start of the call, or of the first one when the agent waits for the
   same thing several times in a row (at most a minute apart). Clients tick from it; no events are
   sent for the time. A finished wait took `ts + durationMs - since`.
 - `targets` lists what is awaited: `kind` (`command`, `service`, `subagent`, `agent`, `reply`,
   `job`), `id`, `label`, and where known `host` (`agent` on another host), `command` (whole, when
-  the label is cut short), `startedAt`, `lastOutputAt` (last output, for a subagent its last
+  the label is cut short), `title` (what a command is about: the intent
+  of the call that started it, or omp's name for the job; better than the raw `label`), `startedAt`, `lastOutputAt` (last output, for a subagent its last
   progress), `activity` (subagent). Jobs that finished are left out while the call runs; a
   finished call lists what it was for. Without `targets` it is not known. With services only,
   nothing may come of the wait: they run until stopped.
@@ -750,7 +758,7 @@ while the call runs `AgentSummary.wait` has the same in short (no `command`, `la
   background; for ones the agent started with `&` omp reports no output while waiting.
 - `coocoo_wait` names the agent by its title; for one on another `host` the label is its id and
   clients use the title they know.
-- Labels are redacted like all tool output. Older daemons send neither field.
+- Reasons and labels are redacted like all tool output. Older daemons send neither field.
 
 ## Events
 

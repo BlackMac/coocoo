@@ -1,6 +1,6 @@
 //! What a running `wait` (omp) or `coocoo_wait` (Coocoo) waits for, and since when.
 //!
-//! `wait` takes no arguments, but omp sends a `tool_execution_update` with the running jobs as
+//! Why, the agent says itself: both take a `reason` (omp's `wait` through [`EXTENSION`]). omp sends a `tool_execution_update` with the running jobs as
 //! soon as it blocks, and again when one of them changes. Services and replies owed by other
 //! agents are not in there: they are followed here from the calls that started or sent them.
 //! What is not known stays unknown (no targets) rather than guessed.
@@ -20,6 +20,10 @@ const GAP_MS: i64 = 60_000;
 /// Jobs whose full command is kept, oldest dropped first.
 const MAX_COMMANDS: usize = 64;
 const MAX_WAITED: usize = 256;
+/// omp extension that gives `wait` its required `reason`.
+pub(crate) const EXTENSION: &str = include_str!("wait_reason.js");
+/// Longest reason shown, in bytes; the call's arguments have the whole one.
+const MAX_REASON: usize = 240;
 /// Longest label in the agent's summary, in bytes; the timeline item has the whole one.
 const SUMMARY_LABEL: usize = 160;
 
@@ -31,14 +35,23 @@ struct Widget {
     output_at: Option<i64>,
 }
 
+/// The call that started a background job.
+#[derive(Clone)]
+struct JobCommand {
+    job: String,
+    /// Whole: omp's labels are cut short.
+    command: Option<String>,
+    intent: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct WaitTracker {
     /// Services the agent started that still run.
     services: BTreeMap<String, WaitTarget>,
     /// Agents it messaged in this run that have not written back.
     replies: BTreeSet<String>,
-    /// Background job id → the whole command that started it (omp's labels are cut short).
-    commands: Vec<(String, String)>,
+    /// The background jobs' commands, oldest first.
+    commands: Vec<JobCommand>,
     widgets: HashMap<String, Widget>,
     /// Target → when the agent first waited for it, and until when it did so last.
     waited: HashMap<String, (i64, i64)>,
@@ -50,6 +63,12 @@ fn key(target: &WaitTarget) -> String {
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// The `reason` of a call that waits, else the intent omp's own `wait` may carry.
+pub(crate) fn wait_reason(args: Option<&Value>, intent: Option<&str>) -> Option<String> {
+    let reason = args.and_then(|args| text(args, "reason")).or(intent)?;
+    Some(preview(reason, MAX_REASON)).filter(|reason| !reason.is_empty())
 }
 
 impl WaitTracker {
@@ -76,7 +95,7 @@ impl WaitTracker {
         } else {
             self.since(&targets, ts, ts)
         };
-        Some(ToolWait { since, targets })
+        Some(ToolWait { reason: None, since, targets })
     }
 
     /// An update of a `wait` that started at `ts`: only what still runs is awaited.
@@ -147,11 +166,15 @@ impl WaitTracker {
         // A subagent given more work runs as a new job (`Helper-2`) of the same agent.
         let name = if kind == WaitKind::Subagent { text(job, "agentUrlId").unwrap_or(id) } else { id };
         let mut target = WaitTarget::new(kind, name.to_owned(), text(job, "label").unwrap_or(name).to_owned());
+        let started_by = self.commands.iter().rev().find(|c| c.job == id);
         // `…` marks the cut, also for the redaction of a secret that was cut in half.
         if let Some(head) = target.label.strip_suffix("...") {
             target.label = format!("{head}…");
-            target.command = self.commands.iter().rev().find(|(job, _)| job == id).map(|(_, command)| command.clone());
+            target.command = started_by.and_then(|c| c.command.clone());
         }
+        // omp has a small model name jobs whose output it follows (`live`).
+        let named = || job.get("widget").filter(|w| kind == WaitKind::Command && text(w, "state") == Some("live")).and_then(|w| text(w, "title"));
+        target.title = started_by.and_then(|c| c.intent.clone()).or_else(|| named().map(str::to_owned));
         target.started_at = job.get("startedAtMs").and_then(Value::as_i64);
         if kind != WaitKind::Subagent {
             target.last_output_at = self.output_at(id, job);
@@ -176,7 +199,7 @@ impl WaitTracker {
 
     /// A tool call that started at `ts` returned `result`: note the jobs and services it left
     /// running, and the messages it sent. `args` is its whole or truncated JSON.
-    pub fn note_result(&mut self, name: &str, args: &str, result: &Value, ts: i64) {
+    pub fn note_result(&mut self, name: &str, args: &str, intent: Option<&str>, result: &Value, ts: i64) {
         let Some(details) = result.get("details") else { return };
         if name == "bash" {
             let command = || {
@@ -187,10 +210,9 @@ impl WaitTracker {
             let async_job = details.get("async").and_then(|a| text(a, "jobId"));
             let children = details.get("backgroundJobs").and_then(Value::as_array).into_iter().flatten().filter_map(|j| text(j, "id"));
             let ids: Vec<&str> = async_job.into_iter().chain(children).collect();
-            if !ids.is_empty()
-                && let Some(command) = command()
-            {
-                self.commands.extend(ids.into_iter().map(|id| (id.to_owned(), command.clone())));
+            if !ids.is_empty() {
+                let (command, intent) = (command(), intent.map(str::to_owned));
+                self.commands.extend(ids.into_iter().map(|id| JobCommand { job: id.to_owned(), command: command.clone(), intent: intent.clone() }));
                 let excess = self.commands.len().saturating_sub(MAX_COMMANDS);
                 self.commands.drain(..excess);
             }
@@ -283,9 +305,14 @@ pub(crate) fn brief(item: &TimelineItem) -> Option<ToolWait> {
     let targets = wait
         .targets
         .iter()
-        .map(|t| WaitTarget { host: t.host.clone(), started_at: t.started_at, ..WaitTarget::new(t.kind, truncate(&t.id, SUMMARY_LABEL), preview(&t.label, SUMMARY_LABEL)) })
+        .map(|t| WaitTarget {
+            host: t.host.clone(),
+            title: t.title.as_deref().map(|title| preview(title, SUMMARY_LABEL)),
+            started_at: t.started_at,
+            ..WaitTarget::new(t.kind, truncate(&t.id, SUMMARY_LABEL), preview(&t.label, SUMMARY_LABEL))
+        })
         .collect();
-    Some(ToolWait { since: wait.since, targets })
+    Some(ToolWait { reason: wait.reason.clone(), since: wait.since, targets })
 }
 
 #[cfg(test)]
@@ -327,6 +354,55 @@ mod tests {
         // Unknown ones follow each other just the same.
         assert_eq!(wait(&mut tracker, &[], 1_000_000, 1_005_000), 1_000_000);
         assert_eq!(wait(&mut tracker, &[], 1_006_000, 1_007_000), 1_000_000);
+    }
+
+    #[test]
+    fn the_time_goes_on_when_the_reason_is_worded_anew() {
+        let mut tracker = WaitTracker::default();
+        let mut waits = [("test run", 1_000), ("the tests, then the merge", 8_000)].map(|(reason, from)| {
+            let args = json!({ "reason": reason });
+            let mut wait = tracker.started(WAIT, Some(&args), from).unwrap();
+            wait.reason = wait_reason(Some(&args), None);
+            tracker.updated(&mut wait, &update(json!([job("a")])), from);
+            tracker.ended(&mut wait, None, from, from + 5_000);
+            wait
+        });
+        assert_eq!(waits.each_ref().map(|w| w.since), [1_000, 1_000]);
+        assert_eq!(waits.each_mut().map(|w| w.reason.take().unwrap()), ["test run", "the tests, then the merge"]);
+        let mut agent = |reason: &str, from| {
+            let args = json!({ "agentId": "x", "reason": reason });
+            let mut wait = tracker.started(COOCOO_WAIT, Some(&args), from).unwrap();
+            tracker.ended(&mut wait, None, from, from + 5_000);
+            wait.since
+        };
+        assert_eq!((agent("its report", 20_000), agent("the report of x", 27_000)), (20_000, 20_000));
+    }
+
+    #[test]
+    fn a_reason_is_one_short_line_or_none() {
+        let reason = |value: &str| wait_reason(Some(&json!({ "reason": value })), None);
+        assert_eq!(reason("  Testlauf,\n danach Merge ").as_deref(), Some("Testlauf, danach Merge"));
+        assert_eq!(reason(" \n "), None);
+        assert!(reason(&"ä".repeat(500)).unwrap().len() <= MAX_REASON + '…'.len_utf8());
+        assert_eq!(wait_reason(Some(&json!({})), Some("Waiting for release run")).as_deref(), Some("Waiting for release run"));
+        assert_eq!(wait_reason(None, None), None);
+    }
+
+    #[test]
+    fn a_command_is_called_what_it_is_about_when_that_is_known() {
+        let mut tracker = WaitTracker::default();
+        let started = json!({ "details": { "async": { "jobId": "a" } } });
+        tracker.note_result("bash", r#"{"command":"python3 x.py"}"#, Some("Checking links"), &started, 0);
+        let mut b = job("b");
+        b["widget"] = json!({ "title": "b", "state": "authoring", "updatedAt": 1 });
+        let mut wait = tracker.started(WAIT, None, 0).unwrap();
+        let mut titles = |b: &Value| {
+            tracker.updated(&mut wait, &update(json!([job("a"), b])), 0);
+            wait.targets.iter().map(|t| t.title.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(titles(&b), [Some("Checking links".into()), None]);
+        b["widget"] = json!({ "title": "countdown · progress", "state": "live", "updatedAt": 2 });
+        assert_eq!(titles(&b), [Some("Checking links".into()), Some("countdown · progress".into())]);
     }
 
     #[test]

@@ -486,6 +486,7 @@ impl State {
         self.summary.subagents = self.subagents.len() as u32;
         self.summary.todos = todo_summary(&self.todos);
         self.summary.wait = self.waits.values().map(|w| w.since).min().map(|since| ToolWait {
+            reason: self.waits.values().filter_map(|w| w.reason.clone()).reduce(|all, reason| format!("{all} · {reason}")),
             since,
             targets: self.waits.values().flat_map(|w| w.targets.iter().cloned()).collect(),
         });
@@ -980,11 +981,11 @@ pub(crate) mod tests {
         let mut st = State::new(summary(AgentStatus::Idle), Life::Live);
         st.begin_prompt();
         let target = |id: &str| WaitTarget::new(WaitKind::Command, id.into(), id.into());
-        let wait = |since, id: &str| Some(ToolWait { since, targets: vec![target(id)] });
+        let wait = |since, id: &str| Some(ToolWait { reason: Some(format!("why {id}")), since, targets: vec![target(id)] });
         assert!(st.set_wait("1", wait(20, "a")));
         assert!(!st.set_wait("1", wait(20, "a")), "unchanged");
         assert!(st.set_wait("2", wait(10, "b")));
-        assert_eq!(st.summary.wait, Some(ToolWait { since: 10, targets: vec![target("a"), target("b")] }));
+        assert_eq!(st.summary.wait, Some(ToolWait { reason: Some("why a · why b".into()), since: 10, targets: vec![target("a"), target("b")] }));
         assert_eq!(st.summary.status, AgentStatus::Running, "not waiting for the user");
         assert!(st.set_wait("1", None));
         assert_eq!(st.summary.wait, wait(10, "b"));

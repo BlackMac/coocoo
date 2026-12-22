@@ -39,7 +39,8 @@
   const Icon = $derived(ICONS[tool.name] ?? Wrench);
 
   const running = $derived(tool.status === 'running');
-  const wait = $derived(tool.wait);
+  // Older daemons leave the reason in the intent.
+  const wait = $derived(tool.wait && { ...tool.wait, reason: tool.wait.reason ?? tool.intent });
   /** The whole wait, counted from the first of several calls in a row for the same thing. */
   const waited = $derived(wait && !running ? Math.max(0, item.ts + (tool.durationMs ?? 0) - wait.since) : undefined);
 
@@ -58,7 +59,7 @@
     if (tool.intent) return tool.intent;
     try {
       const a = JSON.parse(tool.args);
-      return String(a.path ?? a.command ?? a.pattern ?? a.url ?? a.query ?? a.description ?? '');
+      return String(a.path ?? a.command ?? a.pattern ?? a.url ?? a.query ?? a.description ?? a.reason ?? '');
     } catch {
       return '';
     }
@@ -80,7 +81,7 @@
     </span>
     <span class="chev"><ChevronRight size={12} /></span>
   </button>
-  {#if wait && running}<WaitTargets {wait} {host} reason={tool.intent} />{/if}
+  {#if wait && running}<WaitTargets {wait} {host} />{/if}
   {#if onimage && item.images?.length}
     {@const n = item.images.length}
     <button class="shots" onclick={() => onimage(item.images![0].name)} title="Show in the Images tab">

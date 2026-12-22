@@ -5,15 +5,16 @@
   import { clock } from '../lib/format';
   import { describeWait } from '../lib/wait';
 
-  // "Waiting for `cargo test` 2:14" on one line. Too little room shortens what it waits for,
-  // never the time. `total`: the wait is over and took this long (ms).
+  // "Waiting: test run, then the merge 2:14" or, without a reason, "Waiting for `cargo test` 2:14"
+  // on one line. Too little room shortens the words, never the time or that only services are left. `total`: the wait is over and took this long (ms).
   let { wait, host, total }: { wait: ToolWait; host: string | undefined; total?: number } = $props();
 
   const d = $derived(describeWait(wait, (t) => fleet.awaited(host, t), total != null));
 </script>
 
 <span class="wt">
-  <span class="ellipsis">{d.lead}{#if d.what}{' '}<span class:mono={d.code} class:what={d.code}>{d.what}</span>{/if}{#if d.note}{' '}{d.note}{/if}</span>
+  <span class="ellipsis">{d.lead}{#if d.what}{' '}<span class:mono={d.code} class:what={d.code}>{d.what}</span>{/if}{#if d.note && !d.keep}{' '}{d.note}{/if}</span>
+  {#if d.note && d.keep}<span class="note">{d.note}</span>{/if}
   <span class="time num">{clock(total ?? seconds.value - wait.since)}</span>
 </span>
 
@@ -26,6 +27,10 @@
   }
   .what {
     font-size: 0.94em;
+  }
+  .note {
+    flex: none;
+    color: var(--amber);
   }
   .time {
     flex: none;

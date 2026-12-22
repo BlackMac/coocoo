@@ -408,6 +408,8 @@ export interface ToolCall {
 
 /** Unlike the status `waiting`, nobody has to do anything. */
 export interface ToolWait {
+  /** Why, in the agent's own words; unset from older daemons and sessions. */
+  reason?: string;
   /** Start of the call, or of the first one when the agent waits for the same thing repeatedly. */
   since: number;
   /** Unset when it is not known. */
@@ -422,6 +424,8 @@ export interface WaitTarget {
   /** `agent`: its host when that is another one. */
   host?: string;
   label: string;
+  /** What a job is about in plain words, where known: better than `label`. */
+  title?: string;
   /** The whole command when `label` is cut short. */
   command?: string;
   startedAt?: number;

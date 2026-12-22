@@ -19,6 +19,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::Agents;
 use crate::coordinator::Manages;
 
+const REASON_MISSING: &str = "Not waiting: `reason` is required. Coocoo shows it to the user while you wait: say in a few words of the user's language which result you wait for and what it is for, not the agent's id. Call coocoo_wait again with it.";
 /// Upper bound for `coocoo_wait.timeoutSec`.
 const MAX_WAIT_SECS: u64 = 3600;
 /// Re-check interval while waiting (covers peers whose events are not relayed to this host).
@@ -660,6 +661,9 @@ impl ToolEnv {
         let id = required(&args, "agentId")?;
         if host.is_none() && id == self.agent_id {
             return Err(err("an agent cannot wait for itself"));
+        }
+        if str_arg(&args, "reason").is_none() {
+            return Err(err(REASON_MISSING));
         }
         let timeout = args.get("timeoutSec").and_then(Value::as_u64).unwrap_or(600).clamp(1, MAX_WAIT_SECS);
         let deadline = Instant::now() + Duration::from_secs(timeout);
@@ -1438,9 +1442,10 @@ pub(crate) fn host_tools(
                 "properties": {
                     "agentId": { "type": "string" },
                     "host": { "type": "string", "description": HOST_PROP },
+                    "reason": { "type": "string", "description": "A few words for the user: which result you wait for, and what for. Shown after \"Waiting:\", so do not repeat that." },
                     "timeoutSec": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "description": "Default 600." }
                 },
-                "required": ["agentId"],
+                "required": ["agentId", "reason"],
                 "additionalProperties": false
             }),
             |env, args, ctx| env.wait(args, ctx),
@@ -1882,7 +1887,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
 /// written before the work starts.
 pub(crate) const SYSTEM_APPENDIX: &str = "You run inside Coocoo, which shows this session to the user as a chat. \
 Whenever you start on a new task (a new request from the user or a Kanban card), call `coocoo_task_summary` first with one or two sentences describing it; Coocoo pins them at the top of the chat. \
-Before you wait for something, tell the user in a few words what for; do not call `wait` when only services that run until stopped are left. \
+The `reason` of `wait` and `coocoo_wait` is what the user sees while you wait: name the result and its purpose in the user's language (\"test run, then the merge\"), not a command or an id. Do not call `wait` when only services that run until stopped are left. \
 When you need a secret (API key, token, password, private key), never ask for it in the chat or with `ask`: call `coocoo_secret_request`, which hands it to you as an env var without showing you the value. \
 Never print, echo, log or re-encode (base64, hex, substrings) a secret's value, also not from env vars or .env files. \
 A later task in this chat may start in a fresh session that does not see this conversation: when you learn something about the project that later work needs (how to build, test and deploy it, conventions, what the user prefers), add it in a few words to `AGENTS.md` in the project root, which every session reads, and keep that file short.";

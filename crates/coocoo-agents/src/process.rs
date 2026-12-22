@@ -216,6 +216,23 @@ fn stderr_tail(dir: &Path) -> Option<String> {
     (!tail.is_empty()).then(|| preview(&tail, 600))
 }
 
+/// Write the extension that has the agent say why it waits. Without it agents work just as well,
+/// so nothing about it stops one from starting.
+fn wait_extension(spec: &SpawnSpec) -> Option<PathBuf> {
+    // omp refuses to combine it with other kinds of extension flags.
+    if spec.extra_args.iter().any(|arg| arg.starts_with("--trusted-extension")) {
+        return None;
+    }
+    let path = spec.dir.join("wait-reason.js");
+    match std::fs::write(&path, crate::wait::EXTENSION) {
+        Ok(()) => Some(path),
+        Err(err) => {
+            tracing::warn!(agent = %spec.agent_id, %err, "cannot write {}", path.display());
+            None
+        }
+    }
+}
+
 fn spawn_omp(spec: SpawnSpec) -> Result<Spawned, String> {
     if !Path::new(&spec.cwd).is_dir() {
         return Err(format!("the agent's directory {} no longer exists", spec.cwd));
@@ -230,52 +247,33 @@ fn spawn_omp(spec: SpawnSpec) -> Result<Spawned, String> {
         yaml.push_str("secrets:\n  enabled: true\n");
     }
     std::fs::write(&overlay, yaml).map_err(|e| format!("cannot write {}: {e}", overlay.display()))?;
-    let stderr = std::fs::File::create(spec.dir.join(STDERR_LOG)).map_err(|e| format!("cannot create stderr log: {e}"))?;
 
     let stamp = OmpStamp::of(&spec.omp);
-    let mut process = Process::new(&spec.omp);
-    // `rpc-ui` (same wire protocol as `rpc`) additionally enables the tool UI context, so the
-    // `ask` tool and tool dialogs reach the user as `extension_ui_request`s.
-    process
-        .args(["--mode", "rpc-ui", "--allow-home", "--cwd"])
-        .arg(&spec.cwd)
-        .arg("--config")
-        .arg(&overlay)
-        .arg("--append-system-prompt")
-        .arg(&spec.appendix)
-        .current_dir(&spec.cwd)
-        .env("COOCOO_AGENT_ID", &spec.agent_id)
-        .env("COOCOO_HOST_ID", &spec.host_id)
-        .stderr(stderr);
-    for (name, value) in &spec.env {
-        process.env(name, value);
-    }
     let mut lost_session = None;
-    if let Some(session) = spec.resume {
-        if Path::new(&session).is_file() {
-            process.arg("--resume").arg(&session);
-        } else {
-            lost_session = Some(session);
+    let resume = spec.resume.as_ref().filter(|session| {
+        let there = Path::new(session).is_file();
+        if !there {
+            lost_session = Some((*session).clone());
         }
-    }
-    if let Some(model) = &spec.model {
-        process.arg("--model").arg(model);
-    }
-    if let Some(thinking) = &spec.thinking {
-        process.arg("--thinking").arg(thinking);
-    }
-    process.args(&spec.extra_args);
+        there
+    });
     // Its own cgroup: under memory pressure oomd kills this agent and what it started, not the
     // daemon with every other agent.
     let cgroup = coocoo_proto::cgroup::leaf(&format!("agent-{}", spec.agent_id));
-    #[cfg(unix)]
-    if let Some(leaf) = &cgroup {
-        // SAFETY: the hook only makes async-signal-safe syscalls.
-        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut process, leaf.joiner()) };
+    let extension = wait_extension(&spec);
+    let mut spawned = start_omp(&spec, &overlay, extension.as_deref(), resume, cgroup.as_ref())?;
+    // An omp that ends at once may not know the flag (any more).
+    if extension.is_some()
+        && let Err(omp_rpc::Error::Closed | omp_rpc::Error::Io(_)) = &spawned
+        && !matches!(&spawned, Err(omp_rpc::Error::Io(io)) if io.kind() == std::io::ErrorKind::NotFound)
+    {
+        let detail = stderr_tail(&spec.dir).unwrap_or_default();
+        spawned = start_omp(&spec, &overlay, None, resume, cgroup.as_ref())?;
+        if spawned.is_ok() {
+            tracing::warn!(agent = %spec.agent_id, "omp starts only without Coocoo's extension, so `wait` has no reason: {detail}");
+        }
     }
-
-    let options = ClientOptions { tools: spec.tools, skip_frame: Some(unread_frame), ..ClientOptions::default() };
-    let (client, events) = Client::spawn(process, options).map_err(|err| {
+    let (client, events) = spawned.map_err(|err| {
         let detail = stderr_tail(&spec.dir).map(|t| format!(" ({t})")).unwrap_or_default();
         match err {
             omp_rpc::Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
@@ -299,6 +297,55 @@ fn spawn_omp(spec: SpawnSpec) -> Result<Spawned, String> {
     }
     let state = client.call(&GetStateCommand {}).map_err(|e| tracing::debug!(%e, "get_state failed")).ok();
     Ok(Spawned { client, stamp, events, state, lost_session, cgroup })
+}
+
+/// Start the process and wait until it is ready.
+fn start_omp(
+    spec: &SpawnSpec,
+    overlay: &Path,
+    extension: Option<&Path>,
+    resume: Option<&String>,
+    cgroup: Option<&Leaf>,
+) -> Result<Result<(Client, Receiver<Event>), omp_rpc::Error>, String> {
+    let stderr = std::fs::File::create(spec.dir.join(STDERR_LOG)).map_err(|e| format!("cannot create stderr log: {e}"))?;
+    let mut process = Process::new(&spec.omp);
+    // `rpc-ui` (same wire protocol as `rpc`) additionally enables the tool UI context, so the
+    // `ask` tool and tool dialogs reach the user as `extension_ui_request`s.
+    process
+        .args(["--mode", "rpc-ui", "--allow-home", "--cwd"])
+        .arg(&spec.cwd)
+        .arg("--config")
+        .arg(overlay)
+        .arg("--append-system-prompt")
+        .arg(&spec.appendix)
+        .current_dir(&spec.cwd)
+        .env("COOCOO_AGENT_ID", &spec.agent_id)
+        .env("COOCOO_HOST_ID", &spec.host_id)
+        .stderr(stderr);
+    for (name, value) in &spec.env {
+        process.env(name, value);
+    }
+    if let Some(extension) = extension {
+        process.arg("--extension").arg(extension);
+    }
+    if let Some(session) = resume {
+        process.arg("--resume").arg(session);
+    }
+    if let Some(model) = &spec.model {
+        process.arg("--model").arg(model);
+    }
+    if let Some(thinking) = &spec.thinking {
+        process.arg("--thinking").arg(thinking);
+    }
+    process.args(&spec.extra_args);
+    #[cfg(unix)]
+    if let Some(leaf) = cgroup {
+        // SAFETY: the hook only makes async-signal-safe syscalls.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut process, leaf.joiner()) };
+    }
+
+    let options = ClientOptions { tools: spec.tools.clone(), skip_frame: Some(unread_frame), ..ClientOptions::default() };
+    Ok(Client::spawn(process, options))
 }
 
 /// Fold `get_state` into the agent state. Returns the previous and the new model when it changed.
@@ -1117,7 +1164,52 @@ impl Sink for LiveSink<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::unread_frame;
+    use super::*;
+
+    /// An omp that ends at once when it is given an extension, and otherwise answers everything.
+    #[cfg(unix)]
+    #[test]
+    fn an_omp_that_refuses_the_extension_starts_without_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("coocoo-spawn-{}", coocoo_proto::util::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let omp = root.join("omp");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{}"
+case "$*" in *--extension*) echo "unknown flag: --extension" >&2; exit 2;; esac
+echo '{{"type":"ready"}}'
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  echo '{{"type":"response","command":"x","success":true,"id":"'"$id"'"}}'
+done
+"#,
+            root.join("starts").display()
+        );
+        std::fs::write(&omp, script).unwrap();
+        std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = SpawnSpec {
+            omp,
+            dir: root.join("agent"),
+            cwd: root.to_string_lossy().into_owned(),
+            resume: None,
+            model: None,
+            thinking: None,
+            extra_args: Vec::new(),
+            cdp_url: String::new(),
+            agent_id: "a".into(),
+            host_id: "h".into(),
+            tools: Vec::new(),
+            env: Vec::new(),
+            appendix: String::new(),
+        };
+        let spawned = spawn_omp(spec).map_err(|e| panic!("{e}")).unwrap();
+        let starts = std::fs::read_to_string(root.join("starts")).unwrap();
+        let with: Vec<bool> = starts.lines().filter(|l| l.contains("--mode")).map(|l| l.contains("--extension")).collect();
+        assert_eq!(with, [true, false]);
+        drop(spawned);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn only_waits_pass_among_tool_updates() {

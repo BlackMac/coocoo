@@ -722,6 +722,24 @@ async fn old_daemon() -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_an_agent_needs_a_reason() {
+    let home = Home::new("wait-reason");
+    let a = home.start("127.0.0.1:0").await;
+    let mut ui = Client::connect(&a).await;
+    let (_, x) = ui.project(None, &home, "hq").await;
+    let answer = ui
+        .result(None, &x, json!([
+            { "tool": "coocoo_wait", "args": { "agentId": "nobody" } },
+            { "tool": "coocoo_wait", "args": { "agentId": "nobody", "reason": "  " } },
+            { "tool": "coocoo_wait", "args": { "agentId": "nobody", "reason": "its report, then the merge" } },
+        ]))
+        .await;
+    assert_eq!(answer.matches("Not waiting: `reason` is required").count(), 2, "{answer}");
+    assert!(answer.contains("agent nobody"), "with a reason it looks for the agent: {answer}");
+    a.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_host_is_named_as_such() {
     let home = Home::new("older");
     let a = home.start("127.0.0.1:0").await;

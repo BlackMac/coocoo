@@ -18,7 +18,7 @@ use omp_rpc::{
 use serde_json::{Map, Value};
 
 use crate::timeline::has_running;
-use crate::wait::{WAIT, WaitTracker};
+use crate::wait::{WAIT, WaitTracker, wait_reason};
 
 /// Coalescing window for streaming text.
 pub(crate) const DELTA_WINDOW: Duration = Duration::from_millis(50);
@@ -504,7 +504,10 @@ impl Mapper {
                 });
                 let args = start.args.as_ref().map_or_else(String::new, |a| truncate(&a.to_string(), MAX_ARGS));
                 let mut item = new_item(sink, ItemKind::Tool, None, true);
-                let wait = self.waits.started(&start.tool_name, start.args.as_ref(), item.ts);
+                let mut wait = self.waits.started(&start.tool_name, start.args.as_ref(), item.ts);
+                if let Some(wait) = &mut wait {
+                    wait.reason = wait_reason(start.args.as_ref(), intent.as_deref());
+                }
                 item.tool = Some(ToolCall {
                     name: start.tool_name,
                     intent,
@@ -551,7 +554,7 @@ impl Mapper {
                     tool.output = end.result.as_ref().map(|r| truncate(&tool_output(r), MAX_OUTPUT));
                     tool.duration_ms = duration;
                     if let Some(result) = &end.result {
-                        self.waits.note_result(&tool.name, &tool.args, result, item.ts);
+                        self.waits.note_result(&tool.name, &tool.args, tool.intent.as_deref(), result, item.ts);
                     }
                     if let Some(wait) = &mut tool.wait {
                         self.waits.ended(wait, end.result.as_ref(), item.ts, now_ms());
@@ -1344,7 +1347,7 @@ mod tests {
         let (mut mapper, mut rec) = (Mapper::new(), Recorder::default());
         let command = "deploy --verbose --token sk-abc123def456 --all";
         feed(&mut mapper, &mut rec, &[start("b", "bash", json!({ "command": command })), end("b", "bash", json!({ "async": { "state": "running", "jobId": "sh-1" } }))].join("\n"));
-        feed(&mut mapper, &mut rec, &[start("w", "wait", json!({})), wait_update("w", &[("sh-1", "bash", "deploy --verbose --token sk-abc12...", "running")])].join("\n"));
+        feed(&mut mapper, &mut rec, &[start("w", "wait", json!({ "reason": "deploy with sk-abc123def456" })), wait_update("w", &[("sh-1", "bash", "deploy --verbose --token sk-abc12...", "running")])].join("\n"));
         let mut item = rec.items().pop().unwrap();
         assert_eq!(item.tool.as_ref().unwrap().wait.as_ref().unwrap().targets[0].command.as_deref(), Some(command));
         crate::secret::Redactor::new([("API_KEY", "sk-abc123def456")]).redact_item(&mut item);
@@ -1354,6 +1357,7 @@ mod tests {
             assert!(json.contains("••••API_KEY"), "{json}");
         }
         assert_eq!(brief.targets[0].command, None);
+        assert_eq!(brief.reason.as_deref(), Some("deploy with ••••API_KEY"));
     }
 
     #[test]

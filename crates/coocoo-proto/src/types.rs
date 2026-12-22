@@ -758,6 +758,9 @@ pub struct ToolCall {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolWait {
+    /// Why, in the agent's own words (`reason` of the call).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// When the waiting began (Unix ms): the start of the call, or of the first one when the
     /// agent waits for the same thing several times in a row.
     pub since: i64,
@@ -793,6 +796,9 @@ pub struct WaitTarget {
     pub host: Option<String>,
     /// Command (cut short by omp), name or title.
     pub label: String,
+    /// What the job is about in plain words, when omp or the agent said so: better than `label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// The whole command when `label` does not show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -808,7 +814,7 @@ pub struct WaitTarget {
 
 impl WaitTarget {
     pub fn new(kind: WaitKind, id: String, label: String) -> Self {
-        Self { kind, id, host: None, label, command: None, started_at: None, last_output_at: None, activity: None }
+        Self { kind, id, host: None, label, title: None, command: None, started_at: None, last_output_at: None, activity: None }
     }
 }
 
