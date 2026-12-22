@@ -6,6 +6,7 @@
   import { copyText } from '../lib/clipboard';
   import { ui } from '../lib/ui.svelte';
   import { ArrowDown } from '../lib/icons';
+  import WaitText from '../components/WaitText.svelte';
   import ItemList from './ItemList.svelte';
   import UserItem from './UserItem.svelte';
   import TaskBar from './TaskBar.svelte';
@@ -202,7 +203,7 @@
     </div>
   </div>
   {#if !stick}
-    <button class="jump btn sm" onclick={toBottom}><ArrowDown size={13} /> Latest</button>
+    <button class="jump btn sm" onclick={toBottom}><ArrowDown size={13} /> Latest{#if agent.wait && agent.status === 'running'}<span class="jwait"><WaitText wait={agent.wait} host={agent.hostId} /></span>{/if}</button>
   {/if}
 </div>
 
@@ -284,6 +285,17 @@
     transform: translateX(-50%);
     box-shadow: var(--shadow-pop);
     border: 0;
+  }
+  /* The wait itself may be scrolled out of view. */
+  .jump {
+    max-width: calc(100% - 20px);
+  }
+  .jwait {
+    min-width: 0;
+    padding-left: 7px;
+    border-left: 1px solid var(--border-strong);
+    color: var(--blue);
+    font-weight: 400;
   }
   @media (max-width: 640px) {
     .content {

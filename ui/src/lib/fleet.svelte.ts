@@ -28,9 +28,12 @@ import type {
   TimelineItem,
   UiRequest,
   UiResponse,
+  WaitTarget,
 } from './protocol';
 import { href } from './router.svelte';
+import { seconds } from './clock.svelte';
 import { agentState, delegation, type Delegation } from './status';
+import { waitLine } from './wait';
 import { parseError } from './providerError';
 import { clientId, device } from './track';
 import type { Draft, ImageChip } from './ui.svelte';
@@ -382,6 +385,17 @@ export class Fleet {
   delegation(a: AgentSummary): Delegation | undefined {
     const passedOn = new Set((this.requests[key(a.hostId, a.id)] ?? []).flatMap((r) => (r.relay ? [r.relay.agentId] : [])));
     return delegation(a, (id) => this.agents[key(a.hostId, id)] ?? Object.values(this.agents).find((x) => x.id === id), passedOn);
+  }
+
+  /** The Coocoo agent an agent of `host` waits for. */
+  awaited(host: string | undefined, t: WaitTarget): AgentSummary | undefined {
+    return t.kind === 'agent' ? this.agents[key(t.host ?? host ?? '', t.id)] : undefined;
+  }
+
+  /** "Waiting for cargo test · 2:14" (ticking) while `a` works and waits for something. */
+  waitLine(a: AgentSummary): string | undefined {
+    if (!a.wait || agentState(a) !== 'working') return undefined;
+    return waitLine(a.wait, (t) => this.awaited(a.hostId, t), seconds.value);
   }
 
   /** The Coocoo agents an agent started (`parentId`) and those it handed work to (`awaiting`). */

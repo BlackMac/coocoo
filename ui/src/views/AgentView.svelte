@@ -18,6 +18,7 @@
   import { errorInTimeline, parseError } from '../lib/providerError';
   import { Ellipsis, FileDiff, FolderOpen, Globe, Image, Info, ListChecks, PanelRight, SquareKanban, Terminal, MessageSquareText, Users } from '../lib/icons';
   import StatusDot from '../components/StatusDot.svelte';
+  import WaitText from '../components/WaitText.svelte';
   import DelegationChip from '../components/DelegationChip.svelte';
   import InlineEdit from '../components/InlineEdit.svelte';
   import Menu from '../components/Menu.svelte';
@@ -152,7 +153,11 @@
       <header class="ahead">
         <StatusDot state={st} agent={a} />
         <h1><InlineEdit value={a.title} label="Agent title" onsave={(title) => renameAgent(a, title)} /></h1>
-        <span class="state" data-state={st}>{STATE_LABEL[st]}</span>
+        {#if a.wait && st === 'working'}
+          <span class="state waits" data-state={st} title={fleet.waitLine(a)}><WaitText wait={a.wait} {host} /></span>
+        {:else}
+          <span class="state" data-state={st}>{STATE_LABEL[st]}</span>
+        {/if}
         {#if a.fleet && a.projectId}
           {@const two = fleet.fleetRoles.length > 1}
           <button
@@ -298,6 +303,11 @@
     color: var(--text-2);
     font-size: var(--fs-xs);
     font-weight: 500;
+  }
+  .state.waits {
+    flex: 0 1 auto;
+    min-width: 84px;
+    max-width: 55cqw;
   }
   .state[data-state='working'] {
     background: var(--blue-soft);

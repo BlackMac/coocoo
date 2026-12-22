@@ -358,6 +358,8 @@ export interface AgentSummary {
   fleet?: boolean;
   /** Agents (also of linked hosts) it handed work to (`coocoo_spawn`/`coocoo_send`) and is still owed a report by, in hand-out order. */
   awaiting?: string[];
+  /** What it waits for right now in a `wait` or `coocoo_wait` call; its status stays `running`. */
+  wait?: ToolWait;
 }
 
 /** An image sent with a card (`boards.cardAdd`/`cardUpdate`): PNG, JPEG, GIF or WebP, ≤ 5 MiB. */
@@ -400,6 +402,32 @@ export interface ToolCall {
   durationMs?: number;
   /** Subagents this call (omp's `task` tool) started. */
   subagents?: Subagent[];
+  /** What a `wait` or `coocoo_wait` call waits (or waited) for; unset from older daemons. */
+  wait?: ToolWait;
+}
+
+/** Unlike the status `waiting`, nobody has to do anything. */
+export interface ToolWait {
+  /** Start of the call, or of the first one when the agent waits for the same thing repeatedly. */
+  since: number;
+  /** Unset when it is not known. */
+  targets?: WaitTarget[];
+}
+
+export type WaitKind = 'command' | 'service' | 'subagent' | 'agent' | 'reply' | 'job';
+
+export interface WaitTarget {
+  kind: WaitKind;
+  id: string;
+  /** `agent`: its host when that is another one. */
+  host?: string;
+  label: string;
+  /** The whole command when `label` is cut short. */
+  command?: string;
+  startedAt?: number;
+  lastOutputAt?: number;
+  /** `subagent`: what it is doing right now. */
+  activity?: string;
 }
 
 export interface Subagent {

@@ -284,6 +284,7 @@ mod tests {
             output: None,
             duration_ms: None,
             subagents: Vec::new(),
+            wait: None,
         };
         TimelineItem { tool: Some(tool), text: None, ..item(seq, ItemKind::Tool, "") }
     }

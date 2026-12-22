@@ -727,6 +727,31 @@ timelines, cards and omp's statistics. The agent ledger `<data_dir>/insights/led
 each agent's title, project, directory, worktree, session files and deletion time, so deleted
 agents stay in the statistics.
 
+## What an agent waits for
+
+A tool item of omp's `wait` or of `coocoo_wait` carries `tool.wait` = `{ since, targets? }`, and
+while the call runs `AgentSummary.wait` has the same in short (no `command`, `lastOutputAt`,
+`activity`; labels ≤ 160 bytes; several calls at once are merged). The agent's status stays
+`running`: `waiting` means blocked on the user.
+
+- `since` (Unix ms) is the start of the call, or of the first one when the agent waits for the
+  same thing several times in a row (at most a minute apart). Clients tick from it; no events are
+  sent for the time. A finished wait took `ts + durationMs - since`.
+- `targets` lists what is awaited: `kind` (`command`, `service`, `subagent`, `agent`, `reply`,
+  `job`), `id`, `label`, and where known `host` (`agent` on another host), `command` (whole, when
+  the label is cut short), `startedAt`, `lastOutputAt` (last output, for a subagent its last
+  progress), `activity` (subagent). Jobs that finished are left out while the call runs; a
+  finished call lists what it was for. Without `targets` it is not known. With services only,
+  nothing may come of the wait: they run until stopped.
+- Commands and subagents come from omp's `tool_execution_update` of the `wait` call, sent when it
+  blocks and when a job changes. Services and owed replies are not in it; the daemon follows them
+  from the calls that started or messaged them, so it does not know those from before the agent's
+  process started. `lastOutputAt` exists for subagents and for commands omp moved to the
+  background; for ones the agent started with `&` omp reports no output while waiting.
+- `coocoo_wait` names the agent by its title; for one on another `host` the label is its id and
+  clients use the title they know.
+- Labels are redacted like all tool output. Older daemons send neither field.
+
 ## Events
 
 | Event | Payload | Scope |
@@ -736,7 +761,7 @@ agents stay in the statistics.
 | `host.stats` | `HostStats` | all (only while watched) |
 | `project.updated` / `project.removed` | `Project` / `{ id }` | all |
 | `agent.updated` / `agent.removed` | `AgentSummary` / `{ id }` | all |
-| `agent.timeline` | `TimelineEvent` (upsert by `item.id`) — a tool item's `tool.subagents` lists the subagents the call started (`status`, `activity`, `toolCount`, `costUsd`, `model`, `sessionFile`); their live progress arrives as further upserts at most once per second | all |
+| `agent.timeline` | `TimelineEvent` (upsert by `item.id`) — a tool item's `tool.subagents` lists the subagents the call started (`status`, `activity`, `toolCount`, `costUsd`, `model`, `sessionFile`); their live progress arrives as further upserts at most once per second. A `wait` or `coocoo_wait` item has `tool.wait`, see “What an agent waits for” | all |
 | `agent.delta` | `TimelineDelta` (append to partial item text) | all |
 | `agent.request` / `agent.requestResolved` | `UiRequest` / `{ agentId, requestId }` | all |
 | `project.board` | `BoardEvent` (`{ projectId, board }`, the whole board after every change) | all |

@@ -63,6 +63,14 @@ export function duration(ms: number | undefined): string {
   return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
 }
 
+/** Running time as a clock: `0:07`, `2:14`, `1:02:14`. */
+export function clock(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const two = (n: number) => String(n).padStart(2, '0');
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}:${two(s % 60)}` : `${Math.floor(m / 60)}:${two(m % 60)}:${two(s % 60)}`;
+}
+
 export function dateTime(ts: number): string {
   return new Date(ts).toLocaleString(undefined, {
     month: 'short',

@@ -4,14 +4,14 @@
 //! ([`Life`]), outstanding prompts, the streaming flag, pending dialogs and the last turn's
 //! error, so concurrent updates from the event thread and API calls cannot disagree.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::time::{Duration, Instant};
 
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, ApiError, ApiResult, SessionCut, SlashCommand, TodoPhase, TodoSummary, UiRequest};
+use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, ApiError, ApiResult, SessionCut, SlashCommand, TodoPhase, TodoSummary, ToolWait, UiRequest};
 use omp_rpc::{Client, ImageContent, PromptStatus};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -227,6 +227,8 @@ pub(crate) struct State {
     /// Between `agent_start` and the end of the run.
     pub streaming: bool,
     pub subagents: HashSet<String>,
+    /// Running wait calls by timeline item id, short ([`crate::wait::brief`]).
+    pub waits: BTreeMap<String, ToolWait>,
     pub idle_since: Instant,
     pub pending: Vec<PendingPrompt>,
     pub deleted: bool,
@@ -282,6 +284,7 @@ impl State {
             outstanding: 0,
             streaming: false,
             subagents: HashSet::new(),
+            waits: BTreeMap::new(),
             idle_since: Instant::now(),
             pending: Vec::new(),
             deleted: false,
@@ -482,7 +485,25 @@ impl State {
         self.summary.pending_requests = (self.requests.len() + self.relays.len()) as u32;
         self.summary.subagents = self.subagents.len() as u32;
         self.summary.todos = todo_summary(&self.todos);
+        self.summary.wait = self.waits.values().map(|w| w.since).min().map(|since| ToolWait {
+            since,
+            targets: self.waits.values().flat_map(|w| w.targets.iter().cloned()).collect(),
+        });
         self.sync_awaiting();
+    }
+
+    /// The wait call of timeline item `id` runs with `wait`, or ended (`None`). Returns whether
+    /// that changed the summary.
+    pub fn set_wait(&mut self, id: &str, wait: Option<ToolWait>) -> bool {
+        if self.waits.get(id) == wait.as_ref() {
+            return false;
+        }
+        match wait {
+            Some(wait) => self.waits.insert(id.to_owned(), wait),
+            None => self.waits.remove(id),
+        };
+        self.sync();
+        true
     }
 
     /// Mirror [`State::awaiting`] into the summary; call after changing it.
@@ -542,6 +563,7 @@ impl State {
 
     fn finish_turn(&mut self) {
         self.summary.unread = true;
+        self.waits.clear();
         self.touch();
     }
 
@@ -579,6 +601,7 @@ impl State {
         self.outstanding = 0;
         self.streaming = false;
         self.subagents.clear();
+        self.waits.clear();
         self.turn = None;
         self.fallback_pending = false;
         self.spawn_versions.clear();
@@ -658,7 +681,7 @@ impl Agent {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use coocoo_proto::TodoTask;
+    use coocoo_proto::{TodoTask, WaitKind, WaitTarget};
 
     use super::*;
 
@@ -668,6 +691,7 @@ pub(crate) mod tests {
             role: None,
             session_cut: None,
             awaiting: Vec::new(),
+            wait: None,
             id: "a1".into(),
             host_id: "h".into(),
             project_id: None,
@@ -949,5 +973,24 @@ pub(crate) mod tests {
         let s = todo_summary(&phases).unwrap();
         assert_eq!((s.done, s.total, s.current.as_deref()), (1, 3, Some("b")));
         assert!(todo_summary(&[]).is_none());
+    }
+
+    #[test]
+    fn a_wait_is_in_the_summary_while_it_runs() {
+        let mut st = State::new(summary(AgentStatus::Idle), Life::Live);
+        st.begin_prompt();
+        let target = |id: &str| WaitTarget::new(WaitKind::Command, id.into(), id.into());
+        let wait = |since, id: &str| Some(ToolWait { since, targets: vec![target(id)] });
+        assert!(st.set_wait("1", wait(20, "a")));
+        assert!(!st.set_wait("1", wait(20, "a")), "unchanged");
+        assert!(st.set_wait("2", wait(10, "b")));
+        assert_eq!(st.summary.wait, Some(ToolWait { since: 10, targets: vec![target("a"), target("b")] }));
+        assert_eq!(st.summary.status, AgentStatus::Running, "not waiting for the user");
+        assert!(st.set_wait("1", None));
+        assert_eq!(st.summary.wait, wait(10, "b"));
+        // A daemon that died in the middle does not come back waiting.
+        assert_eq!(State::from_meta(st.meta()).summary.wait, None);
+        st.on_prompt_result(PromptStatus::Aborted, true, None);
+        assert_eq!(st.summary.wait, None);
     }
 }

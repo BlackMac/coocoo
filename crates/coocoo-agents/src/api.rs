@@ -569,6 +569,7 @@ impl Agents {
             session_cut: None,
             fleet: false,
             awaiting: Vec::new(),
+            wait: None,
         };
         let mut state = State::new(summary, if p.dormant { Life::Hibernated } else { Life::Starting });
         if prompt.is_some() || !p.images.is_empty() {

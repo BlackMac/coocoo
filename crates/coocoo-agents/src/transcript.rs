@@ -181,6 +181,7 @@ pub(crate) fn read(path: &Path, live: bool) -> ApiResult<TimelinePage> {
                                 output: None,
                                 duration_ms: None,
                                 subagents: Vec::new(),
+                                wait: None,
                             };
                             let at = push(ItemKind::Tool, None, Some(tool), true);
                             if let Some(id) = call.id {

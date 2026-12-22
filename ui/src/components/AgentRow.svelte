@@ -19,7 +19,7 @@
   const st = $derived(agentState(a));
   const project = $derived(fleet.project(a.hostId, a.projectId));
   const host = $derived(fleet.host(a.hostId));
-  const line2 = $derived(st === 'error' && a.error ? parseError(a.error).title : (a.preview ?? ''));
+  const line2 = $derived(st === 'error' && a.error ? parseError(a.error).title : (fleet.waitLine(a) ?? a.preview ?? ''));
   const coordinator = $derived(a.role === 'coordinator');
   const byCoordinator = $derived(!!a.parentId && fleet.coordinator(a.hostId, a.projectId)?.agentId === a.parentId);
   const git = $derived(agentGit(a, project, []));

@@ -74,7 +74,7 @@
 {#snippet block(b: Block)}
   {#if b.kind === 'tools'}
     <div class="tools">
-      {#each b.items as it (it.id)}<ToolItem item={it} {onsubagent} {onimage} />{/each}
+      {#each b.items as it (it.id)}<ToolItem item={it} {host} {onsubagent} {onimage} />{/each}
     </div>
     {#if host && projectId}
       {#each b.items.filter(isRefinement) as it (it.id)}<RefinementItem item={it} {host} {projectId} />{/each}

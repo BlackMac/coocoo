@@ -9,7 +9,8 @@
   let { state, size = 8, agent }: { state: AgentState; size?: number; agent?: AgentSummary } = $props();
 
   const d = $derived(agent && state !== 'working' ? fleet.delegation(agent) : undefined);
-  const label = $derived(d ? `${STATE_LABEL[state]} · ${d.label}` : STATE_LABEL[state]);
+  const extra = $derived(d?.label ?? (agent && fleet.waitLine(agent)));
+  const label = $derived(extra ? `${STATE_LABEL[state]} · ${extra}` : STATE_LABEL[state]);
 </script>
 
 <span class="dot" data-state={state} data-delegated={d?.state} style:--s="{size}px" title={label} role="img" aria-label={label}></span>

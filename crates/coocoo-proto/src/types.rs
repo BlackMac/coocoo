@@ -637,6 +637,10 @@ pub struct AgentSummary {
     /// once they report.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaiting: Vec<String>,
+    /// What it waits for right now in a `wait` or `coocoo_wait` call (without `command`,
+    /// `lastOutputAt` and `activity`); its status stays `running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<ToolWait>,
 }
 
 /// Where an agent's current omp session begins in its chat ([`AgentSummary::session_cut`]).
@@ -745,6 +749,67 @@ pub struct ToolCall {
     /// Subagents this call (omp's `task` tool) started, in start order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<Subagent>,
+    /// What a `wait` or `coocoo_wait` call waits for (while it runs), or waited for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<ToolWait>,
+}
+
+/// What an agent waits for. Unlike [`AgentStatus::Waiting`], nobody has to do anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolWait {
+    /// When the waiting began (Unix ms): the start of the call, or of the first one when the
+    /// agent waits for the same thing several times in a row.
+    pub since: i64,
+    /// Empty when it is not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<WaitTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitKind {
+    /// A background command.
+    Command,
+    /// A named long-running process.
+    Service,
+    /// An omp subagent.
+    Subagent,
+    /// A Coocoo agent.
+    Agent,
+    /// The answer of an omp agent it messaged.
+    Reply,
+    /// Another kind of background job.
+    Job,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitTarget {
+    pub kind: WaitKind,
+    pub id: String,
+    /// `agent`: its host when that is another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Command (cut short by omp), name or title.
+    pub label: String,
+    /// The whole command when `label` does not show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    /// Its last output or sign of life, when omp reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output_at: Option<i64>,
+    /// `subagent`: what it is doing right now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+}
+
+impl WaitTarget {
+    pub fn new(kind: WaitKind, id: String, label: String) -> Self {
+        Self { kind, id, host: None, label, command: None, started_at: None, last_output_at: None, activity: None }
+    }
 }
 
 /// One omp subagent started by a tool call.

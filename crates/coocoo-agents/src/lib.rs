@@ -40,6 +40,7 @@ mod timeline;
 mod tools;
 mod transcript;
 mod usage;
+mod wait;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

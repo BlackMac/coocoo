@@ -172,7 +172,7 @@
       <StatusDot state={agentState(a)} size={7} agent={a} />
       {@render renameInput(a.title, 'Agent title', (title) => renameAgent(a, title))}
     {:else}
-      <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={context ? `${a.title} · ${context}` : undefined}>
+      <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={[context && `${a.title} · ${context}`, fleet.waitLine(a)].filter(Boolean).join('\n') || undefined}>
         <StatusDot state={agentState(a)} size={7} agent={a} />
         <span class="ellipsis" class:unread={a.unread}>{a.title}</span>
         {#if context}<span class="ctx ellipsis">{context}</span>{/if}

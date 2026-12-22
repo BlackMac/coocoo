@@ -80,6 +80,7 @@ fn connect_with(
 		uris,
 		ready_timeout: Duration::from_secs(5),
 		default_timeout: Duration::from_secs(5),
+		skip_frame: None,
 	};
 	let handle = thread::spawn(move || Client::from_io(client_read, client_write, options));
 	let negotiates = ready == ready_v2();

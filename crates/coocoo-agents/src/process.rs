@@ -30,12 +30,14 @@ use crate::secret::Redactor;
 use crate::state::{Agent, Delivery, Life, PendingPrompt, Proc, State, Turn};
 
 /// Session events the supervisor consumes; everything else (`agent_end` with the whole
-/// transcript, tool output streaming, turn markers) stays inside omp.
+/// transcript, turn markers) stays inside omp.
 const EVENTS: &[&str] = &[
     "agent_start",
     "message_update",
     "message_end",
     "tool_execution_start",
+    // For `wait` only, see `unread_frame`.
+    "tool_execution_update",
     "tool_execution_end",
     "auto_compaction_start",
     "auto_compaction_end",
@@ -49,6 +51,17 @@ const EVENTS: &[&str] = &[
     "todo_auto_clear",
     "irc_message",
 ];
+
+/// Frames dropped before they are parsed: updates of other tools than `wait` repeat all output
+/// so far several times a second (over 1 MB/s for a chatty command), and omp cannot filter by
+/// tool. The names come first in the frame, before the arguments.
+fn unread_frame(line: &[u8]) -> bool {
+    line.starts_with(br#"{"type":"tool_execution_update""#) && {
+        let head = &line[..line.len().min(1024)];
+        let wait = br#""toolName":"wait""#;
+        !head.windows(wait.len()).any(|w| w == wait)
+    }
+}
 
 /// `set_event_filter` with `messageUpdates: "delta"`; the generated command lacks the field.
 #[derive(Serialize)]
@@ -261,7 +274,7 @@ fn spawn_omp(spec: SpawnSpec) -> Result<Spawned, String> {
         unsafe { std::os::unix::process::CommandExt::pre_exec(&mut process, leaf.joiner()) };
     }
 
-    let options = ClientOptions { tools: spec.tools, ..ClientOptions::default() };
+    let options = ClientOptions { tools: spec.tools, skip_frame: Some(unread_frame), ..ClientOptions::default() };
     let (client, events) = Client::spawn(process, options).map_err(|err| {
         let detail = stderr_tail(&spec.dir).map(|t| format!(" ({t})")).unwrap_or_default();
         match err {
@@ -821,6 +834,13 @@ impl LiveSink<'_> {
         f(&mut st)
     }
 
+    /// Mirror a wait call into the agent's summary.
+    fn sync_wait(&self, item: &TimelineItem) {
+        if item.tool.as_ref().is_some_and(|t| t.wait.is_some()) && self.update(|st| st.set_wait(&item.id, crate::wait::brief(item))) {
+            self.agents.changed(self.agent);
+        }
+    }
+
     fn turn_ended(&self, turn: Turn) {
         self.agents.record_agent(self.agent, "turn.end", |event| {
             event.ms(now_ms() - turn.started_at).meta("stop", turn.stop.as_str()).meta("tools", turn.tools)
@@ -853,7 +873,9 @@ impl Sink for LiveSink<'_> {
                 if self.secrets.held.as_ref().is_some_and(|(id, _)| *id == item.id) {
                     self.secrets.held = None;
                 }
+                crate::wait::name_agents(&mut item, agents.host_id(), |id| agents.summary(id).map(|s| s.title));
                 self.secrets.redactor(agents).redact_item(&mut item);
+                self.sync_wait(&item);
                 if let Err(err) = agent.timeline.lock().upsert(&item) {
                     tracing::warn!(agent = %agent.id, %err, "timeline write failed");
                 }
@@ -862,6 +884,7 @@ impl Sink for LiveSink<'_> {
             Effect::Progress(mut item) => {
                 self.subagent_images.attach(agent, &mut item);
                 self.secrets.redactor(agents).redact_item(&mut item);
+                self.sync_wait(&item);
                 agent.timeline.lock().overlay(item.clone());
                 agents.emit_item(&agent.id, item);
             }
@@ -1089,5 +1112,18 @@ impl Sink for LiveSink<'_> {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unread_frame;
+
+    #[test]
+    fn only_waits_pass_among_tool_updates() {
+        let update = |tool: &str| format!(r#"{{"type":"tool_execution_update","toolCallId":"c1","toolName":"{tool}","args":{{"command":"echo '\"toolName\":\"wait\"'"}}}}"#);
+        assert!(unread_frame(update("bash").as_bytes()));
+        assert!(!unread_frame(update("wait").as_bytes()));
+        assert!(!unread_frame(br#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash"}"#));
     }
 }

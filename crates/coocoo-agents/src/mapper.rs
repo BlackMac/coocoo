@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use coocoo_proto::util::{now_ms, truncate};
-use coocoo_proto::{ItemKind, SlashCommand, SlashSubcommand, Subagent, TimelineImage, TimelineItem, ToolCall, ToolStatus};
+use coocoo_proto::{ItemKind, SlashCommand, SlashSubcommand, Subagent, TimelineImage, TimelineItem, ToolCall, ToolStatus, ToolWait, WaitKind};
 use omp_rpc::{
     AgentMessage, AssistantContent, AssistantMessageEvent, AvailableSlashCommand, ExtensionUiRequest, ImageContent, MessageContent, NotifyType,
     PromptStatus, RpcAgentEvent, RpcNotification, StopReason, SubagentLifecyclePayload, SubagentLifecycleStatus,
@@ -18,6 +18,7 @@ use omp_rpc::{
 use serde_json::{Map, Value};
 
 use crate::timeline::has_running;
+use crate::wait::{WAIT, WaitTracker};
 
 /// Coalescing window for streaming text.
 pub(crate) const DELTA_WINDOW: Duration = Duration::from_millis(50);
@@ -176,6 +177,8 @@ pub(crate) struct Mapper {
     retry: Option<TimelineItem>,
     /// An error item was already shown for the current run.
     error_shown: bool,
+    /// What `wait` calls wait for.
+    waits: WaitTracker,
 }
 
 fn new_item(sink: &mut dyn Sink, kind: ItemKind, text: Option<String>, partial: bool) -> TimelineItem {
@@ -390,14 +393,45 @@ impl Mapper {
         if sub.session_file.is_none() {
             sub.session_file = p.session_file;
         }
-        sub.activity = activity(progress);
+        let doing = activity(progress);
+        sub.activity.clone_from(&doing);
         sub.tool_count = progress.get("toolCount").and_then(Value::as_u64).map(|n| n as u32);
         sub.cost_usd = progress.get("cost").and_then(Value::as_f64);
         sub.model = progress.get("resolvedModelIdentity").or_else(|| progress.get("resolvedModel")).and_then(Value::as_str).map(str::to_owned);
         if !self.progress_dirty.contains(&call) {
             self.progress_dirty.push(call);
         }
+        // The same sign of life on a call that waits for it.
+        for (call, tool) in &mut self.tools {
+            let targets = tool.item.tool.as_mut().and_then(|t| t.wait.as_mut()).map(|w| &mut w.targets);
+            for target in targets.into_iter().flatten().filter(|t| t.kind == WaitKind::Subagent && t.id == id) {
+                target.activity.clone_from(&doing);
+                target.last_output_at = Some(now_ms());
+                if !self.progress_dirty.contains(call) {
+                    self.progress_dirty.push(call.clone());
+                }
+            }
+        }
         self.progress_since.get_or_insert_with(Instant::now);
+    }
+
+    /// An update of a running `wait`: other jobs are stored and sent at once, their output
+    /// times at the pace of progress.
+    fn wait_update(&mut self, call: &str, result: &Value, sink: &mut dyn Sink) {
+        let Some(item) = self.tools.get_mut(call).map(|t| &mut t.item) else { return };
+        let ts = item.ts;
+        let Some(wait) = item.tool.as_mut().and_then(|t| t.wait.as_mut()) else { return };
+        let ids = |wait: &ToolWait| wait.targets.iter().map(|t| (t.kind, t.id.clone())).collect::<Vec<_>>();
+        let (before, since) = (ids(wait), wait.since);
+        self.waits.updated(wait, result, ts);
+        if ids(wait) != before || wait.since != since {
+            sink.effect(Effect::Upsert(item.clone()));
+        } else {
+            if !self.progress_dirty.iter().any(|c| c == call) {
+                self.progress_dirty.push(call.to_owned());
+            }
+            self.progress_since.get_or_insert_with(Instant::now);
+        }
     }
 
     fn ui_request(&mut self, request: ExtensionUiRequest, sink: &mut dyn Sink) {
@@ -441,6 +475,7 @@ impl Mapper {
                 self.error_shown = false;
                 // Finished blocks of earlier runs whose message_end never arrived.
                 self.blocks.retain(|_, b| !b.done);
+                self.waits.run_started();
                 sink.effect(Effect::AgentStart);
             }
             RpcAgentEvent::MessageUpdate(update) => {
@@ -469,6 +504,7 @@ impl Mapper {
                 });
                 let args = start.args.as_ref().map_or_else(String::new, |a| truncate(&a.to_string(), MAX_ARGS));
                 let mut item = new_item(sink, ItemKind::Tool, None, true);
+                let wait = self.waits.started(&start.tool_name, start.args.as_ref(), item.ts);
                 item.tool = Some(ToolCall {
                     name: start.tool_name,
                     intent,
@@ -477,10 +513,18 @@ impl Mapper {
                     output: None,
                     duration_ms: None,
                     subagents: Vec::new(),
+                    wait,
                 });
                 sink.effect(Effect::Upsert(item.clone()));
                 sink.effect(Effect::ToolStarted);
                 self.tools.insert(start.tool_call_id, RunningTool { item, started: Instant::now() });
+            }
+            RpcAgentEvent::ToolExecutionUpdate(update) => {
+                if update.tool_name == WAIT
+                    && let Some(result) = &update.partial_result
+                {
+                    self.wait_update(&update.tool_call_id, result, sink);
+                }
             }
             RpcAgentEvent::ToolExecutionEnd(end) => {
                 self.flush(sink);
@@ -496,6 +540,7 @@ impl Mapper {
                             output: None,
                             duration_ms: None,
                             subagents: Vec::new(),
+                            wait: None,
                         });
                         (item, None)
                     }
@@ -505,7 +550,14 @@ impl Mapper {
                     tool.status = if end.is_error == Some(true) { ToolStatus::Error } else { ToolStatus::Ok };
                     tool.output = end.result.as_ref().map(|r| truncate(&tool_output(r), MAX_OUTPUT));
                     tool.duration_ms = duration;
+                    if let Some(result) = &end.result {
+                        self.waits.note_result(&tool.name, &tool.args, result, item.ts);
+                    }
+                    if let Some(wait) = &mut tool.wait {
+                        self.waits.ended(wait, end.result.as_ref(), item.ts, now_ms());
+                    }
                 }
+                self.progress_dirty.retain(|c| *c != end.tool_call_id);
                 // Screenshots and viewed images, as the agent got them (Images panel).
                 if let Some(result) = &end.result {
                     attach_images(sink, &mut item, tool_images(result));
@@ -609,6 +661,9 @@ impl Mapper {
             }),
             RpcAgentEvent::TodoAutoClear(_) => sink.effect(Effect::TodosCleared),
             RpcAgentEvent::IrcMessage(irc) => {
+                if let Some(details) = &irc.message.details {
+                    self.waits.reply_arrived(details);
+                }
                 let text = irc.message.content.map(content_text).unwrap_or_default();
                 if !text.is_empty() {
                     notice(sink, ItemKind::Notice, text);
@@ -735,6 +790,11 @@ impl Mapper {
                     let text = assistant.error_message.unwrap_or_else(|| "The model request failed".to_owned());
                     notice(sink, ItemKind::Error, text);
                     self.error_shown = true;
+                }
+            }
+            AgentMessage::Custom(custom) if custom.custom_type.as_deref() == Some("launch-completion") => {
+                if let Some(details) = &custom.details {
+                    self.waits.services_ended(details);
                 }
             }
             _ => {}
@@ -1182,5 +1242,137 @@ mod tests {
         assert_eq!(item.tool.as_ref().unwrap().output.as_deref(), Some("done\n[image]\n[image]"));
         let image = &item.images[0];
         assert_eq!((item.images.len(), image.name.as_str(), image.width, image.height), (1, "1-0.png", Some(800), Some(600)));
+    }
+
+    fn start(id: &str, name: &str, args: Value) -> String {
+        json!({ "type": "tool_execution_start", "toolCallId": id, "toolName": name, "args": args }).to_string()
+    }
+
+    fn end(id: &str, name: &str, details: Value) -> String {
+        let result = json!({ "content": [{ "type": "text", "text": "" }], "details": details });
+        json!({ "type": "tool_execution_end", "toolCallId": id, "toolName": name, "result": result, "isError": false }).to_string()
+    }
+
+    /// omp 19.8's update of a `wait`: `(id, type, label, status)` per watched job.
+    fn wait_update(id: &str, jobs: &[(&str, &str, &str, &str)]) -> String {
+        let jobs: Vec<Value> = jobs
+            .iter()
+            .map(|(id, kind, label, status)| json!({ "id": id, "type": kind, "label": label, "status": status, "durationMs": 5, "startedAtMs": 1000 }))
+            .collect();
+        let result = json!({ "content": [{ "type": "text", "text": "" }], "details": { "op": "wait", "jobs": jobs } });
+        json!({ "type": "tool_execution_update", "toolCallId": id, "toolName": "wait", "args": {}, "partialResult": result }).to_string()
+    }
+
+    /// The wait of the last stored version of the newest item, as `(kind, id, label)`.
+    fn awaited(rec: &Recorder) -> Vec<(WaitKind, String, String)> {
+        let item = rec.items().pop().unwrap();
+        item.tool.unwrap().wait.unwrap().targets.into_iter().map(|t| (t.kind, t.id, t.label)).collect()
+    }
+
+    fn command(id: &str, label: &str) -> (WaitKind, String, String) {
+        (WaitKind::Command, id.into(), label.into())
+    }
+
+    #[test]
+    fn a_wait_names_the_jobs_that_run_and_drops_finished_ones() {
+        let (mut mapper, mut rec) = (Mapper::new(), Recorder::default());
+        feed(&mut mapper, &mut rec, &start("w1", "wait", json!({})));
+        assert_eq!(awaited(&rec), [], "unknown until omp says so");
+        let old = ("sh-0", "bash", "make", "completed");
+        feed(&mut mapper, &mut rec, &wait_update("w1", &[old, ("sh-1", "bash", "cargo test", "running"), ("sh-2", "bash", "npm run build", "running")]));
+        assert_eq!(awaited(&rec), [command("sh-1", "cargo test"), command("sh-2", "npm run build")]);
+        assert_eq!(rec.items()[0].tool.as_ref().unwrap().wait.as_ref().unwrap().targets[0].started_at, Some(1000));
+        feed(&mut mapper, &mut rec, &wait_update("w1", &[("sh-1", "bash", "cargo test", "running"), ("sh-2", "bash", "npm run build", "completed")]));
+        assert_eq!(awaited(&rec), [command("sh-1", "cargo test")]);
+        // The same jobs again: nothing to store.
+        let stored = rec.upserts().len();
+        feed(&mut mapper, &mut rec, &wait_update("w1", &[("sh-1", "bash", "cargo test", "running")]));
+        assert_eq!(rec.upserts().len(), stored);
+        assert!(crate::wait::brief(&rec.items()[0]).is_some());
+        feed(&mut mapper, &mut rec, &end("w1", "wait", json!({ "op": "wait", "jobs": [{ "id": "sh-1", "type": "bash", "label": "cargo test", "status": "completed" }] })));
+        assert_eq!(awaited(&rec), [command("sh-1", "cargo test")], "the finished wait keeps what it was for");
+        assert!(crate::wait::brief(&rec.items()[0]).is_none(), "nothing awaited any more");
+    }
+
+    #[test]
+    fn a_subagent_shows_its_sign_of_life_on_the_wait() {
+        let (mut mapper, mut rec) = (Mapper::new(), Recorder::default());
+        let update = json!({ "type": "tool_execution_update", "toolCallId": "w1", "toolName": "wait", "partialResult": { "content": [], "details": { "op": "wait", "jobs": [
+            { "id": "Docs-2", "type": "task", "label": "Docs", "status": "running", "startedAtMs": 1, "agentUrlId": "Docs" }
+        ] } } })
+        .to_string();
+        let progress = json!({ "type": "subagent_progress", "payload": { "index": 0, "agent": "task", "agentSource": "bundled", "task": "t", "parentToolCallId": "t1",
+            "progress": { "id": "Docs", "status": "running", "currentTool": "bash", "currentToolIntent": "Building" } } })
+        .to_string();
+        feed(&mut mapper, &mut rec, &[start("t1", "task", json!({})), end("t1", "task", json!({})), start("w1", "wait", json!({})), update.clone(), progress].join("\n"));
+        assert_eq!(awaited(&rec), [(WaitKind::Subagent, "Docs".into(), "Docs".into())]);
+        mapper.progress_since = Some(Instant::now() - PROGRESS_WINDOW);
+        // A job update in between keeps what the progress said.
+        feed(&mut mapper, &mut rec, &update);
+        let live = rec.effects.iter().rev().find_map(|e| if let Effect::Progress(i) = e { i.tool.as_ref()?.wait.clone() } else { None }).unwrap();
+        assert_eq!(live.targets[0].activity.as_deref(), Some("bash · Building"));
+        assert!(live.targets[0].last_output_at.is_some());
+    }
+
+    #[test]
+    fn services_and_owed_replies_are_awaited_until_they_end() {
+        let (mut mapper, mut rec) = (Mapper::new(), Recorder::default());
+        let service = |id: &str| [start(id, "bash", json!({ "command": format!("serve {id}"), "name": id })), end(id, "bash", json!({ "service": { "name": id, "state": "running" } }))].join("\n");
+        let wait = |mapper: &mut Mapper, rec: &mut Recorder, id: &str| {
+            feed(mapper, rec, &start(id, "wait", json!({})));
+            let known = awaited(rec);
+            feed(mapper, rec, &end(id, "wait", json!({ "op": "wait", "jobs": [], "expired": true })));
+            known.into_iter().map(|(kind, id, _)| (kind, id)).collect::<Vec<_>>()
+        };
+        feed(&mut mapper, &mut rec, &[service("api"), service("web")].join("\n"));
+        assert_eq!(wait(&mut mapper, &mut rec, "w1"), [(WaitKind::Service, "api".into()), (WaitKind::Service, "web".into())]);
+        let completion = json!({ "type": "message_end", "message": { "role": "custom", "customType": "launch-completion", "content": "x", "details": { "daemons": [{ "key": "api", "state": "exited" }] } } });
+        feed(&mut mapper, &mut rec, &completion.to_string());
+        assert_eq!(wait(&mut mapper, &mut rec, "w2"), [(WaitKind::Service, "web".into())]);
+        feed(&mut mapper, &mut rec, &[start("k", "write", json!({})), end("k", "write", json!({ "proc": { "daemon": { "key": "web", "state": "exited" } } }))].join("\n"));
+
+        let sent = json!({ "message": { "op": "send", "to": "Helper", "receipts": [{ "to": "Helper", "outcome": "delivered" }, { "to": "Gone", "outcome": "failed" }] } });
+        feed(&mut mapper, &mut rec, &[start("m", "write", json!({})), end("m", "write", sent)].join("\n"));
+        assert_eq!(wait(&mut mapper, &mut rec, "w3"), [(WaitKind::Reply, "Helper".into())]);
+        let reply = json!({ "type": "irc_message", "message": { "role": "custom", "customType": "irc:incoming", "content": "pong", "details": { "from": "Helper", "message": "pong" } } });
+        feed(&mut mapper, &mut rec, &reply.to_string());
+        assert_eq!(wait(&mut mapper, &mut rec, "w4"), [], "nothing known is said to be unknown");
+    }
+
+    #[test]
+    fn a_cut_label_brings_the_whole_command_and_secrets_stay_out() {
+        let (mut mapper, mut rec) = (Mapper::new(), Recorder::default());
+        let command = "deploy --verbose --token sk-abc123def456 --all";
+        feed(&mut mapper, &mut rec, &[start("b", "bash", json!({ "command": command })), end("b", "bash", json!({ "async": { "state": "running", "jobId": "sh-1" } }))].join("\n"));
+        feed(&mut mapper, &mut rec, &[start("w", "wait", json!({})), wait_update("w", &[("sh-1", "bash", "deploy --verbose --token sk-abc12...", "running")])].join("\n"));
+        let mut item = rec.items().pop().unwrap();
+        assert_eq!(item.tool.as_ref().unwrap().wait.as_ref().unwrap().targets[0].command.as_deref(), Some(command));
+        crate::secret::Redactor::new([("API_KEY", "sk-abc123def456")]).redact_item(&mut item);
+        let brief = crate::wait::brief(&item).unwrap();
+        for json in [serde_json::to_string(&item).unwrap(), serde_json::to_string(&brief).unwrap()] {
+            assert!(!json.contains("sk-abc"), "{json}");
+            assert!(json.contains("••••API_KEY"), "{json}");
+        }
+        assert_eq!(brief.targets[0].command, None);
+    }
+
+    #[test]
+    fn an_awaited_coocoo_agent_has_its_title() {
+        let (mut mapper, mut rec) = (Mapper::new(), Recorder::default());
+        let calls = [
+            start("w1", "coocoo_wait", json!({ "agentId": "a1", "host": "here" })),
+            start("w2", "coocoo_wait", json!({ "agentId": "b2", "host": "there" })),
+        ];
+        feed(&mut mapper, &mut rec, &calls.join("\n"));
+        let named: Vec<_> = rec
+            .items()
+            .into_iter()
+            .map(|mut item| {
+                crate::wait::name_agents(&mut item, "here", |id| (id == "a1").then(|| "Fleet Coordinator".to_owned()));
+                let target = item.tool.unwrap().wait.unwrap().targets.remove(0);
+                (target.kind, target.host, target.label)
+            })
+            .collect();
+        assert_eq!(named, [(WaitKind::Agent, None, "Fleet Coordinator".into()), (WaitKind::Agent, Some("there".into()), "b2".into())]);
     }
 }

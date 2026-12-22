@@ -343,6 +343,7 @@ mod tests {
             output: None,
             duration_ms: None,
             subagents: Vec::new(),
+            wait: None,
         });
         tl.upsert(&tool).unwrap();
 
@@ -387,6 +388,7 @@ mod tests {
                 model: None,
                 session_file: None,
             }],
+            wait: None,
         });
         tl.upsert(&task).unwrap();
         for n in 0..TAIL_LEN {

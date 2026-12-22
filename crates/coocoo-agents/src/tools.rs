@@ -1882,6 +1882,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
 /// written before the work starts.
 pub(crate) const SYSTEM_APPENDIX: &str = "You run inside Coocoo, which shows this session to the user as a chat. \
 Whenever you start on a new task (a new request from the user or a Kanban card), call `coocoo_task_summary` first with one or two sentences describing it; Coocoo pins them at the top of the chat. \
+Before you wait for something, tell the user in a few words what for; do not call `wait` when only services that run until stopped are left. \
 When you need a secret (API key, token, password, private key), never ask for it in the chat or with `ask`: call `coocoo_secret_request`, which hands it to you as an env var without showing you the value. \
 Never print, echo, log or re-encode (base64, hex, substrings) a secret's value, also not from env vars or .env files. \
 A later task in this chat may start in a fresh session that does not see this conversation: when you learn something about the project that later work needs (how to build, test and deploy it, conventions, what the user prefers), add it in a few words to `AGENTS.md` in the project root, which every session reads, and keep that file short.";

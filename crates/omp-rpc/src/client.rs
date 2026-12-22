@@ -136,6 +136,8 @@ pub struct ClientOptions {
 	pub ready_timeout:   Duration,
 	/// Deadline for commands that declare none.
 	pub default_timeout: Duration,
+	/// Frames to drop unparsed, given the raw line (Coocoo addition).
+	pub skip_frame:      Option<fn(&[u8]) -> bool>,
 }
 
 impl Default for ClientOptions {
@@ -145,6 +147,7 @@ impl Default for ClientOptions {
 			uris:            Vec::new(),
 			ready_timeout:   Duration::from_secs(60),
 			default_timeout: Duration::from_secs(30),
+			skip_frame:      None,
 		}
 	}
 }
@@ -352,7 +355,12 @@ impl Shared {
 		}
 	}
 
-	fn read_loop<R: BufRead>(self: &Arc<Self>, mut reader: R, events: &Sender<Event>) -> Closure {
+	fn read_loop<R: BufRead>(
+		self: &Arc<Self>,
+		mut reader: R,
+		events: &Sender<Event>,
+		skip: Option<fn(&[u8]) -> bool>,
+	) -> Closure {
 		let mut decoder = FrameDecoder::default();
 		let mut line = Vec::new();
 		loop {
@@ -366,7 +374,7 @@ impl Shared {
 				return Closure::Closed;
 			}
 			let text = line.trim_ascii();
-			if text.is_empty() {
+			if text.is_empty() || skip.is_some_and(|skip| skip(text)) {
 				continue;
 			}
 			let raw: Value = match serde_json::from_slice(text) {
@@ -817,7 +825,7 @@ impl Client {
 		let (events, receiver) = mpsc::channel();
 		let reader_shared = Arc::clone(&shared);
 		let reader = thread::spawn(move || {
-			let closure = reader_shared.read_loop(BufReader::with_capacity(1 << 16, reader), &events);
+			let closure = reader_shared.read_loop(BufReader::with_capacity(1 << 16, reader), &events, options.skip_frame);
 			reader_shared.close(closure);
 		});
 		let mut client = Self {
