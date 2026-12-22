@@ -8,6 +8,7 @@
   import { GitBranch, Network, Users } from '../lib/icons';
   import { OPERATION_LABEL, agentGit } from '../lib/git.svelte';
   import StatusDot from './StatusDot.svelte';
+  import WaitText from './WaitText.svelte';
   import DiffCount from './DiffCount.svelte';
   import HostDot from './HostDot.svelte';
   import PrBadge from './PrBadge.svelte';
@@ -19,7 +20,7 @@
   const st = $derived(agentState(a));
   const project = $derived(fleet.project(a.hostId, a.projectId));
   const host = $derived(fleet.host(a.hostId));
-  const line2 = $derived(st === 'error' && a.error ? parseError(a.error).title : (fleet.waitLine(a) ?? a.preview ?? ''));
+  const line2 = $derived(st === 'error' && a.error ? parseError(a.error).title : (a.preview ?? ''));
   const coordinator = $derived(a.role === 'coordinator');
   const byCoordinator = $derived(!!a.parentId && fleet.coordinator(a.hostId, a.projectId)?.agentId === a.parentId);
   const git = $derived(agentGit(a, project, []));
@@ -46,7 +47,11 @@
       <span class="ellipsis">{a.title}</span>
       {#if a.pendingRequests}<span class="badge">{a.pendingRequests}</span>{/if}
     </span>
-    <span class="preview ellipsis" class:err={st === 'error'}>{byCoordinator ? (line2 ? `started by Coordinator · ${line2}` : 'started by Coordinator') : line2 || ' '}</span>
+    {#if a.wait && st === 'working'}
+      <span class="preview waits"><WaitText wait={a.wait} host={a.hostId} /></span>
+    {:else}
+      <span class="preview ellipsis" class:err={st === 'error'}>{byCoordinator ? (line2 ? `started by Coordinator · ${line2}` : 'started by Coordinator') : line2 || ' '}</span>
+    {/if}
   </span>
   <span class="c-where">
     {#if showProject}
@@ -140,6 +145,10 @@
   .preview {
     color: var(--text-3);
     font-size: var(--fs-sm);
+  }
+  .waits {
+    align-self: flex-start;
+    max-width: 100%;
   }
   .preview.err {
     color: var(--red);

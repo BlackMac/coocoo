@@ -51,5 +51,6 @@ export function describeWait(w: ToolWait, lookup: AgentLookup, done = false): { 
 /** "Waiting for cargo test · 2:14", for tooltips and one-line subtitles. */
 export function waitLine(w: ToolWait, lookup: AgentLookup, now: number): string {
   const d = describeWait(w, lookup);
-  return `${d.lead}${d.what ? ` ${d.what}` : ''}${d.note ? ` ${d.note}` : ''} · ${clock(now - w.since)}`;
+  const what = d.code ? `\`${d.what}\`` : d.what;
+  return `${d.lead}${what ? ` ${what}` : ''}${d.note ? ` ${d.note}` : ''} · ${clock(now - w.since)}`;
 }
