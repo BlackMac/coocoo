@@ -81,6 +81,8 @@ while True:
     for line in msg["message"].splitlines():
         if "The restart cut off your previous turn" in line and os.path.exists(".cut"):
             line = open(".cut").read()
+        if line == "[Coocoo daily round]" and os.path.exists(".round"):
+            line = open(".round").read()
         if line.startswith("RUN "):
             open(".cut", "w").write(line)
             said += [r for r in map(step, json.loads(line[4:])) if r]
@@ -354,6 +356,21 @@ async fn it_configures_a_coordinator_on_another_host() {
     let spawn = json!([{ "tool": "coocoo_spawn", "args": { "host": f.b_id, "projectId": f.p, "prompt": "hi" } }]);
     let refused = f.ui.result(None, &x, spawn).await;
     assert!(refused.contains(&format!("coocoo_send (agentId {}, host {})", f.c, f.b_id)), "{refused}");
+
+    // On its own round only by a rule of its own (the scripted omp takes the steps of a round from
+    // `.round`).
+    let on_round = |rule: &str| json!([{ "tool": "coocoo_coordinator_set", "args": { "host": f.b_id, "projectId": f.p, "maxAgents": 6, "rule": rule } }]);
+    let hq = f.home_a.0.join("hq");
+    f.ui.ok(None, "coordinators.rulesSave", json!({ "projectId": f.hq, "text": "## Fleet\n- Keep p at six agents\n" })).await;
+    for (rule, agents) in [("The user asked for it", 5), ("Keep p at six agents", 6)] {
+        std::fs::write(hq.join(".round"), format!("RUN {}", on_round(rule))).unwrap();
+        f.ui.ok(None, "coordinators.run", json!({ "projectId": f.hq })).await;
+        let said = f.ui.idle(None, &x).await;
+        assert_eq!(said.contains("not on your daily round"), agents == 5, "{said}");
+        let c = f.ui.ok(b, "coordinators.list", json!({ "projectId": f.p })).await[0].clone();
+        assert_eq!(c["maxAgents"], json!(agents));
+    }
+    std::fs::remove_file(hq.join(".round")).unwrap();
 
     // Its round, and never its own role.
     let round = f.ui.result(None, &x, json!([{ "tool": "coocoo_coordinator_round", "args": { "host": f.b_id, "projectId": f.p } }])).await;

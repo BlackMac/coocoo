@@ -577,7 +577,9 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   that only claims to be one is marked as not verified. In reports to the Fleet Coordinator what
   agents wrote is quoted line by line (`> `). No other agent may set up or change a scheduled run
   that prompts it.
-- **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. It
+- **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. The
+  tools that change or start other coordinators refuse during it unless `rule` quotes a line of its own
+  rules file. It
   is skipped only when nothing happened in its project and no other coordinator was active on a
   reachable host.
 - **Older hosts** answer `unknown_method`: they are `outdated`, the tools say so, and nothing is sent

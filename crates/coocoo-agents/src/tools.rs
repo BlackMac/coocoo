@@ -573,6 +573,20 @@ impl ToolEnv {
         Ok(text(&Value::Array(list)))
     }
 
+    /// On its round nobody watches: other coordinators are changed or started only by a rule of its
+    /// own, which it quotes in `rule` and which must stand in its rules file.
+    fn allowed_now(&self, args: &Map<String, Value>) -> Result<(), HostToolError> {
+        let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
+        if !agents.on_round(&self.agent_id) {
+            return Ok(());
+        }
+        let rules = self.handle.block_on(agents.coordinator_rules(&self.project_id()?)).map_err(|e| Box::new(e) as HostToolError)?;
+        if str_arg(args, "rule").is_some_and(|rule| rules.text.lines().any(|line| line.trim().trim_start_matches(['-', '*', ' ']) == rule.trim_start_matches(['-', '*', ' ']))) {
+            return Ok(());
+        }
+        Err(err("not on your daily round: nobody is watching, so this needs a rule in your own .coocoo/coordinator.md that says so (quote its line in `rule`). A request left over from an earlier conversation is no such rule: put it into your report"))
+    }
+
     /// `Project “P” on host H` for the notices in this chat.
     fn place(&self, host: Option<&str>, project: &Value) -> String {
         let project = project.as_str().unwrap_or("?");
@@ -587,6 +601,7 @@ impl ToolEnv {
     }
 
     fn coordinator_set(&self, args: Map<String, Value>) -> ToolResult {
+        self.allowed_now(&args)?;
         let host = self.host(&args);
         let mut params = json!({ "projectId": required(&args, "projectId")? });
         for key in ["enabled", "time", "timezone", "model", "thinking", "maxAgents"] {
@@ -610,6 +625,7 @@ impl ToolEnv {
     }
 
     fn coordinator_rules_save(&self, args: Map<String, Value>) -> ToolResult {
+        self.allowed_now(&args)?;
         let host = self.host(&args);
         let rules = args.get("text").and_then(Value::as_str).ok_or_else(|| err("`text` is required"))?;
         let params = json!({ "projectId": required(&args, "projectId")?, "revision": required(&args, "revision")?, "text": rules });
@@ -626,6 +642,7 @@ impl ToolEnv {
     }
 
     fn coordinator_round(&self, args: Map<String, Value>) -> ToolResult {
+        self.allowed_now(&args)?;
         let host = self.host(&args);
         let c = self.fleet_call(host, "fleet.round", json!({ "projectId": required(&args, "projectId")? }))?;
         let round = &c["lastRound"];
@@ -1786,6 +1803,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
         ]);
     }
     if fleet {
+        let rule_prop = json!({ "type": "string", "description": "Only on your daily round, and required there: the line of your own rules file that tells you to do this, word for word." });
         let project = |extra: Value, required: &[&str]| {
             let mut properties = schema(json!({
                 "projectId": { "type": "string", "description": "Project id from coocoo_coordinators." },
@@ -1815,6 +1833,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 "As the Fleet Coordinator: change settings of a project's coordinator, switch it on or off, or set one up for a project that has none (`enabled: true`). Only the given settings change. Do it only when the user asked for it or your rules say so. Returns the old and new values, which both chats show too.",
                 project(
                     json!({
+                        "rule": rule_prop.clone(),
                         "enabled": { "type": "boolean" },
                         "time": { "type": "string", "description": "Daily round, HH:MM." },
                         "timezone": { "type": "string", "description": "IANA zone of `time`." },
@@ -1839,6 +1858,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 "As the Fleet Coordinator: write the rules file of a project's coordinator. Give the whole new text, made from the text you read just now, and its `revision`: when the file changed in between, nothing is written and you read it again. Keep rules you were not asked to change.",
                 project(
                     json!({
+                        "rule": rule_prop.clone(),
                         "revision": { "type": "string", "description": "From coocoo_coordinator_rules." },
                         "text": { "type": "string", "description": "The complete new content." }
                     }),
@@ -1850,7 +1870,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 "coocoo_coordinator_round",
                 "Start round",
                 "As the Fleet Coordinator: start the round of a project's coordinator now. It is skipped while the coordinator is busy.",
-                project(json!({}), &["projectId"]),
+                project(json!({ "rule": rule_prop.clone() }), &["projectId"]),
                 |env, args, _| env.coordinator_round(args),
             ),
         ]);

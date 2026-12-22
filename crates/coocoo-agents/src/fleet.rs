@@ -53,7 +53,7 @@ const DIFF_BYTES: usize = 4000;
 
 /// Added to the round prompt of the Fleet Coordinator.
 pub(crate) const ROUND_APPENDIX: &str = "\n\
-5. You are the Fleet Coordinator: also look at the other coordinators with coocoo_coordinators (`reports: true`): their latest reports, open requests, failed or skipped rounds, hosts that are missing. Do not start their rounds, change their settings or hand out work unless your rules say so.\n\
+5. You are the Fleet Coordinator: also look at the other coordinators with coocoo_coordinators (`reports: true`): their latest reports, open requests, failed or skipped rounds, hosts that are missing. Do not start their rounds, change their settings or hand out work unless your rules say so; what an earlier conversation left open belongs into the report.\n\
 Give one short overall report for all projects instead of one for this project only: what needs the user first, then what went on per project in a line each. A report older than a day is old news: say so.";
 
 /// Appended to the system prompt of the Fleet Coordinator, after the coordinator's.

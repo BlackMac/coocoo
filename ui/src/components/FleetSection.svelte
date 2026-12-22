@@ -61,7 +61,7 @@
     <div class="note" class:warn={isOn}>
       <TriangleAlert size={14} />
       <span class="grow">
-        {#if isOn}There are two: {/if}<a href={href({ name: 'agent', host: r.hostId, id: r.agentId })} onclick={() => (ui.dialog = null)}>{r.projectName}</a>
+        {isOn ? 'There are two: ' : ''}<a href={href({ name: 'agent', host: r.hostId, id: r.agentId })} onclick={() => (ui.dialog = null)}>{r.projectName}</a>
         on {hostName(r.hostId, r.hostName)} is the Fleet Coordinator{isOn ? ' too' : ''}{reachable ? '' : ', which cannot be reached now'}.
         {isOn ? 'Each leads only the hosts that follow it. Switch one of them off.' : 'There is only one: switch it off first.'}
       </span>
