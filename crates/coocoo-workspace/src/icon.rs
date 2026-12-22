@@ -3,7 +3,8 @@
 //! `mipmap-*`, macOS `Bundle/`/`Resources/`, …), in the project root or one directory down
 //! (monorepos: `cockpit/public/icons/`). macOS `.icns` files count with any name and are served
 //! as one of the PNGs they hold. Without any of these, the app icon of an Xcode asset catalog
-//! (`*.xcassets/*.appiconset`) a few directories down is used.
+//! (`*.xcassets/*.appiconset`) a few directories down is used. Git repositories inside the project
+//! are other projects and not searched ([`own_repository`]).
 
 use std::collections::VecDeque;
 use std::fs::{File, Metadata};
@@ -104,8 +105,16 @@ fn find_blocking(root: &Path) -> Option<ProjectIcon> {
     }
 }
 
+/// Whether `dir`, below the project root, is a git repository of its own: a folder that merely
+/// collects projects must not get one of their icons. A submodule has a `.git` file instead and
+/// belongs to the project.
+fn own_repository(dir: &Path) -> bool {
+    dir.join(".git").is_dir()
+}
+
 /// Considers the icon files at the `DIRS` places below `root/base` (only those whose first
-/// directory exists); returns the directories (and symlinks) directly in `root/base`.
+/// directory exists and is no repository of its own); returns the directories (and symlinks)
+/// directly in `root/base`, without such repositories.
 fn search(root: &Path, base: &str, (depth, base_rank): (usize, usize), best: &mut Best) -> Vec<String> {
     let mut subdirs = Vec::new();
     for (dir_rank, sub) in DIRS.iter().enumerate() {
@@ -120,7 +129,7 @@ fn search(root: &Path, base: &str, (depth, base_rank): (usize, usize), best: &mu
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let Some(file_name) = file_name.to_str() else { continue };
-            if sub.is_empty() && entry.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink()) {
+            if sub.is_empty() && entry.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink()) && !own_repository(&entry.path()) {
                 subdirs.push(file_name.to_owned());
             }
             let lower = file_name.to_ascii_lowercase();
@@ -227,7 +236,8 @@ fn icns_png(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
 
 /// The app icon of the shallowest Xcode asset catalog (`*.xcassets`) up to `CATALOG_DEPTH`
 /// directories below the root, breadth first by name, reading at most `CATALOG_LISTINGS`
-/// directories. Hidden directories, `SKIP` names and bundles are not entered.
+/// directories. Hidden directories, `SKIP` names, bundles and repositories of their own are not
+/// entered.
 fn find_app_icon_set(root: &Path) -> Option<ProjectIcon> {
     let mut queue = VecDeque::from([(String::new(), 0)]);
     let mut listings = 0;
@@ -252,7 +262,7 @@ fn find_app_icon_set(root: &Path) -> Option<ProjectIcon> {
                     }
                 }
                 Some(ext) if CATALOG_SKIP_EXTS.contains(&ext) => {}
-                _ if depth < CATALOG_DEPTH => queue.push_back((child, depth + 1)),
+                _ if depth < CATALOG_DEPTH && !own_repository(&root.join(&child)) => queue.push_back((child, depth + 1)),
                 _ => {}
             }
         }
@@ -519,6 +529,29 @@ mod tests {
         assert_eq!(found(&["web/public/favicon.svg", "favicon.svg"]).as_deref(), Some("favicon.svg"));
         assert_eq!(found(&["b/public/favicon.png", "a/public/favicon.png"]).as_deref(), Some("a/public/favicon.png"));
         assert_eq!(found(&["node_modules/favicon.svg", ".hidden/favicon.svg", "a/x/favicon.svg"]), None);
+    }
+
+    #[test]
+    fn other_repositories_inside_are_not_searched() {
+        // A folder that collects projects, one of them named like a searched place.
+        assert_eq!(found(&["VoltPlan/.git/HEAD", "VoltPlan/public/favicon.svg", "web/.git/HEAD", "web/favicon.svg"]), None);
+        // A monorepo's subfolder and a submodule (`.git` file) belong to the project.
+        let mixed = ["other/.git/HEAD", "other/favicon.svg", ".git/HEAD"];
+        assert_eq!(found(&[&mixed[..], &["ui/public/favicon.png"]].concat()).as_deref(), Some("ui/public/favicon.png"));
+        assert_eq!(found(&[&mixed[..], &["sub/.git", "sub/public/favicon.png"]].concat()).as_deref(), Some("sub/public/favicon.png"));
+
+        // The same for asset catalogs, at any depth.
+        let catalog = |marker: &str| {
+            let root = project(&[".git/HEAD", marker]);
+            put(&root, "apps/ios/Assets.xcassets/AppIcon.appiconset/Icon.png", &png(32, false));
+            let icon = find_blocking(&root).map(|i| i.path);
+            std::fs::remove_dir_all(root).ok();
+            icon
+        };
+        assert_eq!(catalog("apps/ios/.git/HEAD"), None);
+        for belongs in ["apps/ios/.git", "apps/ios/README.md"] {
+            assert_eq!(catalog(belongs).as_deref(), Some("apps/ios/Assets.xcassets/AppIcon.appiconset/Icon.png"), "{belongs}");
+        }
     }
 
     #[test]
