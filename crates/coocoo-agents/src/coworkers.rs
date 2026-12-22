@@ -2,7 +2,8 @@
 //! working in the same directory in its system prompt ([`Agents::coworker_prompt`]), so a new
 //! agent knows from its first step and a resumed one gets the current list. Agents already
 //! running are told about a newcomer ([`Agents::announce_newcomer`]): as an `aside` while in a
-//! turn, else at the start of their next turn, so nobody is woken for it.
+//! turn, else at the start of their next turn, so nobody is woken for it. The agent that started
+//! the newcomer learns it from its `coocoo_spawn` result instead ([`Agents::shared_working_copy`]).
 
 use std::sync::Arc;
 
@@ -75,7 +76,8 @@ impl Agents {
         Some(text)
     }
 
-    /// Tell the agents already working in the new `agent`'s working copy that it joined.
+    /// Tell the agents already working in the new `agent`'s working copy that it joined, except
+    /// the one that started it (its spawn result says so, see [`Self::shared_working_copy`]).
     pub(crate) fn announce_newcomer(&self, agent: &Agent) {
         let new = agent.summary();
         let notice = format!(
@@ -83,9 +85,25 @@ impl Agents {
             new.cwd, new.title, new.id
         );
         for (other, _) in self.coworkers(&new) {
+            if new.parent_id.as_deref() == Some(other.id.as_str()) {
+                continue;
+            }
             other.state.lock().notices.push(notice.clone());
             self.deliver_notices(&other);
         }
+    }
+
+    /// For the result of `starter`'s `coocoo_spawn`: the rules for sharing, when the `started`
+    /// agent of this host works in `starter`'s working copy.
+    pub(crate) fn shared_working_copy(&self, starter: &str, started: &str) -> Option<String> {
+        let (me, new) = (self.summary(starter)?, self.summary(started)?);
+        same_working_copy(&me, &new).then(|| {
+            format!(
+                "It works in your working copy ({}): its changes are not yours, commit only the files and hunks you changed \
+                 yourself, and do not switch the branch.",
+                new.cwd
+            )
+        })
     }
 
     /// Send `agent`'s queued notices as one `aside` while it is in a turn (it reads them at its
@@ -137,5 +155,37 @@ mod tests {
         // Without a project a parent directory (say $HOME) does not claim everything below it.
         assert!(!same_working_copy(&agent("/home/u", None), &agent("/home/u/x", None)));
         assert!(same_working_copy(&agent("/home/u/x", None), &agent("/home/u/x", None)));
+    }
+
+    #[test]
+    fn the_starter_learns_of_a_shared_working_copy_from_the_spawn_result() {
+        use coocoo_proto::{Emitter, Paths};
+
+        use crate::state::State;
+
+        let root = std::env::temp_dir().join(format!("coocoo-coworkers-{}", coocoo_proto::util::new_id()));
+        let agents = Agents::new(Emitter::new("h", 16), &Paths::under(root.clone()), crate::AgentsConfig::default());
+        let add = |id: &str, cwd: &str, parent: Option<&str>| {
+            let mut s = agent(cwd, Some("p"));
+            (s.id, s.title, s.parent_id) = (id.into(), id.into(), parent.map(str::to_owned));
+            let a = Arc::new(Agent::new(agents.root.join(id), State::new(s, Life::Hibernated)));
+            agents.agents.write().insert(id.into(), a.clone());
+            a
+        };
+        let starter = add("starter", "/p/app", None);
+        let other = add("other", "/p/app", None);
+        let helper = add("helper", "/p/app", Some("starter"));
+        agents.announce_newcomer(&helper);
+        assert!(starter.state.lock().notices.is_empty(), "the starter is not told about its own agent");
+        let notices = other.state.lock().notices.clone();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("agent `helper`"));
+
+        let hint = agents.shared_working_copy("starter", "helper").expect("a hint for a shared working copy");
+        assert!(hint.starts_with("It works in your working copy (/p/app)"), "{hint}");
+        add("in-worktree", "/wt/app-feature", Some("starter"));
+        assert_eq!(agents.shared_working_copy("starter", "in-worktree"), None);
+        assert_eq!(agents.shared_working_copy("starter", "on-another-host"), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -309,16 +309,18 @@ impl ToolEnv {
             });
             let card = self.call(host.clone(), "boards.cardStart", start)?;
             let next = self.after_handing_out(host.as_deref(), card["agentId"].as_str(), "Call coocoo_wait with this agentId to get its answer.");
-            return Ok(text(&json!({
+            let mut result = json!({
                 "agentId": card["agentId"],
                 "title": card["agentTitle"],
                 "card": card["title"],
                 "next": format!("The agent is working on the card, which is in Doing now. {next}"),
-            })));
+            });
+            self.note_shared_working_copy(&agents, host.as_deref(), &mut result);
+            return Ok(text(&result));
         }
         let summary = self.call(host.clone(), "agents.create", params)?;
         let next = self.after_handing_out(host.as_deref(), summary["id"].as_str(), "Call coocoo_wait with this agentId (and host) to get its answer.");
-        Ok(text(&json!({
+        let mut result = json!({
             "agentId": summary["id"],
             "host": summary["hostId"],
             "title": summary["title"],
@@ -326,7 +328,20 @@ impl ToolEnv {
             "cwd": summary["cwd"],
             "branch": summary.pointer("/worktree/branch"),
             "next": format!("The agent is working on the prompt. {next}"),
-        })))
+        });
+        self.note_shared_working_copy(&agents, host.as_deref(), &mut result);
+        Ok(text(&result))
+    }
+
+    /// Add `workingCopy` to a `coocoo_spawn` result when the started agent shares this agent's
+    /// working copy (it is not told about its own agent otherwise). Another host's agents never do.
+    fn note_shared_working_copy(&self, agents: &Agents, host: Option<&str>, result: &mut Value) {
+        if host.is_some() {
+            return;
+        }
+        if let Some(note) = result["agentId"].as_str().and_then(|id| agents.shared_working_copy(&self.agent_id, id)) {
+            result["workingCopy"] = Value::String(note);
+        }
     }
 
     fn send(&self, args: Map<String, Value>) -> ToolResult {
