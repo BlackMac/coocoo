@@ -201,6 +201,7 @@ impl Agents {
             "coordinators.run" => {
                 let ProjectParams { project_id } = params(p)?;
                 let coordinator = self.coordinator(&project_id)?;
+                self.project(&project_id).await?;
                 if !coordinator.enabled {
                     return Err(ApiError::conflict("the coordinator is switched off"));
                 }
@@ -438,8 +439,16 @@ impl Agents {
         }
     }
 
-    /// The coordinator's agent was archived or deleted: the coordinator is off.
-    pub(crate) fn coordinator_agent_gone(&self, agent: &Arc<Agent>) {
+    /// The coordinator's agent was archived or deleted: the coordinator is off. Not so once its
+    /// project was removed: that is clearing up, not switching it off, so the record keeps what
+    /// the user chose for when the directory is added again.
+    pub(crate) async fn coordinator_agent_gone(&self, agent: &Arc<Agent>) {
+        let project_id =
+            self.coordinators.lock().iter().find(|c| c.agent_id == agent.id && c.enabled).map(|c| c.project_id.clone());
+        let Some(project_id) = project_id else { return };
+        if self.project_removed(&project_id).await {
+            return;
+        }
         let now = now_ms();
         let result = self.edit_coordinators(|list| match list.iter_mut().find(|c| c.agent_id == agent.id && c.enabled) {
             Some(c) => {
@@ -456,6 +465,11 @@ impl Agents {
             Ok(false) => {}
             Err(err) => tracing::warn!(agent = %agent.id, %err, "could not switch the coordinator off"),
         }
+    }
+
+    /// Whether this host no longer has the project (`projects.remove`).
+    async fn project_removed(&self, project_id: &str) -> bool {
+        self.project(project_id).await.is_err_and(|err| err.code == "not_found")
     }
 
     // ─── fresh sessions ───────────────────────────────────────────────────────────────────
@@ -491,6 +505,7 @@ impl Agents {
 
     /// Start every due round. Each coordinator moves on to its next time before its round
     /// starts, so none runs twice and rounds missed while the daemon was down collapse into one.
+    /// A removed project's coordinator gets no round and no next time.
     pub(crate) fn run_due_rounds(self: &Arc<Self>) {
         if self.draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
@@ -511,7 +526,28 @@ impl Agents {
         });
         for coordinator in due {
             let me = self.clone();
-            self.handle().spawn(async move { me.run_round(coordinator, false).await });
+            self.handle().spawn(async move {
+                if me.project_removed(&coordinator.project_id).await {
+                    me.stop_rounds(&coordinator.project_id);
+                } else {
+                    me.run_round(coordinator, false).await;
+                }
+            });
+        }
+    }
+
+    /// No further rounds for this coordinator. It stays switched on or off as it was, which
+    /// decides what a project added again in its directory gets ([`Self::project_added`]).
+    fn stop_rounds(&self, project_id: &str) {
+        let result = self.edit_coordinators(|list| match list.iter_mut().find(|c| c.project_id == project_id) {
+            Some(c) => {
+                c.next_round_at = None;
+                Ok(((), vec![c.project_id.clone()]))
+            }
+            None => Ok(((), Vec::new())),
+        });
+        if let Err(err) = result {
+            tracing::warn!(project = %project_id, %err, "could not stop the rounds of a removed project's coordinator");
         }
     }
 

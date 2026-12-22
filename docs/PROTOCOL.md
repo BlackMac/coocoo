@@ -388,7 +388,10 @@ and does not fail `projects.add`.
   `topic: "coordinator-report"`. `lastRound` is a `ScheduleRun`; the round is `skipped` while the
   agent is `starting`, `running` or `waiting`, and while nothing happened in the project since the
   last round ended (`lookedAt`): no other agent of it was active and no card but the report changed.
-  Every round is a `coordinator.round` usage-log event.
+  Every round is a `coordinator.round` usage-log event. A removed project's coordinator gets none:
+  its `nextRoundAt` is dropped when the next one comes due, and `coordinators.run` answers
+  `not_found`. The record keeps `enabled` (archiving or deleting its left-over agent does not
+  switch it off), which decides what the directory gets when added again.
 - **A fresh session per day.** The coordinator's first prompt on a new day in `timezone`
   (`sessionDay`) starts a fresh omp session like `context: "fresh"` when it is between turns
   (usage-log trigger `day`); later prompts of the day go on in it. A report (below) never starts

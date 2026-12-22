@@ -371,7 +371,7 @@ impl Agents {
                 let IdParams { id } = params(p)?;
                 let agent = self.get(&id)?;
                 self.stop_process(&agent, Life::Stopped, Some("Archived".to_owned())).await?;
-                self.coordinator_agent_gone(&agent);
+                self.coordinator_agent_gone(&agent).await;
                 self.reports_target_gone(&agent.id);
                 self.relays_owner_gone(&agent);
                 ok(agent.summary())
@@ -1012,7 +1012,7 @@ impl Agents {
 
     async fn delete(&self, p: DeleteParams) -> ApiResult<Value> {
         let agent = self.get(&p.id)?;
-        self.coordinator_agent_gone(&agent);
+        self.coordinator_agent_gone(&agent).await;
         self.relays_owner_gone(&agent);
         // Hibernate first: if removing the worktree fails, the agent stays intact and resumable.
         self.stop_process(&agent, Life::Hibernated, None).await?;

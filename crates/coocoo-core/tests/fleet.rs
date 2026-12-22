@@ -532,6 +532,61 @@ async fn new_projects_get_a_coordinator() {
     daemon.shutdown().await;
 }
 
+/// A removed project's coordinator gets no round, also when it was removed while an older daemon
+/// ran; it stays on, so adding the directory again sets up a new one, even after its left-over
+/// agent was deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_projects_get_no_rounds() {
+    let home = TempHome::new("rounds");
+    let daemon = start(&home, "127.0.0.1:0").await;
+    let mut client = Client::connect(&daemon).await;
+    let mut ids = Vec::new();
+    for name in ["gone", "kept"] {
+        let dir = home.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        ids.push(client.call(None, "projects.add", json!({ "path": dir })).await.unwrap()["id"].clone());
+    }
+    client.call(None, "projects.remove", json!({ "id": ids[0] })).await.unwrap();
+    let err = client.call(None, "coordinators.run", json!({ "projectId": ids[0] })).await.unwrap_err();
+    assert_eq!(err["code"], json!("not_found"));
+    daemon.shutdown().await;
+    drop(daemon);
+
+    // Both rounds are overdue when the daemon starts again.
+    let file = home.paths().data_dir.join("coordinators.json");
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for c in stored.as_array_mut().unwrap() {
+        c["nextRoundAt"] = json!(1);
+    }
+    std::fs::write(&file, stored.to_string()).unwrap();
+    let daemon = start(&home, "127.0.0.1:0").await;
+    let mut client = Client::connect(&daemon).await;
+
+    let deadline = tokio::time::Instant::now() + STEP;
+    let (gone, kept) = loop {
+        let list = client.call(None, "coordinators.list", json!({})).await.unwrap();
+        let of = |id: &Value| list.as_array().unwrap().iter().find(|c| c["projectId"] == *id).unwrap().clone();
+        let (gone, kept) = (of(&ids[0]), of(&ids[1]));
+        if gone.get("nextRoundAt").is_none() && kept.get("lastRound").is_some() {
+            break (gone, kept);
+        }
+        assert!(tokio::time::Instant::now() < deadline, "rounds still due: {list}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(gone.get("lastRound").is_none(), "no round for a removed project: {gone}");
+    assert_eq!(gone["enabled"], json!(true), "{gone}");
+    assert_eq!(kept["lastRound"]["outcome"], json!("skipped"), "{kept}");
+    assert!(kept["nextRoundAt"].as_i64().unwrap() > 1, "{kept}");
+
+    client.call(None, "agents.delete", json!({ "id": gone["agentId"] })).await.unwrap();
+    let readded = client.call(None, "projects.add", json!({ "path": home.0.join("gone") })).await.unwrap();
+    let new = client.call(None, "coordinators.list", json!({ "projectId": readded["id"] })).await.unwrap();
+    assert_eq!(new[0]["enabled"], json!(true), "{new}");
+    assert!(new[0]["nextRoundAt"].is_i64(), "{new}");
+
+    daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_daemon_fleet() {
     let home_a = TempHome::new("a");
