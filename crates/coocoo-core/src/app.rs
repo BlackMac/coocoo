@@ -11,7 +11,7 @@ use coocoo_browser::Browser;
 use coocoo_proto::bus::encode_event;
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::orchestrator::BoxFuture;
-use coocoo_proto::insights::{ORIGIN, Origin, TOOL_AGENT, current_origin};
+use coocoo_proto::insights::{Actor, ORIGIN, Origin, PEER_HOST, TOOL_AGENT, current_origin};
 use coocoo_proto::{
     ApiError, ApiResult, ConnSink, Emitter, FolderChange, HostInfo, HostKind, Orchestrator, PROTOCOL_VERSION, Paths, Project, Response, RulesMove,
     events,
@@ -66,6 +66,8 @@ pub(crate) struct ConnState {
     pub scope_local: AtomicBool,
     /// The connection is a peer daemon's link: its requests are never forwarded further.
     pub peer: AtomicBool,
+    /// The host id that daemon gave with `system.subscribe` (older ones give none).
+    pub peer_host: Mutex<Option<String>>,
     /// `(client id, device)` the client named in `system.hello`, for the usage log.
     pub client: Mutex<Option<(String, String)>>,
     /// Addresses of the underlying TCP connection.
@@ -85,6 +87,7 @@ impl ConnState {
             device: client.as_ref().map(|(_, device)| device.clone()),
             client_id: client.map(|(id, _)| id),
             agent_id: None,
+            fleet: false,
         })
     }
 }
@@ -236,9 +239,19 @@ impl App {
     /// events it causes carry the same actor, and is recorded in the usage log by the host that
     /// executes it. Nested calls (a handler calling another method) are not recorded again.
     pub async fn call(self: &Arc<Self>, caller: &Caller, host: Option<String>, method: &str, params: Value) -> ApiResult<Reply> {
-        match caller.origin.clone().filter(|_| current_origin().is_none()) {
-            Some(origin) => ORIGIN.scope(origin.clone(), self.route(caller, host, method, params, Some(origin))).await,
-            None => self.route(caller, host, method, params, None).await,
+        let handled = async {
+            match caller.origin.clone().filter(|_| current_origin().is_none()) {
+                Some(origin) => ORIGIN.scope(origin.clone(), self.route(caller, host, method, params, Some(origin))).await,
+                None => self.route(caller, host, method, params, None).await,
+            }
+        };
+        match caller.conn.as_ref().filter(|c| c.peer.load(Ordering::Relaxed)) {
+            // Whoever a peer says is asking, it is somebody on that peer.
+            Some(conn) => {
+                let peer = conn.peer_host.lock().clone().unwrap_or_default();
+                PEER_HOST.scope(peer, handled).await
+            }
+            None => handled.await,
         }
     }
 
@@ -249,6 +262,10 @@ impl App {
                     return Err(ApiError::new("forbidden", "requests from peer links are never forwarded"));
                 }
                 let link = self.peer(&host).ok_or_else(|| ApiError::not_found(format_args!("host {host}")))?;
+                let origin = origin.map(|o| {
+                    let fleet = o.actor == Actor::Agent && o.agent_id.as_deref().is_some_and(|id| self.agents.is_fleet_coordinator(id));
+                    Origin { fleet, ..o }
+                });
                 link.forward(&caller.sink, method, params, origin).await
             }
             _ => {
@@ -273,7 +290,7 @@ impl App {
             "projects" if method == "projects.setPath" => self.set_project_path(params).await,
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
-            "agents" | "boards" | "schedules" | "secrets" | "coordinators" => self.agents.dispatch(method, params).await,
+            "agents" | "boards" | "schedules" | "secrets" | "coordinators" | "fleet" => self.agents.dispatch(method, params).await,
             "browser" => self.browser.dispatch(method, params, &caller.sink).await,
             "push" => self.push.dispatch(method, params).await,
             "insights" => self.insights_method(caller, method, params).await,
@@ -343,12 +360,18 @@ impl App {
                 #[derive(Deserialize)]
                 struct P {
                     scope: Scope,
+                    /// The peer daemon's host id.
+                    host: Option<String>,
                 }
                 let p: P = params(p)?;
+                if p.host.as_ref() == Some(&self.host_id) {
+                    return Err(ApiError::invalid("a peer link cannot take this daemon's own host id"));
+                }
                 if let Some(conn) = &caller.conn {
                     let local = matches!(p.scope, Scope::Local);
                     conn.scope_local.store(local, Ordering::Relaxed);
                     if local {
+                        *conn.peer_host.lock() = p.host.filter(|h| !h.is_empty());
                         conn.peer.store(true, Ordering::Relaxed);
                         if let Some(addr) = conn.addr {
                             self.listen.link_opened(caller.sink.id, addr.local);
@@ -380,6 +403,9 @@ impl App {
                     let idx = peers.iter().position(|l| l.id() == id).ok_or_else(|| ApiError::not_found(format_args!("host {id}")))?;
                     peers.remove(idx)
                 };
+                // A Fleet Coordinator of this host no longer leads that one (older daemons know
+                // no such method; an unreachable one is released there by the user).
+                let _ = tokio::time::timeout(Duration::from_secs(3), link.request("fleet.leave", json!({}))).await;
                 link.stop();
                 self.save_config();
                 self.emit_fleet(events::HOST_REMOVED, &json!({ "id": id }));

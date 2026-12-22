@@ -11,6 +11,7 @@
 //!   (a card that moves because an agent was started for it) carry the same actor.
 //! - [`TOOL_AGENT`]: set by an agent's host tools around their routed calls, so the daemon can
 //!   tell an agent's action from its own housekeeping.
+//! - [`PEER_HOST`]: set around a request that came over a peer link.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -43,15 +44,19 @@ pub struct Origin {
     /// The acting agent (agents only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// The acting agent is the Fleet Coordinator of the daemon that forwards the request (set by
+    /// that daemon, never by the agent). The receiving daemon checks it against its own record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fleet: bool,
 }
 
 impl Origin {
     pub fn agent(agent_id: impl Into<String>) -> Self {
-        Self { actor: Actor::Agent, device: None, client_id: None, agent_id: Some(agent_id.into()) }
+        Self { actor: Actor::Agent, device: None, client_id: None, agent_id: Some(agent_id.into()), fleet: false }
     }
 
     pub fn daemon() -> Self {
-        Self { actor: Actor::Daemon, device: None, client_id: None, agent_id: None }
+        Self { actor: Actor::Daemon, device: None, client_id: None, agent_id: None, fleet: false }
     }
 }
 
@@ -60,6 +65,14 @@ tokio::task_local! {
     pub static ORIGIN: Origin;
     /// Agent whose host tool issued the routed call running in this task.
     pub static TOOL_AGENT: String;
+    /// Host whose peer link the request being handled came over (as that link named itself;
+    /// empty when it did not). Unset for requests of this daemon's own clients and agents.
+    pub static PEER_HOST: String;
+}
+
+/// The linked host the current request came from; `None` for local requests.
+pub fn current_peer() -> Option<String> {
+    PEER_HOST.try_with(Clone::clone).ok()
 }
 
 /// The origin of the work in the current task, if a request scoped one.
@@ -211,7 +224,7 @@ mod tests {
 
     #[tokio::test]
     async fn events_take_the_scoped_origin() {
-        let origin = Origin { actor: Actor::User, device: Some("phone".into()), client_id: Some("c1".into()), agent_id: None };
+        let origin = Origin { actor: Actor::User, device: Some("phone".into()), client_id: Some("c1".into()), agent_id: None, fleet: false };
         let event = ORIGIN.scope(origin, async { InsightEvent::new("card.move") }).await;
         assert_eq!((event.actor, event.device.as_deref()), (Actor::User, Some("phone")));
         assert_eq!(InsightEvent::new("turn.end").actor, Actor::Daemon);

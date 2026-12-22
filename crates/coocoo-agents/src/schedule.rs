@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use coocoo_proto::error::{ok, params};
-use coocoo_proto::insights::InsightEvent;
+use coocoo_proto::insights::{Actor, InsightEvent, current_origin};
 use coocoo_proto::util::{new_id, now_ms, read_json, write_json_atomic};
 use coocoo_proto::{AgentRef, AgentStatus, ApiError, ApiResult, ItemKind, RunOutcome, Schedule, ScheduleRun, SchedulesEvent, events};
 use jiff::Timestamp;
@@ -221,7 +221,7 @@ impl Agents {
     }
 
     /// The agent a schedule prompts: one of the project's, not archived.
-    fn schedule_target(&self, project_id: &str, agent_id: &str) -> ApiResult<AgentRef> {
+    pub(crate) fn schedule_target(&self, project_id: &str, agent_id: &str) -> ApiResult<AgentRef> {
         let agent = self.get(agent_id)?;
         let summary = agent.summary();
         if summary.project_id.as_deref() != Some(project_id) {
@@ -230,7 +230,18 @@ impl Agents {
         if agent.state.lock().life == Life::Stopped {
             return Err(ApiError::conflict(format!("agent “{}” is archived", summary.title)));
         }
+        self.may_schedule_for(agent_id)?;
         Ok(AgentRef { id: summary.id, title: summary.title })
+    }
+
+    /// A scheduled prompt reads like one of the user's, so no other agent may set one up (or
+    /// change one) for the Fleet Coordinator.
+    fn may_schedule_for(&self, target: &str) -> ApiResult<()> {
+        let by_other = current_origin().is_some_and(|o| o.actor == Actor::Agent && o.agent_id.as_deref() != Some(target));
+        if by_other && self.is_fleet_coordinator(target) {
+            return Err(ApiError::new("forbidden", "only the user and the Fleet Coordinator itself schedule prompts for it; message it instead"));
+        }
+        Ok(())
     }
 
     async fn schedule_add(&self, p: AddParams) -> ApiResult<Schedule> {
@@ -301,6 +312,10 @@ impl Agents {
         let now = now_ms();
         let at = p.at.map(|at| check_at(at, now)).transpose()?;
         let target = p.agent_id.as_deref().map(|id| if id.is_empty() { Ok(None) } else { self.schedule_target(&p.project_id, id).map(Some) }).transpose()?;
+        let current = self.find_schedule(&p.project_id, &p.schedule_id)?.agent_id;
+        if let Some(current) = current {
+            self.may_schedule_for(&current)?;
+        }
         let retimed = cron.is_some() || at.is_some() || timezone.is_some() || p.enabled.is_some();
         self.edit_schedules(|list| {
             let current = list

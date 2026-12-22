@@ -25,7 +25,7 @@ use std::time::Duration;
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::util::{new_id, now_ms};
 use coocoo_proto::{
-    AgentRef, ApiError, ApiResult, Project, SecretFile, SecretFileTarget, SecretFormat, SecretInfo, SecretUiPayload,
+    AgentRef, ApiError, ApiResult, Project, RequestRelay, SecretFile, SecretFileTarget, SecretFormat, SecretInfo, SecretUiPayload,
     SecretsEvent, TimelineItem, UiRequest, events,
 };
 use omp_rpc::HostToolContext;
@@ -976,34 +976,48 @@ End your turn now with a one-line note; Coocoo restarts your session and tells y
     /// may name a copy another agent passed on ([`crate::relay`]): the value then goes to the
     /// store for the asking agent, and the agent with the copy learns only that it was saved.
     async fn provide_secret(self: &Arc<Self>, p: ProvideParams) -> ApiResult<Value> {
+        self.refuse_agent("providing a secret")?;
         let shown = self.get(&p.id)?;
         let (agent, request_id, by) = match self.relay_of(&shown, &p.request_id) {
+            // The value goes to the asking agent's host and is kept there only.
+            Some(RequestRelay { host_id: Some(host), agent_id, request_id, .. }) if relay_is_secret(&shown, &p.request_id) => {
+                check_value(&p.value)?;
+                let answer = json!({ "agentId": agent_id, "requestId": request_id, "value": p.value });
+                return self.answer_there(&shown, &p.request_id, &host, "fleet.provide", answer).await;
+            }
             Some(relay) if relay_is_secret(&shown, &p.request_id) => (self.get(&relay.agent_id)?, relay.request_id, By::Relay(shown.id.clone())),
             Some(_) => return Err(ApiError::invalid("this request is no secret request")),
             None => (shown.clone(), p.request_id.clone(), By::User),
         };
-        check_value(&p.value)?;
+        let provided = self.provide_for(&agent, &request_id, p.value, by.clone()).await;
+        if by != By::User && provided.as_ref().is_err_and(|e| e.code == "not_found") {
+            // Answered or withdrawn meanwhile: the copy must not linger.
+            self.drop_relay(&shown, &p.request_id);
+        }
+        provided
+    }
+
+    /// Save `value` for the open secret request `request_id` of `agent`; `by`: in which chat the
+    /// user gave it.
+    pub(crate) async fn provide_for(self: &Arc<Self>, agent: &Arc<Agent>, request_id: &str, value: String, by: By) -> ApiResult<Value> {
+        check_value(&value)?;
         let summary = agent.summary();
         let project_id = summary.project_id.clone().ok_or_else(|| ApiError::conflict("the agent left its project"))?;
         // Claimed while saving, so an answer in the other chat cannot save a second value.
         let waiter = {
             let mut waiters = self.secret_waiters.lock();
-            match waiters.get(&request_id) {
-                Some(w) if w.agent_id == agent.id => waiters.remove(&request_id),
+            match waiters.get(request_id) {
+                Some(w) if w.agent_id == agent.id => waiters.remove(request_id),
                 _ => None,
             }
         };
         let Some(waiter) = waiter else {
-            if by != By::User {
-                // Answered or withdrawn meanwhile: the copy must not linger.
-                self.drop_relay(&shown, &p.request_id);
-            }
-            return Err(ApiError::not_found(format_args!("secret request {}", p.request_id)));
+            return Err(ApiError::not_found(format_args!("secret request {request_id}")));
         };
         let spec = SetSpec {
             project_id,
             name: waiter.name.clone(),
-            value: Some(p.value),
+            value: Some(value),
             file: waiter.file.clone().map(|f| (PathBuf::from(&summary.cwd), f)),
             by: Some(AgentRef { id: summary.id.clone(), title: summary.title.clone() }),
         };
@@ -1012,16 +1026,16 @@ End your turn now with a one-line note; Coocoo restarts your session and tells y
             Ok(Ok(saved)) => saved,
             Ok(Err(err)) | Err(err) => {
                 // Still open: the user may try again.
-                self.secret_waiters.lock().insert(request_id, waiter);
+                self.secret_waiters.lock().insert(request_id.to_owned(), waiter);
                 return Err(err);
             }
         };
-        let resolved = agent.state.lock().resolve_request(&request_id);
+        let resolved = agent.state.lock().resolve_request(request_id);
         if let Some(request) = &resolved {
             self.emit_resolved(&agent.id, &request.id);
             // Only that it was saved: the value never reaches another agent.
-            self.request_closed(&agent, request, End::Answered { answer: "saved".to_owned(), by });
-            self.changed(&agent);
+            self.request_closed(agent, request, End::Answered { answer: "saved".to_owned(), by });
+            self.changed(agent);
         }
         let _ = waiter.tx.send(Answer::Provided(saved));
         Ok(json!({}))

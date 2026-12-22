@@ -14,6 +14,10 @@
 //!   first answers the agent; closing the original closes every copy ([`Agents::request_closed`])
 //!   with a note in the manager's chat and a report of the outcome. A secret's value goes from
 //!   the dialog to the store only (`secrets.provide`); the manager learns "saved" or "declined".
+//! - **Linked hosts**: the Fleet Coordinator acts on the requests in other coordinators' chats
+//!   ([`crate::fleet`]), their own and copies they passed on, which stand for the original. A copy
+//!   of another host's request carries that host (`relay.hostId`); its answer is forwarded there,
+//!   and what became of the original comes back through [`crate::mailbox`].
 //! - **Restarts**: dialogs die with the daemon, so copies cannot outlive it. The next start
 //!   closes them with a note and marks the asking agent ([`RelayAgain`]): the request it opens
 //!   in its resumed turn is passed on to the same chat again.
@@ -46,6 +50,9 @@ const DATA_URI_BYTES: usize = 200;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RelayAgain {
     pub owner_id: String,
+    /// The owner's host, when it is a linked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -309,7 +316,7 @@ impl Agents {
             return;
         }
         let Ok(agent) = self.get(&agent.id) else { return };
-        let title_of = |id: &str| self.summary(id).map_or_else(|| "another agent".to_owned(), |s| format!("“{}”", s.title));
+        let title_of = |id: &str| self.agent_label(id);
         let secret = (request.method == "secret").then(|| payload_str(request, "name").unwrap_or("the secret").to_owned());
         // Who decided in the user's name, in the asking agent's chat.
         let attribution = match (&end, &secret) {
@@ -323,6 +330,23 @@ impl Agents {
             self.notice_later(&agent, text);
         }
         let title = agent.summary().title;
+        let closed_report = |text: String| Report {
+            agent_id: agent.id.clone(),
+            title: title.clone(),
+            outcome: Outcome::Closed,
+            text: Some(text),
+            error: None,
+            quiet: false,
+            at: now_ms(),
+            request_id: Some(request.id.clone()),
+            host: None,
+            more: false,
+            foreign: false,
+        };
+        self.mail_closed(&agent.id, &request.id, |owner| {
+            let (notice, report) = closed_texts(&end, secret.as_deref(), owner, &title, &title_of);
+            (notice, report.map(closed_report))
+        });
         for owner in self.relay_owners(&agent.id, &request.id) {
             let copies: Vec<UiRequest> = {
                 let mut st = owner.state.lock();
@@ -340,16 +364,7 @@ impl Agents {
                 {
                     let mut st = owner.state.lock();
                     let quiet = st.awaiting.iter().any(|a| a.agent_id == agent.id && a.quiet) || self.on_round(&owner.id);
-                    st.reports.push(Report {
-                        agent_id: agent.id.clone(),
-                        title: title.clone(),
-                        outcome: Outcome::Closed,
-                        text: Some(text),
-                        error: None,
-                        quiet,
-                        at: now_ms(),
-                        request_id: Some(request.id.clone()),
-                    });
+                    st.reports.push(Report { quiet, ..closed_report(text) });
                 }
                 self.deliver_reports(&owner);
             }
@@ -413,7 +428,7 @@ impl Agents {
 
     /// The open request `request_id` of `agent` (titled `title`) that a managing agent may act
     /// on: not one of Coocoo's own confirmations.
-    fn open_request(&self, agent: &Agent, title: &str, request_id: &str) -> ApiResult<UiRequest> {
+    pub(crate) fn open_request(&self, agent: &Agent, title: &str, request_id: &str) -> ApiResult<UiRequest> {
         let request = agent.state.lock().requests.iter().find(|r| r.id == request_id).cloned();
         let request = request.ok_or_else(|| {
             ApiError::not_found(format_args!("open request {request_id} of “{title}” (it was answered or withdrawn; coocoo_output shows what is open)"))
@@ -437,9 +452,15 @@ impl Agents {
     /// user.
     pub(crate) fn answer_for_user(&self, caller: &str, manages: Manages, target: &str, request_id: &str, response: Value) -> ApiResult<String> {
         let me = self.get(caller)?.summary();
-        let summary = self.managed(&me, manages, target)?;
-        let agent = self.get(target)?;
-        let request = self.open_request(&agent, &summary.title, request_id)?;
+        self.managed(&me, manages, target)?;
+        self.answer_open(&self.get(target)?, request_id, response, caller)
+    }
+
+    /// The agent `by` answers open request `request_id` of `agent` for the user; the caller has
+    /// checked that it may act for this agent. What is the user's alone is refused.
+    pub(crate) fn answer_open(&self, agent: &Arc<Agent>, request_id: &str, response: Value, by: &str) -> ApiResult<String> {
+        let title = agent.summary().title;
+        let request = self.open_request(agent, &title, request_id)?;
         if request.method == "secret" {
             return Err(ApiError::invalid(
                 "a secret request: only the user can give the value, and you never see it. Pass it on with coocoo_request_relay",
@@ -452,10 +473,9 @@ impl Agents {
             return Err(ApiError::invalid("`response` must be an object"));
         };
         check_response(&request, &body)?;
-        let answer = self.answer_dialog(&agent, request_id, body, By::Agent(caller.to_owned()))?;
+        let answer = self.answer_dialog(agent, request_id, body, By::Agent(by.to_owned()))?;
         Ok(format!(
-            "Answered “{}”'s request for the user: {answer}. Both chats show it as your answer, so the user sees what you decided in their name.",
-            summary.title
+            "Answered “{title}”'s request for the user: {answer}. Both chats show it as your answer, so the user sees what you decided in their name."
         ))
     }
 
@@ -469,13 +489,17 @@ impl Agents {
     /// `caller` passes request `request_id` of `target` on to the user in its own chat.
     pub(crate) fn relay_for_user(&self, caller: &str, manages: Manages, target: &str, request_id: &str, note: Option<String>) -> ApiResult<String> {
         let me = self.get(caller)?.summary();
-        let summary = self.managed(&me, manages, target)?;
-        let agent = self.get(target)?;
-        let request = self.open_request(&agent, &summary.title, request_id)?;
+        self.managed(&me, manages, target)?;
+        self.relay_open(caller, &self.get(target)?, request_id, note)
+    }
+
+    /// The agent `caller` of this host passes open request `request_id` of `agent` on to the user;
+    /// the caller has checked that it may act for this agent.
+    pub(crate) fn relay_open(&self, caller: &str, agent: &Arc<Agent>, request_id: &str, note: Option<String>) -> ApiResult<String> {
+        let title = &agent.summary().title;
+        let request = self.open_request(agent, title, request_id)?;
         let owner = self.get(caller)?;
-        let note = note.map(|n| n.trim().chars().take(NOTE_CHARS).collect::<String>()).filter(|n| !n.is_empty());
-        let title = &summary.title;
-        let Some(copy) = self.add_relay(&owner, &request, title, note) else {
+        let Some(copy) = self.add_relay(&owner, &request, title, clean_note(note), None) else {
             return Ok(format!("“{title}”'s request {request_id} already waits in your chat."));
         };
         // It may have been answered in between: then the copy must not linger.
@@ -483,28 +507,39 @@ impl Agents {
             self.drop_relay(&owner, &copy.id);
             return Err(ApiError::conflict(format!("“{title}”'s request {request_id} was answered or withdrawn meanwhile")));
         }
-        self.notice_later(&agent, format!("Passed on to the user in the chat of “{}”.", me.title));
-        let outcome = if request.method == "secret" { "whether the user saved the secret or declined (never the value)" } else { "the user's answer" };
+        self.notice_later(agent, format!("Passed on to the user in the chat of {}.", self.agent_label(caller)));
+        Ok(self.passed_on(caller, title, request.method == "secret"))
+    }
+
+    /// What the tool of `caller` says after passing a request of `title` on.
+    pub(crate) fn passed_on(&self, caller: &str, title: &str, secret: bool) -> String {
+        let outcome = if secret { "whether the user saved the secret or declined (never the value)" } else { "the user's answer" };
         let round = if self.on_round(caller) {
             " Nobody is watching now (daily round): it waits until the user comes; mention it in your report."
         } else {
             ""
         };
-        Ok(format!(
+        format!(
             "Passed on: the dialog waits in your chat, marked as coming from “{title}”, and stays answerable in its own chat; the first answer counts. Coocoo reports the outcome to you ({outcome}). Tell the user briefly and end your turn.{round}"
-        ))
+        )
     }
 
-    /// Put a copy of `request` (of the agent titled `title`) into `owner`'s chat. `None` when
-    /// it is there already or `owner` is archived.
-    fn add_relay(&self, owner: &Arc<Agent>, request: &UiRequest, title: &str, note: Option<String>) -> Option<UiRequest> {
+    /// Put a copy of `request` (of the agent titled `title`, on the linked host `host` or this
+    /// one) into `owner`'s chat. `None` when it is there already or `owner` is archived.
+    pub(crate) fn add_relay(&self, owner: &Arc<Agent>, request: &UiRequest, title: &str, note: Option<String>, host: Option<&str>) -> Option<UiRequest> {
         let copy = UiRequest {
             id: new_id(),
             agent_id: owner.id.clone(),
             method: request.method.clone(),
             payload: request.payload.clone(),
             created_at: now_ms(),
-            relay: Some(RequestRelay { agent_id: request.agent_id.clone(), agent_title: title.to_owned(), request_id: request.id.clone(), note }),
+            relay: Some(RequestRelay {
+                agent_id: request.agent_id.clone(),
+                agent_title: title.to_owned(),
+                request_id: request.id.clone(),
+                host_id: host.map(str::to_owned),
+                note,
+            }),
         };
         {
             let mut st = owner.state.lock();
@@ -525,18 +560,29 @@ impl Agents {
         if request.relay.is_some() || self.confirmations.lock().contains_key(&request.id) {
             return;
         }
-        let Some(again) = agent.state.lock().relay_again.take() else { return };
+        let again = std::mem::take(&mut agent.state.lock().relay_again);
+        if again.is_empty() {
+            return;
+        }
         self.changed(agent);
-        let Ok(owner) = self.get(&again.owner_id) else { return };
         let title = agent.summary().title;
-        if self.add_relay(&owner, request, &title, again.note).is_some() {
-            self.notice_later(&owner, format!("“{title}” asks again after the restart: passed on here again."));
+        for RelayAgain { owner_id, host, note } in again {
+            if let Some(host) = host {
+                if self.follows(&host, &owner_id) {
+                    self.mail_relay_again(&host, &owner_id, request, &title, note);
+                }
+                continue;
+            }
+            let Ok(owner) = self.get(&owner_id) else { continue };
+            if self.add_relay(&owner, request, &title, note, None).is_some() {
+                self.notice_later(&owner, format!("“{title}” asks again after the restart: passed on here again."));
+            }
         }
     }
 
     /// A turn of `agent` ended: a relay to offer again applies to that turn only.
     pub(crate) fn relay_turn_ended(&self, agent: &Arc<Agent>) {
-        if agent.state.lock().relay_again.take().is_some() {
+        if !std::mem::take(&mut agent.state.lock().relay_again).is_empty() {
             self.changed(agent);
         }
     }
@@ -544,12 +590,16 @@ impl Agents {
     /// After a start: no dialog outlived the daemon, so every copy is closed with a note, and
     /// the asking agent's next request is passed on again.
     pub(crate) fn relays_after_restart(&self) {
+        self.remote_relays_after_restart();
         let all: Vec<Arc<Agent>> = self.agents.read().values().cloned().collect();
         for owner in &all {
             let copies = {
                 let mut st = owner.state.lock();
-                let copies = std::mem::take(&mut st.relays);
+                // The dialogs of a linked host may well have outlived this daemon.
+                let (kept, copies) = std::mem::take(&mut st.relays).into_iter().partition(|r| r.relay.as_ref().is_some_and(|r| r.host_id.is_some()));
+                st.relays = kept;
                 st.sync();
+                let copies: Vec<UiRequest> = copies;
                 copies
             };
             if copies.is_empty() {
@@ -561,7 +611,7 @@ impl Agents {
                         let mut st = target.state.lock();
                         let alive = !st.deleted && st.life != Life::Stopped;
                         if alive {
-                            st.relay_again = Some(RelayAgain { owner_id: owner.id.clone(), note: relay.note.clone() });
+                            st.relay_again.push(RelayAgain { owner_id: owner.id.clone(), host: None, note: relay.note.clone() });
                         }
                         alive
                     };
@@ -569,26 +619,29 @@ impl Agents {
                         self.changed(&target);
                     }
                 }
-                self.notice_later(
-                    owner,
-                    format!(
-                        "“{}”'s request you passed on was cut off when Coocoo restarted. When it asks again, the new request is passed on here again.",
-                        relay.agent_title
-                    ),
-                );
+                self.notice_later(owner, cut_off_notice(&format!("“{}”", relay.agent_title)));
             }
             self.changed(owner);
         }
     }
 
     /// A notice in `agent`'s chat, written off the caller's thread.
-    fn notice_later(&self, agent: &Arc<Agent>, text: String) {
+    pub(crate) fn notice_later(&self, agent: &Arc<Agent>, text: String) {
         let Some(me) = self.me.upgrade() else { return };
         let agent = agent.clone();
         self.handle().spawn(async move {
             me.push_item(&agent, ItemKind::Notice, text).await;
         });
     }
+}
+
+/// For the chat a request of `title` was passed on to, when that agent's host restarted.
+pub(crate) fn cut_off_notice(title: &str) -> String {
+    format!("{title}'s request you passed on was cut off when Coocoo restarted. When it asks again, the new request is passed on here again.")
+}
+
+pub(crate) fn clean_note(note: Option<String>) -> Option<String> {
+    note.map(|n| n.trim().chars().take(NOTE_CHARS).collect::<String>()).filter(|n| !n.is_empty())
 }
 
 fn is_copy_of(copy: &UiRequest, agent_id: &str, request_id: &str) -> bool {
@@ -613,7 +666,7 @@ fn closed_texts(end: &End, secret: Option<&str>, owner: &str, title: &str, title
         (End::Answered { by: By::Agent(id), answer }, None) if id == owner => (format!("Answered “{title}”'s request for the user: {answer}"), None),
         (End::Answered { by: By::Agent(id), answer }, None) => (
             format!("“{title}”'s request was answered by {}: {answer}", title_of(id)),
-            Some(format!("{} answered the request you passed on, for the user: {answer}", title_of(id))),
+            Some(format!("It was answered for the user by {}: {answer}", title_of(id))),
         ),
         (End::Answered { by, answer }, None) => (
             format!("“{title}”'s request was answered{}: {answer}", place(by, " here")),

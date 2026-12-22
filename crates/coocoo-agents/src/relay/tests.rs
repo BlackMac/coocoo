@@ -165,7 +165,7 @@ async fn the_report_and_the_tools_carry_what_is_asked() {
     let due = reports(&c);
     assert_eq!(due.len(), 1);
     assert_eq!((due[0].outcome, due[0].request_id.as_deref()), (Outcome::Waiting, Some("q1")));
-    let message = crate::report::report_message(&due, "h");
+    let message = crate::report::report_message(&due, "h", false);
     for part in [
         "is waiting for the user]",
         "Its last text before asking:\nBoth work; Postgres scales better, SQLite is simpler.",
@@ -418,7 +418,7 @@ async fn a_secret_passed_on_never_reaches_the_coordinator() {
     assert!(w.state.lock().requests.is_empty() && c.state.lock().relays.is_empty());
     let due = reports(&c);
     assert_eq!(due[0].text.as_deref(), Some("The user saved the secret DUMMY_TOKEN in your chat. You do not see its value; “Agent w” gets it as $DUMMY_TOKEN."));
-    let message = crate::report::report_message(&due, "h");
+    let message = crate::report::report_message(&due, "h", false);
     // A second provide finds nothing open.
     assert!(agents.handle_method("secrets.provide", json!({ "id": "c", "requestId": copy.id, "value": "other-value" })).await.is_err());
 
@@ -484,21 +484,21 @@ async fn a_relay_open_at_a_restart_is_offered_again() {
     agents.relays_after_restart();
     assert!(c.state.lock().relays.is_empty());
     assert_eq!(c.summary().pending_requests, 0);
-    assert_eq!(w.state.lock().relay_again, Some(RelayAgain { owner_id: "c".into(), note: Some("Staging first.".into()) }));
+    assert_eq!(w.state.lock().relay_again, vec![RelayAgain { owner_id: "c".into(), host: None, note: Some("Staging first.".into()) }]);
     // Resumed, it asks again: passed on again, with the note.
     w.state.lock().life = Life::Live;
     let request = select(&w, "q9", json!({}));
     agents.request_opened(&w, &request);
     let copy = c.state.lock().relays[0].clone();
     assert_eq!(copy.relay.as_ref().map(|r| (r.request_id.as_str(), r.note.as_deref())), Some(("q9", Some("Staging first."))));
-    assert!(w.state.lock().relay_again.is_none(), "once");
+    assert!(w.state.lock().relay_again.is_empty(), "once");
     settle().await;
     assert!(timeline(&c).contains("cut off when Coocoo restarted"), "{}", timeline(&c));
     assert!(timeline(&c).contains("asks again after the restart"), "{}", timeline(&c));
     // A turn that ends without asking again drops the offer.
-    w.state.lock().relay_again = Some(RelayAgain { owner_id: "c".into(), note: None });
+    w.state.lock().relay_again = vec![RelayAgain { owner_id: "c".into(), host: None, note: None }];
     agents.relay_turn_ended(&w);
-    assert!(w.state.lock().relay_again.is_none());
+    assert!(w.state.lock().relay_again.is_empty());
     let _ = std::fs::remove_dir_all(root);
 }
 

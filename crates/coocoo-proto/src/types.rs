@@ -628,9 +628,13 @@ pub struct AgentSummary {
     /// A special job it has in its project (`coordinators.set`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<AgentRole>,
-    /// Agents of this host it handed work to (`coocoo_spawn`, `coocoo_send`) and is still owed a
-    /// report by, in hand-out order: they work for it, and it continues by itself once they
-    /// report.
+    /// It is the Fleet Coordinator ([`FleetRole`]): besides its project it leads the coordinators
+    /// of this and the linked hosts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fleet: bool,
+    /// Agents (also of linked hosts) it handed work to (`coocoo_spawn`, `coocoo_send`) and is
+    /// still owed a report by, in hand-out order: they work for it, and it continues by itself
+    /// once they report.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaiting: Vec<String>,
 }
@@ -883,6 +887,9 @@ pub struct RequestRelay {
     pub agent_title: String,
     /// The request in that agent's chat.
     pub request_id: String,
+    /// The asking agent's host, when it is another one than the chat's (Fleet Coordinator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     /// What the relaying agent added (context, a recommendation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -1223,6 +1230,60 @@ pub struct Coordinator {
     pub session_day: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// The Fleet Coordinator as a host knows it: the coordinator that may configure this host's
+/// coordinators and act on their requests. Every host keeps its own record of at most one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetRole {
+    pub host_id: String,
+    /// Name of that host and project when the role was granted (or last joined).
+    pub host_name: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub agent_id: String,
+    /// When the user granted the role.
+    pub since: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FleetReach {
+    /// The host follows this Fleet Coordinator.
+    Joined,
+    /// Not reachable now; it joins when it is back.
+    Offline,
+    /// Its Coocoo is too old.
+    Outdated,
+    /// It follows another Fleet Coordinator ([`FleetHost::other`]).
+    Conflict,
+    /// It answered with an error ([`FleetHost::error`]).
+    Error,
+}
+
+/// A linked host as the Fleet Coordinator's daemon sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetHost {
+    pub host_id: String,
+    pub name: String,
+    pub state: FleetReach,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<FleetRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `fleet.get`: the Fleet Coordinator this host follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<FleetRole>,
+    /// The linked hosts, when the Fleet Coordinator is one of this host's agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<FleetHost>,
 }
 
 /// `projects.setPath`: what changing a project's folder did.

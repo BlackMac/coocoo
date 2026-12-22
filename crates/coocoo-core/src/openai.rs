@@ -106,7 +106,7 @@ fn authorize(app: &App, headers: &HeaderMap) -> Result<(), Fail> {
 /// Calls a method as a user would from a client, on this daemon (`host` = `None`) or a peer.
 async fn call(app: &Arc<App>, host: Option<&str>, method: &str, params: Value) -> ApiResult<Value> {
     let caller = Caller {
-        origin: Some(Origin { actor: Actor::User, device: None, client_id: None, agent_id: None }),
+        origin: Some(Origin { actor: Actor::User, device: None, client_id: None, agent_id: None, fleet: false }),
         ..app.detached_caller()
     };
     app.call(&caller, host.map(str::to_owned), method, params).await?.into_value()

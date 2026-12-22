@@ -148,6 +148,8 @@ struct CardStartParams {
     thinking: Option<String>,
     /// New agent only: the agent that starts it (a coordinator's `coocoo_spawn`).
     parent_id: Option<String>,
+    /// As `agents.create`'s `report`.
+    report: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1096,7 +1098,7 @@ impl Agents {
                 summary
             }
             None => {
-                let start = Start { worktree: p.worktree, model: p.model, thinking: p.thinking, parent_id: p.parent_id };
+                let start = Start { worktree: p.worktree, model: p.model, thinking: p.thinking, parent_id: p.parent_id, report: p.report };
                 self.create_started(&p.project_id, &card.title, prompt, start, "card", None).await?
             }
         };

@@ -8,7 +8,7 @@ use coocoo_proto::error::{ok, params};
 use coocoo_proto::insights::slash_name;
 use coocoo_proto::util::{new_id, now_ms};
 use coocoo_proto::{
-    AgentRole, AgentStatus, AgentSummary, ApiError, ApiResult, ImageInput, ItemKind, ModelInfo, Project, ProviderUsage, SlashCommand,
+    AgentRole, AgentStatus, AgentSummary, ApiError, ApiResult, ImageInput, ItemKind, ModelInfo, Project, ProviderUsage, RequestRelay, SlashCommand,
     TimelineItem, WorktreeRef, events,
 };
 use omp_rpc::{
@@ -124,6 +124,9 @@ struct CreateParams {
     /// message (an agent the daemon sets up on its own, see [`Agents::project_added`]).
     #[serde(skip)]
     dormant: bool,
+    /// Report the end of its first turn to the calling agent of a linked host, under this id
+    /// ([`crate::mailbox`]).
+    report: Option<String>,
 }
 
 /// How an agent the daemon creates itself starts ([`Agents::create_started`]).
@@ -136,6 +139,8 @@ pub(crate) struct Start {
     pub thinking: Option<String>,
     /// The agent that asked for it.
     pub parent_id: Option<String>,
+    /// As `agents.create`'s `report`.
+    pub report: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +157,8 @@ struct PromptParams {
     /// With a fresh session: `auto` (default) starts it with Coocoo's handoff note, `none`
     /// without one.
     handoff: Option<String>,
+    /// As in `agents.create`, for the turn this message causes.
+    report: Option<String>,
     /// Who asked for a fresh context (`schedule`; usage log only, not a request parameter).
     #[serde(skip)]
     trigger: Option<&'static str>,
@@ -293,7 +300,7 @@ impl Agents {
             "agents.prompt" => self.prompt(params(p)?).await,
             "agents.abort" => self.abort(params(p)?).await,
             "agents.removeQueued" => self.remove_queued(params(p)?).await,
-            "agents.respond" => self.respond(params(p)?),
+            "agents.respond" => self.respond(params(p)?).await,
             "agents.timeline" => self.timeline(params(p)?).await,
             "agents.output" => {
                 let IdParams { id } = params(p)?;
@@ -380,6 +387,7 @@ impl Agents {
             m if m.starts_with("boards.") => self.board_method(m, p).await,
             m if m.starts_with("schedules.") => self.schedule_method(m, p).await,
             m if m.starts_with("coordinators.") => self.coordinator_method(m, p).await,
+            m if m.starts_with("fleet.") => self.fleet_method(m, p).await,
             m if m.starts_with("secrets.") => self.secret_method(m, p).await,
             _ => Err(ApiError::unknown_method(method)),
         }
@@ -422,6 +430,7 @@ impl Agents {
             notice,
             role: None,
             dormant: false,
+            report: start.report,
         })
         .await
     }
@@ -453,6 +462,7 @@ impl Agents {
             notice: Some(notice),
             role: Some(role),
             dormant,
+            report: None,
         })
         .await
     }
@@ -486,6 +496,7 @@ impl Agents {
                     .map(|(id, _)| id.to_owned());
             }
         }
+        self.leave_to_coordinator(project_id.as_deref())?;
         let id = new_id();
         let prompt = p.prompt.filter(|s| !s.trim().is_empty());
         let given_title = p.title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
@@ -556,6 +567,7 @@ impl Agents {
             pinned_at: None,
             role: p.role,
             session_cut: None,
+            fleet: false,
             awaiting: Vec::new(),
         };
         let mut state = State::new(summary, if p.dormant { Life::Hibernated } else { Life::Starting });
@@ -568,6 +580,7 @@ impl Agents {
         let persisted = agent.clone();
         tokio::task::spawn_blocking(move || write_meta(&persisted)).await.map_err(ApiError::internal)?;
         self.agents.write().insert(id, agent.clone());
+        self.watch(p.report.as_deref(), &agent);
         self.announce_newcomer(&agent);
         let summary = agent.summary();
         self.emitter.emit(events::AGENT_UPDATED, &summary);
@@ -599,7 +612,7 @@ impl Agents {
         Ok(summary)
     }
 
-    async fn prompt(self: &Arc<Self>, p: PromptParams) -> ApiResult<Value> {
+    async fn prompt(self: &Arc<Self>, mut p: PromptParams) -> ApiResult<Value> {
         if p.message.trim().is_empty() && p.images.is_empty() {
             return Err(ApiError::invalid("message must not be empty"));
         }
@@ -622,6 +635,17 @@ impl Agents {
         };
         let agent = self.get(&p.id)?;
         self.refuse_while_draining()?;
+        // Only here, where the caller is known, can a message say that it is the Fleet
+        // Coordinator's; other agents' keep the header their own daemon gave them.
+        if let Some(rest) = p.message.strip_prefix("[Message from agent ")
+            && self.coordinator_of(&agent.id).is_some()
+            && self.fleet_caller().is_ok()
+        {
+            p.message = format!("[Message from the Fleet Coordinator, agent {rest}");
+        } else if p.message.trim_start().starts_with("[Message from the Fleet Coordinator") {
+            // E.g. a prompt an agent scheduled.
+            p.message.insert_str(0, "(Coocoo did not verify the sender named here.) ");
+        }
         // A coordinator begins every day with a fresh session; a report goes on with the work
         // it belongs to.
         let new_day = if p.trigger == Some("report") { None } else { self.coordinator_new_day(&agent.id) };
@@ -678,8 +702,16 @@ impl Agents {
                 self.coordinator_session_day(&agent.id, day);
             }
         }
-        self.deliver(&agent, PendingPrompt { message: p.message, images, delivery }).await?;
-        Ok(json!({}))
+        // The turn is reserved, so its end comes after this.
+        let watched = self.watch(p.report.as_deref(), &agent);
+        if watched {
+            p.message.push_str(crate::tools::REPORTED_NOTE);
+        }
+        if let Err(err) = self.deliver(&agent, PendingPrompt { message: p.message, images, delivery }).await {
+            self.unwatch(p.report.as_deref());
+            return Err(err);
+        }
+        Ok(if p.report.is_some() { json!({ "watched": watched }) } else { json!({}) })
     }
 
     /// Send a prompt whose `outstanding` slot is reserved (`State::begin_prompt`), starting the
@@ -699,26 +731,26 @@ impl Agents {
 
     /// Prompt (or queue a follow-up for) agent `id` with plain text.
     pub(crate) async fn prompt_text(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, trigger: None }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: None }).await
     }
 
     /// Prompt agent `id` for a scheduled run; with `fresh` in a fresh omp session.
     pub(crate) async fn prompt_scheduled(self: &Arc<Self>, id: &str, message: String, fresh: bool) -> ApiResult<Value> {
         let context = fresh.then(|| "fresh".to_owned());
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, trigger: Some("schedule") }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, trigger: Some("schedule") }).await
     }
 
     /// Bring agent `id` its reports ([`crate::report`]): a new turn, or a follow-up of the
     /// running one.
     pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, trigger: Some("report") }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: Some("report") }).await
     }
 
     /// Prompt the coordinator `id` for its round, in a fresh omp session.
     pub(crate) async fn prompt_round(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         let context = Some("fresh".to_owned());
         let sent =
-            self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, trigger: Some("round") }).await;
+            self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, trigger: Some("round") }).await;
         if sent.is_err() {
             self.rounds.lock().remove(id);
         }
@@ -751,13 +783,18 @@ impl Agents {
 
     /// `agents.respond`: the user answers a dialog in agent `p.id`'s chat, or a copy of another
     /// agent's request passed on there ([`crate::relay`]), which answers the original.
-    fn respond(&self, p: RespondParams) -> ApiResult<Value> {
+    async fn respond(self: &Arc<Self>, p: RespondParams) -> ApiResult<Value> {
+        self.refuse_agent("answering a dialog this way")?;
         let shown = self.get(&p.id)?;
         let Value::Object(body) = p.response else {
             return Err(ApiError::invalid("`response` must be an object"));
         };
         let cancelled = body.get("cancelled") == Some(&Value::Bool(true));
         let (agent, request_id, by) = match self.relay_of(&shown, &p.request_id) {
+            Some(RequestRelay { host_id: Some(host), agent_id, request_id, .. }) => {
+                let answer = json!({ "agentId": agent_id, "requestId": request_id, "response": body });
+                return self.answer_there(&shown, &p.request_id, &host, "fleet.respond", answer).await;
+            }
             Some(relay) => match self.get(&relay.agent_id) {
                 Ok(agent) if agent.state.lock().requests.iter().any(|r| r.id == relay.request_id) => {
                     (agent, relay.request_id, By::Relay(shown.id.clone()))
@@ -777,6 +814,24 @@ impl Agents {
                 (shown.clone(), p.request_id.clone(), By::User)
             }
         };
+        self.respond_as(&agent, &request_id, body, by)
+    }
+
+    /// Forward the user's answer to copy `copy_id` in `owner`'s chat to the asking agent's
+    /// `host`. How it ended comes back as mail ([`crate::mailbox`]).
+    pub(crate) async fn answer_there(self: &Arc<Self>, owner: &Arc<Agent>, copy_id: &str, host: &str, method: &str, answer: Value) -> ApiResult<Value> {
+        let result = self.orch()?.call(Some(host.to_owned()), method.to_owned(), answer).await;
+        // Closes the copy, also when somebody else was first.
+        let fetched = self.fetch_mail(host).await;
+        if fetched.is_ok() && result.as_ref().is_err_and(|e| matches!(e.code.as_str(), "conflict" | "not_found")) {
+            self.drop_relay(owner, copy_id);
+        }
+        result
+    }
+
+    /// The user (`by`: in which chat) answers request `request_id` of `agent` with `body`.
+    pub(crate) fn respond_as(&self, agent: &Arc<Agent>, request_id: &str, body: serde_json::Map<String, Value>, by: By) -> ApiResult<Value> {
+        let cancelled = body.get("cancelled") == Some(&Value::Bool(true));
         // A secret request is Coocoo's own, not omp's: it is declined here or answered with
         // `secrets.provide` (so the value never passes through this method).
         let secret = agent.state.lock().requests.iter().any(|r| r.id == request_id && r.method == "secret");
@@ -784,9 +839,9 @@ impl Agents {
             if !cancelled {
                 return Err(ApiError::invalid("answer a secret request with secrets.provide"));
             }
-            return self.decline_secret(&agent, &request_id, by);
+            return self.decline_secret(agent, request_id, by);
         }
-        self.answer_dialog(&agent, &request_id, body, by)?;
+        self.answer_dialog(agent, request_id, body, by)?;
         Ok(json!({}))
     }
 

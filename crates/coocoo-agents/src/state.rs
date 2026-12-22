@@ -177,8 +177,23 @@ pub(crate) struct Meta {
     /// Other agents' requests this one passed on to the user ([`crate::relay`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<UiRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_again: Option<RelayAgain>,
+    /// One entry per agent that passed the cut-off request on (a single object in files written
+    /// before several could).
+    #[serde(default, deserialize_with = "one_or_many", skip_serializing_if = "Vec::is_empty")]
+    pub relay_again: Vec<RelayAgain>,
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RelayAgain>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Many(Vec<RelayAgain>),
+        One(RelayAgain),
+    }
+    Ok(match Stored::deserialize(d)? {
+        Stored::Many(list) => list,
+        Stored::One(one) => vec![one],
+    })
 }
 
 /// Error of an agent whose process died with the daemon in the middle of a turn.
@@ -244,8 +259,8 @@ pub(crate) struct State {
     /// neither block its turns nor go with its process ([`crate::relay`]).
     pub relays: Vec<UiRequest>,
     /// The relay of this agent's request was cut off (restart, crash): its next request is
-    /// passed on to the same agent again.
-    pub relay_again: Option<RelayAgain>,
+    /// passed on to the same agents again.
+    pub relay_again: Vec<RelayAgain>,
 }
 
 impl State {
@@ -282,7 +297,7 @@ impl State {
             awaiting: Vec::new(),
             reports: Vec::new(),
             relays: Vec::new(),
-            relay_again: None,
+            relay_again: Vec::new(),
         };
         state.sync();
         state
@@ -680,6 +695,7 @@ pub(crate) mod tests {
             session_file: None,
             diff: None,
             subagents: 0,
+            fleet: false,
         }
     }
 
@@ -697,7 +713,7 @@ pub(crate) mod tests {
             awaiting: Vec::new(),
             reports: Vec::new(),
             relays: Vec::new(),
-            relay_again: None,
+            relay_again: Vec::new(),
         }
     }
 

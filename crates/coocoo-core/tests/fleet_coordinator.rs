@@ -1,0 +1,714 @@
+//! The Fleet Coordinator on real daemons linked to each other: who may have the role, what it
+//! may do on another host, and reports and requests that cross hosts. A scripted omp stands in
+//! for the model and calls Coocoo's host tools.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use coocoo_core::{Daemon, DaemonOptions, ListenOverride};
+use coocoo_proto::{Paths, util};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::Message;
+
+const STEP: Duration = Duration::from_secs(20);
+
+/// An omp whose “model” does what a line `RUN [steps]` of the prompt says, in order:
+/// `{"tool", "args"}` calls a host tool, `{"ask": {select payload}}` opens a dialog, `{"sleep"}`
+/// waits. Its answer is what the steps returned, one per line, or `ok`. Told that a restart cut it
+/// off, it does the steps again.
+const SCRIPTED_OMP: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+def send(frame):
+    sys.stdout.write(json.dumps(frame) + "\n")
+    sys.stdout.flush()
+send({"type": "ready"})
+queue, n = [], 0
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    return json.loads(line)
+def handle(msg):
+    kind, rid = msg.get("type"), msg.get("id")
+    if kind in ("host_tool_result", "extension_ui_response"):
+        return msg
+    data = {}
+    if kind == "set_host_tools":
+        data = {"toolNames": [t["name"] for t in msg.get("tools", [])]}
+    if kind == "get_available_models":
+        data = {"models": [{"provider": "p", "id": "small"}, {"provider": "p", "id": "big"}]}
+    if kind == "set_model":
+        data = {"provider": msg["provider"], "id": msg["modelId"]}
+    if kind == "prompt":
+        data = {"agentInvoked": True}
+        queue.append(msg)
+    send({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
+def until(kind, rid):
+    while True:
+        got = handle(read())
+        if got and got["type"] == kind and got["id"] == rid:
+            return got
+def step(s):
+    global n
+    n += 1
+    rid = "s%d" % n
+    if "sleep" in s:
+        time.sleep(s["sleep"])
+        return None
+    if "ask" in s:
+        send(dict({"type": "extension_ui_request", "id": rid, "method": "select"}, **s["ask"]))
+        got = until("extension_ui_response", rid)
+        return "answer: " + str(got.get("value", "cancelled"))
+    send({"type": "host_tool_call", "id": rid, "toolCallId": rid, "toolName": s["tool"], "arguments": s.get("args", {})})
+    got = until("host_tool_result", rid)
+    return ("ERROR " if got.get("isError") else "") + got["result"]["content"][0]["text"]
+while True:
+    while not queue:
+        handle(read())
+    msg = queue.pop(0)
+    n += 1
+    mid = "m%d" % n
+    user = {"role": "user", "content": [{"type": "text", "text": msg["message"]}], "timestamp": 1}
+    send({"type": "agent_start"})
+    send({"type": "turn_start"})
+    send({"type": "message_start", "message": user, "messageId": "u" + mid})
+    send({"type": "message_end", "message": user, "messageId": "u" + mid})
+    said = []
+    for line in msg["message"].splitlines():
+        if "The restart cut off your previous turn" in line and os.path.exists(".cut"):
+            line = open(".cut").read()
+        if line.startswith("RUN "):
+            open(".cut", "w").write(line)
+            said += [r for r in map(step, json.loads(line[4:])) if r]
+            if os.path.exists(".cut"):
+                os.remove(".cut")
+    text = "\n".join(said) or "ok"
+    final = {"role": "assistant", "content": [{"type": "text", "text": text}]}
+    send({"type": "message_start", "message": {"role": "assistant", "content": []}, "messageId": mid})
+    send({"type": "message_end", "message": final, "messageId": mid})
+    send({"type": "turn_end", "message": final})
+    send({"type": "agent_end", "messages": [user, final]})
+    send({"type": "prompt_result", "id": msg["id"], "agentInvoked": True, "status": "completed", "sessionSettled": True})
+    send({"type": "session_settled"})
+"#;
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new(tag: &str) -> Home {
+        let dir = std::env::temp_dir().join(format!("coocoo-fc-{tag}-{}", util::new_id()));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let omp = dir.join("omp");
+        std::fs::write(&omp, SCRIPTED_OMP).unwrap();
+        std::fs::set_permissions(&omp, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let config = format!("name = {tag:?}\n[browser]\nchromePath = \"/nonexistent/chrome\"\n[agents]\nompPath = {omp:?}\n");
+        std::fs::write(dir.join("config/config.toml"), config).unwrap();
+        Home(dir)
+    }
+
+    async fn start(&self, listen: &str) -> Arc<Daemon> {
+        let listen = ListenOverride::CommandLine(listen.parse().unwrap());
+        Daemon::start(DaemonOptions { paths: Paths::under(self.0.clone()), listen: Some(listen) }).await.unwrap()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+struct Client {
+    ws: Ws,
+    next: u64,
+}
+
+impl Client {
+    async fn connect(daemon: &Daemon) -> Client {
+        Self::open(&format!("{}?token={}", daemon.ws_url(), daemon.token)).await
+    }
+
+    /// As the daemon of `host` would connect.
+    async fn peer(daemon: &Daemon, host: &str) -> Client {
+        let mut peer = Self::open(&format!("{}?token={}&scope=local", daemon.ws_url(), daemon.token)).await;
+        peer.request(json!({ "method": "system.subscribe", "params": { "scope": "local", "host": host } })).await.unwrap();
+        peer
+    }
+
+    async fn open(url: &str) -> Client {
+        Client { ws: tokio_tungstenite::connect_async(url).await.unwrap().0, next: 1 }
+    }
+
+    async fn request(&mut self, mut frame: Value) -> Result<Value, Value> {
+        let id = self.next;
+        self.next += 1;
+        frame["id"] = json!(id);
+        self.ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+        let wait = async {
+            loop {
+                let Message::Text(text) = self.ws.next().await.expect("socket closed").unwrap() else { continue };
+                let got: Value = serde_json::from_str(text.as_str()).unwrap();
+                if got["id"] == json!(id) {
+                    return match got.get("error") {
+                        Some(err) => Err(err.clone()),
+                        None => Ok(got["result"].clone()),
+                    };
+                }
+            }
+        };
+        tokio::time::timeout(STEP, wait).await.unwrap_or_else(|_| panic!("no answer to {frame}"))
+    }
+
+    async fn call(&mut self, host: Option<&str>, method: &str, params: Value) -> Result<Value, Value> {
+        self.request(json!({ "method": method, "params": params, "host": host })).await
+    }
+
+    async fn ok(&mut self, host: Option<&str>, method: &str, params: Value) -> Value {
+        self.call(host, method, params.clone()).await.unwrap_or_else(|e| panic!("{method} {params}: {e}"))
+    }
+
+    /// A project in a new directory: `(project id, coordinator's agent id)`.
+    async fn project(&mut self, host: Option<&str>, home: &Home, name: &str) -> (String, String) {
+        let dir = home.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = self.ok(host, "projects.add", json!({ "path": dir })).await;
+        let id = project["id"].as_str().unwrap().to_owned();
+        let c = self.ok(host, "coordinators.list", json!({ "projectId": id })).await;
+        (id, c[0]["agentId"].as_str().unwrap().to_owned())
+    }
+
+    async fn link(&mut self, url: &str, token: &str) {
+        self.ok(None, "hosts.add", json!({ "kind": "direct", "url": url, "token": token })).await;
+    }
+
+    async fn run(&mut self, host: Option<&str>, agent: &str, steps: Value) {
+        self.ok(host, "agents.prompt", json!({ "id": agent, "message": format!("RUN {steps}") })).await;
+    }
+
+    /// Run `steps` as `agent` and return its answer.
+    async fn result(&mut self, host: Option<&str>, agent: &str, steps: Value) -> String {
+        self.run(host, agent, steps).await;
+        self.idle(host, agent).await
+    }
+
+    async fn idle(&mut self, host: Option<&str>, agent: &str) -> String {
+        let out = self.until(host, "agents.output", json!({ "id": agent }), |o| o["status"] == "idle").await;
+        out["text"].as_str().unwrap_or_default().to_owned()
+    }
+
+    async fn until(&mut self, host: Option<&str>, method: &str, params: Value, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = tokio::time::Instant::now() + STEP;
+        loop {
+            let got = self.ok(host, method, params.clone()).await;
+            if done(&got) {
+                return got;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{method} {params} stays {got}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Texts of `kind` in the agent's chat.
+    async fn chat(&mut self, host: Option<&str>, agent: &str, kind: &str) -> Vec<String> {
+        let page = self.ok(host, "agents.timeline", json!({ "id": agent, "limit": 2000 })).await;
+        page["items"].as_array().unwrap().iter().filter(|i| i["kind"] == kind).map(|i| i["text"].as_str().unwrap_or_default().to_owned()).collect()
+    }
+
+    /// The reports the agent got, once there are at least `n`.
+    async fn reports(&mut self, agent: &str, n: usize) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + STEP;
+        loop {
+            let got: Vec<String> = self.chat(None, agent, "user").await.into_iter().filter(|t| t.starts_with("[Report from")).collect();
+            if got.len() >= n {
+                return got;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{} of {n} reports: {got:?}", got.len());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn request_in(&mut self, host: Option<&str>, agent: &str) -> Value {
+        self.until(host, "agents.get", json!({ "id": agent }), |a| a["requests"][0].is_object()).await["requests"][0].clone()
+    }
+}
+
+/// Two linked daemons: the Fleet Coordinator `x` of project `hq` on A, coordinator `c` of project
+/// `p` on B. A reaches B through a proxy that can be cut.
+struct Fleet {
+    a: Arc<Daemon>,
+    b: Arc<Daemon>,
+    b_id: String,
+    ui: Client,
+    hq: String,
+    x: String,
+    p: String,
+    c: String,
+    link: watch::Sender<bool>,
+    // Last: the daemons go before their files.
+    home_a: Home,
+    home_b: Home,
+}
+
+/// Forwards to `target` while the switch is on; switching it off drops what is open.
+async fn proxy(target: std::net::SocketAddr) -> (String, watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (tx, rx) = watch::channel(true);
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let mut on = rx.clone();
+            if !*on.borrow() {
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(mut to) = TcpStream::connect(target).await else { return };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut from, &mut to) => {}
+                    _ = on.wait_for(|on| !*on) => {}
+                }
+            });
+        }
+    });
+    (url, tx)
+}
+
+impl Fleet {
+    async fn new(tag: &str) -> Fleet {
+        let (home_a, home_b) = (Home::new(&format!("{tag}-a")), Home::new(&format!("{tag}-b")));
+        let (a, b) = (home_a.start("127.0.0.1:0").await, home_b.start("127.0.0.1:0").await);
+        let b_id = b.host_id.clone();
+        let mut ui = Client::connect(&a).await;
+        let (url, link) = proxy(b.local_addr()).await;
+        ui.link(&url, &b.token).await;
+        let (hq, x) = ui.project(None, &home_a, "hq").await;
+        let (p, c) = ui.project(Some(&b_id), &home_b, "p").await;
+        let state = ui.ok(None, "fleet.set", json!({ "projectId": hq, "enabled": true })).await;
+        assert_eq!((&state["role"]["agentId"], &state["hosts"][0]["state"]), (&json!(x), &json!("joined")), "{state}");
+        Fleet { a, b, b_id, ui, hq, x, p, c, link, home_a, home_b }
+    }
+
+    async fn stop(self) {
+        self.a.shutdown().await;
+        self.b.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_configures_a_coordinator_on_another_host() {
+    let mut f = Fleet::new("configure").await;
+    let (b, x) = (Some(f.b_id.clone()), f.x.clone());
+    let b = b.as_deref();
+    // Recognisable, with its round after the others'.
+    let me = f.ui.ok(None, "agents.get", json!({ "id": x })).await;
+    assert_eq!((&me["summary"]["fleet"], &me["summary"]["role"]), (&json!(true), &json!("coordinator")));
+    assert_eq!(f.ui.ok(None, "coordinators.list", json!({ "projectId": f.hq })).await[0]["time"], json!("08:30"));
+
+    let overview = f.ui.result(None, &x, json!([{ "tool": "coocoo_coordinators", "args": { "reports": true } }])).await;
+    let overview: Value = serde_json::from_str(&overview).unwrap();
+    let there = overview.as_array().unwrap().iter().find(|h| h["host"] == json!(f.b_id)).unwrap();
+    assert_eq!(there["projects"][0]["coordinator"]["agentId"], json!(f.c), "{overview}");
+    assert_eq!(there["projects"][0]["coordinator"]["time"], json!("07:30"));
+
+    let set = json!({ "host": f.b_id, "projectId": f.p, "model": "p/big", "time": "09:15", "maxAgents": 5 });
+    let answer = f.ui.result(None, &x, json!([{ "tool": "coocoo_coordinator_set", "args": set }])).await;
+    assert!(answer.contains("\"old\": \"07:30\"") && answer.contains("\"new\": \"09:15\""), "{answer}");
+    let c = f.ui.ok(b, "coordinators.list", json!({ "projectId": f.p })).await[0].clone();
+    assert_eq!((&c["time"], &c["maxAgents"]), (&json!("09:15"), &json!(5)));
+    assert_eq!(f.ui.ok(b, "agents.get", json!({ "id": f.c })).await["summary"]["model"], json!("p/big"));
+    // Both chats show old and new values.
+    let mine = f.ui.chat(None, &x, "notice").await.join("\n");
+    let theirs = f.ui.chat(b, &f.c, "notice").await.join("\n");
+    assert!(mine.contains("Coordinator of “p” on") && mine.contains("daily round: 07:30 → 09:15"), "{mine}");
+    assert!(theirs.contains("Changed by the Fleet Coordinator (“hq” on configure-a)") && theirs.contains("model: default → p/big"), "{theirs}");
+    // A model the host does not have is refused before anything changes.
+    let wrong = json!({ "host": f.b_id, "projectId": f.p, "model": "p/huge", "time": "10:00" });
+    assert!(f.ui.result(None, &x, json!([{ "tool": "coocoo_coordinator_set", "args": wrong }])).await.starts_with("ERROR"));
+
+    // Rules: only from the current text.
+    let rules = json!([{ "tool": "coocoo_coordinator_rules", "args": { "host": f.b_id, "projectId": f.p } }]);
+    f.ui.ok(b, "coordinators.rulesSave", json!({ "projectId": f.p, "text": "## Models\nsmall for docs\n" })).await;
+    let read: Value = serde_json::from_str(&f.ui.result(None, &x, rules.clone()).await).unwrap();
+    f.ui.ok(b, "coordinators.rulesSave", json!({ "projectId": f.p, "text": "## Models\nbig for docs\n" })).await;
+    let save = |revision: &Value| {
+        json!([{ "tool": "coocoo_coordinator_rules_save", "args": {
+            "host": f.b_id, "projectId": f.p, "revision": revision, "text": "## Models\nbig for docs\n## Tidying\nkeep all\n",
+        } }])
+    };
+    let refused = f.ui.result(None, &x, save(&read["revision"])).await;
+    assert!(refused.contains("changed since you read them"), "{refused}");
+    let file = f.home_b.0.join("p/.coocoo/coordinator.md");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "## Models\nbig for docs\n");
+    let read: Value = serde_json::from_str(&f.ui.result(None, &x, rules).await).unwrap();
+    let saved = f.ui.result(None, &x, save(&read["revision"])).await;
+    assert!(saved.contains("+ keep all") && !saved.contains("- big"), "{saved}");
+    assert!(std::fs::read_to_string(&file).unwrap().ends_with("keep all\n"));
+    assert!(f.ui.chat(b, &f.c, "notice").await.join("\n").contains("coordinator.md changed by the Fleet Coordinator"));
+
+    // It starts no agents where a coordinator decides.
+    let spawn = json!([{ "tool": "coocoo_spawn", "args": { "host": f.b_id, "projectId": f.p, "prompt": "hi" } }]);
+    let refused = f.ui.result(None, &x, spawn).await;
+    assert!(refused.contains(&format!("coocoo_send (agentId {}, host {})", f.c, f.b_id)), "{refused}");
+
+    // Its round, and never its own role.
+    let round = f.ui.result(None, &x, json!([{ "tool": "coocoo_coordinator_round", "args": { "host": f.b_id, "projectId": f.p } }])).await;
+    assert!(round.starts_with("Round started"), "{round}");
+    let off = json!([{ "tool": "coocoo_coordinator_set", "args": { "projectId": f.hq, "enabled": false } }]);
+    assert!(f.ui.result(None, &x, off).await.contains("only the user"));
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
+    let mut f = Fleet::new("role").await;
+    let agent = |id: &str, fleet: bool| json!({ "actor": "agent", "agentId": id, "fleet": fleet });
+    let set = json!({ "projectId": f.p, "time": "05:00" });
+    let forbidden = |r: Result<Value, Value>| assert_eq!(r.unwrap_err()["code"], json!("forbidden"));
+
+    // Another host claiming to speak for the Fleet Coordinator, with and without the mark.
+    let mut evil = Client::peer(&f.b, "evil").await;
+    for origin in [agent(&f.x, true), agent(&f.x, false), agent(&f.c, true)] {
+        for (method, params) in [
+            ("fleet.configure", set.clone()),
+            ("fleet.coordinators", json!({})),
+            ("fleet.rules", json!({ "projectId": f.p })),
+            ("fleet.round", json!({ "projectId": f.p })),
+            ("fleet.answer", json!({ "agentId": f.c, "requestId": "r", "response": {} })),
+            ("coordinators.set", set.clone()),
+            ("coordinators.rulesSave", json!({ "projectId": f.p, "text": "mine" })),
+            ("fleet.set", json!({ "projectId": f.p, "enabled": true })),
+            ("fleet.release", json!({})),
+            ("fleet.leave", json!({})),
+        ] {
+            forbidden(evil.request(json!({ "method": method, "params": params, "origin": origin })).await);
+        }
+    }
+    // The right host, but an ordinary agent, or a Fleet Coordinator that is one no longer.
+    let mut a = Client::peer(&f.b, &f.a.host_id).await;
+    for origin in [agent("somebody", true), agent("somebody", false), agent(&f.x, false)] {
+        forbidden(a.request(json!({ "method": "fleet.configure", "params": set, "origin": origin })).await);
+    }
+    // A daemon names only its own, does not replace another one, and reads only its own mail.
+    let role = |host: &str| json!({ "role": { "hostId": host, "hostName": "h", "projectId": "q", "projectName": "q", "agentId": "y", "since": 1 } });
+    forbidden(evil.request(json!({ "method": "fleet.join", "params": role(&f.a.host_id) })).await);
+    let answer = evil.request(json!({ "method": "fleet.join", "params": role("evil") })).await.unwrap();
+    assert_eq!(answer["role"]["agentId"], json!(f.x), "the first one stays");
+    evil.request(json!({ "method": "fleet.leave" })).await.unwrap();
+    assert_eq!(f.ui.ok(Some(&f.b_id), "fleet.get", json!({})).await["role"]["agentId"], json!(f.x));
+    // A link cannot pass for this daemon itself.
+    let mut own = Client::open(&format!("{}?token={}&scope=local", f.b.ws_url(), f.b.token)).await;
+    assert!(own.request(json!({ "method": "system.subscribe", "params": { "scope": "local", "host": f.b_id } })).await.is_err());
+
+    // An ordinary coordinator: no tools for it, and another project's requests are not its own.
+    let (_, other) = f.ui.project(None, &f.home_a, "other").await;
+    for tool in ["coocoo_coordinators", "coocoo_coordinator_set"] {
+        assert!(f.ui.result(None, &other, json!([{ "tool": tool }])).await.contains("not registered"));
+    }
+    let answer = json!([{ "tool": "coocoo_request_answer", "args": { "host": f.b_id, "agentId": f.c, "requestId": "r", "response": {} } }]);
+    assert!(f.ui.result(None, &other, answer).await.contains("only the Fleet Coordinator"));
+    // One at most, on any host.
+    let second = f.ui.call(Some(&f.b_id), "fleet.set", json!({ "projectId": f.p, "enabled": true })).await.unwrap_err();
+    assert!(second["message"].as_str().unwrap().contains("“hq” on role-a"), "{second}");
+
+    // Switched off in the middle of its turn: refused at once, here and there.
+    let late = |host: Option<&str>| json!({ "tool": "coocoo_coordinator_set", "args": { "host": host, "projectId": f.p, "time": "05:00" } });
+    f.ui.run(None, &f.x, json!([{ "sleep": 1.5 }, late(Some(&f.b_id)), { "tool": "coocoo_coordinators" }])).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The other host cannot be told.
+    f.link.send_replace(false);
+    let state = f.ui.ok(None, "fleet.set", json!({ "projectId": f.hq, "enabled": false })).await;
+    assert_eq!(state, json!({}));
+    f.link.send_replace(true);
+    let refused = f.ui.idle(None, &f.x).await;
+    assert_eq!(refused.matches("ERROR").count(), 2, "{refused}");
+    assert_eq!(f.ui.ok(Some(&f.b_id), "coordinators.list", json!({ "projectId": f.p })).await[0]["time"], json!("07:30"));
+    // The link is back: the other host forgot it too.
+    f.ui.until(Some(&f.b_id), "fleet.get", json!({}), |s| s.get("role").is_none()).await;
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_from_another_host_arrives_once() {
+    let mut f = Fleet::new("report").await;
+    let send = |id: &str, steps: Value| json!([{ "tool": "coocoo_send", "args": { "host": f.b_id, "agentId": id, "message": format!("Task\nRUN {steps}") } }]);
+    let (b, x) = (f.b_id.clone(), f.x.clone());
+
+    // Plain: handed out, reported, quoted, and marked as the Fleet Coordinator's at the receiver.
+    let sent = f.ui.result(None, &x, send(&f.c, json!([{ "tool": "coocoo_models" }]))).await;
+    assert!(sent.contains("reports to you by itself"), "{sent}");
+    let reports = f.ui.reports(&x, 1).await;
+    assert!(reports[0].contains(&format!("(agentId {}, host {b}) via Coocoo: finished its turn]", f.c)), "{}", reports[0]);
+    assert!(reports[0].lines().skip(2).all(|l| l.starts_with('>')), "{}", reports[0]);
+    let asked = f.ui.chat(Some(&b), &f.c, "user").await;
+    assert!(asked[0].starts_with("[Message from the Fleet Coordinator, agent “"), "{}", asked[0]);
+    assert!(asked[0].contains("passes your final answer"));
+
+    // The link breaks while the other works.
+    f.ui.result(None, &x, send(&f.c, json!([{ "sleep": 1.0 }]))).await;
+    f.link.send_replace(false);
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert_eq!(f.ui.reports(&x, 1).await.len(), 1);
+    f.link.send_replace(true);
+    assert_eq!(f.ui.reports(&x, 2).await.len(), 2);
+
+    // The owner's daemon restarts meanwhile.
+    f.ui.result(None, &x, send(&f.c, json!([{ "sleep": 1.0 }]))).await;
+    f.a.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    f.a = f.home_a.start("127.0.0.1:0").await;
+    f.ui = Client::connect(&f.a).await;
+    assert_eq!(f.ui.reports(&x, 3).await.len(), 3);
+
+    // The other host restarts, its agent paused and resumed: one report, of the resumed turn.
+    let addr = f.b.local_addr().to_string();
+    f.ui.result(None, &x, send(&f.c, json!([{ "sleep": 1.0 }]))).await;
+    f.b.drain().await;
+    f.b.shutdown().await;
+    f.b = f.home_b.start(&addr).await;
+    assert_eq!(f.ui.reports(&x, 4).await.len(), 4);
+
+    // A coordinator that hands the work on is not finished yet.
+    let spawn = json!([{ "tool": "coocoo_spawn", "args": { "prompt": "RUN [{\"sleep\": 0.8}]", "title": "worker" } }]);
+    f.ui.result(None, &x, send(&f.c, spawn)).await;
+    let reports = f.ui.reports(&x, 6).await;
+    assert!(reports[4].contains("agents still work for it"), "{}", reports[4]);
+    assert!(reports[5].contains("finished its turn]"), "{}", reports[5]);
+
+    // Nothing comes twice, and nobody is awaited any more.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(f.ui.reports(&x, 6).await.len(), 6);
+    let me = f.ui.until(None, "agents.get", json!({ "id": x }), |a| a["summary"].get("awaiting").is_none()).await;
+    assert_eq!(me["summary"]["fleet"], json!(true), "the role survives restarts");
+    let mail: Value = serde_json::from_slice(&std::fs::read(Paths::under(f.home_b.0.clone()).data_dir.join("fleet-mail.json")).unwrap()).unwrap();
+    assert_eq!((&mail["watches"], &mail["queue"]), (&json!([]), &json!([])));
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_of_other_coordinators_are_answered_or_passed_on() {
+    let mut f = Fleet::new("requests").await;
+    let b = f.b_id.clone();
+    let b = Some(b.as_str());
+    let (x, c) = (f.x.clone(), f.c.clone());
+    let act = |tool: &str, id: &Value, extra: Value| {
+        let mut args = json!({ "host": f.b_id, "agentId": f.c, "requestId": id });
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!([{ "tool": tool, "args": args }])
+    };
+    let question = json!({ "ask": { "title": "Deploy where?", "options": ["staging", "prod"] } });
+
+    // The coordinator's own question, answered for the user.
+    f.ui.run(b, &c, json!([question])).await;
+    let r = f.ui.request_in(b, &c).await;
+    let answer = f.ui.result(None, &x, act("coocoo_request_answer", &r["id"], json!({ "response": { "value": "staging" } }))).await;
+    assert!(answer.contains("for the user: staging"), "{answer}");
+    assert_eq!(f.ui.idle(b, &c).await, "answer: staging");
+    assert!(f.ui.chat(b, &c, "notice").await.join("\n").contains("Answered by the Fleet Coordinator (“hq” on requests-a) for the user: staging"));
+
+    // A question of its agent `w`, passed on by the coordinator and passed on again: the user
+    // answers in the Fleet Coordinator's chat.
+    let w = f.ui.ok(b, "agents.create", json!({ "projectId": f.p, "title": "w" })).await["id"].as_str().unwrap().to_owned();
+    let relay_by_c = |r: &Value| json!([{ "tool": "coocoo_request_relay", "args": { "agentId": w, "requestId": r["id"], "note": "from c" } }]);
+    f.ui.run(b, &w, json!([question])).await;
+    let original = f.ui.request_in(b, &w).await;
+    f.ui.result(b, &c, relay_by_c(&original)).await;
+    let copy = f.ui.request_in(b, &c).await;
+    let relayed = f.ui.result(None, &x, act("coocoo_request_relay", &copy["id"], json!({ "note": "I would take staging." }))).await;
+    assert!(relayed.contains("Passed on"), "{relayed}");
+    let mine = f.ui.request_in(None, &x).await;
+    assert_eq!((&mine["relay"]["agentId"], &mine["relay"]["hostId"], &mine["relay"]["requestId"]), (&json!(w), &json!(f.b_id), &original["id"]));
+    f.ui.ok(None, "agents.respond", json!({ "id": x, "requestId": mine["id"], "response": { "value": "prod" } })).await;
+    assert_eq!(f.ui.idle(b, &w).await, "answer: prod");
+    for (host, id) in [(b, &c), (None, &x)] {
+        f.ui.until(host, "agents.get", json!({ "id": id }), |a| a["requests"] == json!([])).await;
+    }
+    let report = f.ui.reports(&x, 1).await;
+    assert!(report[0].contains("The user answered the request you passed on in your chat: prod"), "{}", report[0]);
+
+    // The first answer counts: in the asking agent's chat this time, while the link is down.
+    f.ui.run(b, &w, json!([question])).await;
+    let original = f.ui.request_in(b, &w).await;
+    f.ui.result(b, &c, relay_by_c(&original)).await;
+    let copy = f.ui.request_in(b, &c).await;
+    f.ui.result(None, &x, act("coocoo_request_relay", &copy["id"], json!({}))).await;
+    let mine = f.ui.request_in(None, &x).await;
+    let mut there = Client::connect(&f.b).await;
+    f.link.send_replace(false);
+    there.ok(None, "agents.respond", json!({ "id": w, "requestId": original["id"], "response": { "value": "staging" } })).await;
+    f.ui.until(None, "hosts.list", Value::Null, |h| h[1]["online"] == false).await;
+    let late = f.ui.call(None, "agents.respond", json!({ "id": x, "requestId": mine["id"], "response": { "value": "prod" } })).await;
+    assert_eq!(late.unwrap_err()["code"], json!("unavailable"));
+    f.link.send_replace(true);
+    f.ui.until(None, "agents.get", json!({ "id": x }), |a| a["requests"] == json!([])).await;
+    assert_eq!(f.ui.idle(b, &w).await, "answer: staging");
+
+    // Permissions are the user's, whoever asks; so is what waits outside a coordinator's chat.
+    f.ui.run(b, &c, json!([{ "ask": { "title": "Run rm?", "options": ["Allow", "Deny"], "approval": true } }])).await;
+    let r = f.ui.request_in(b, &c).await;
+    let refused = f.ui.result(None, &x, act("coocoo_request_answer", &r["id"], json!({ "response": { "value": "Allow" } }))).await;
+    assert!(refused.contains("only the user grants it"), "{refused}");
+    f.ui.ok(b, "agents.respond", json!({ "id": c, "requestId": r["id"], "response": { "value": "Deny" } })).await;
+    f.ui.idle(b, &c).await;
+    let direct = json!([{ "tool": "coocoo_request_answer", "args": { "host": f.b_id, "agentId": w, "requestId": "r", "response": {} } }]);
+    assert!(f.ui.result(None, &x, direct).await.contains("not a coordinator"));
+
+    // A secret: typed into the Fleet Coordinator's chat, kept on the asking agent's host only.
+    const VALUE: &str = "dummy-SECRET-value-0815";
+    f.ui.run(b, &c, json!([{ "tool": "coocoo_secret_request", "args": { "name": "DUMMY_TOKEN", "description": "test" } }])).await;
+    let r = f.ui.request_in(b, &c).await;
+    let refused = f.ui.result(None, &x, act("coocoo_request_answer", &r["id"], json!({ "response": { "value": VALUE } }))).await;
+    assert!(refused.contains("only the user can give the value"), "{refused}");
+    f.ui.result(None, &x, act("coocoo_request_relay", &r["id"], json!({}))).await;
+    let mine = f.ui.request_in(None, &x).await;
+    f.ui.ok(None, "secrets.provide", json!({ "id": x, "requestId": mine["id"], "value": VALUE })).await;
+    let report = f.ui.reports(&x, 3).await.pop().unwrap();
+    assert!(report.contains("The user saved the secret DUMMY_TOKEN in your chat"), "{report}");
+    f.ui.idle(b, &c).await;
+    f.a.shutdown().await;
+    f.b.shutdown().await;
+    let holding = |dir: &std::path::Path| {
+        let mut found = Vec::new();
+        let mut open = vec![dir.to_owned()];
+        while let Some(dir) = open.pop() {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    open.push(path);
+                } else if std::fs::read(&path).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains("SECRET-value-0815")) {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    };
+    // The test's own prompt with a made-up answer aside, nothing on A has it.
+    let on_a: Vec<_> = holding(&f.home_a.0).into_iter().filter(|p| !p.ends_with("timeline.jsonl")).collect();
+    assert_eq!(on_a, Vec::<PathBuf>::new());
+    let on_b = holding(&f.home_b.0);
+    assert!(on_b.len() == 1 && on_b[0].parent().unwrap().ends_with("secrets"), "{on_b:?}");
+}
+
+/// A passed-on request that a restart of the asking host cuts off comes back to both chats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passed_on_request_survives_a_restart_of_its_host() {
+    let mut f = Fleet::new("again").await;
+    let b = f.b_id.clone();
+    f.ui.run(Some(&b), &f.c, json!([{ "ask": { "title": "Deploy where?", "options": ["staging", "prod"] } }])).await;
+    let r = f.ui.request_in(Some(&b), &f.c).await;
+    f.ui.result(None, &f.x, json!([{ "tool": "coocoo_request_relay", "args": { "host": b, "agentId": f.c, "requestId": r["id"] } }])).await;
+    let first = f.ui.request_in(None, &f.x).await;
+    // The owner's daemon restarting changes nothing: the dialog is alive on the other host.
+    f.a.shutdown().await;
+    f.a = f.home_a.start("127.0.0.1:0").await;
+    f.ui = Client::connect(&f.a).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(f.ui.request_in(None, &f.x).await["id"], first["id"]);
+
+    let addr = f.b.local_addr().to_string();
+    f.b.drain().await;
+    f.b.shutdown().await;
+    f.b = f.home_b.start(&addr).await;
+    // Cut off there, it asks again, and that question is passed on again by itself.
+    let id = first["id"].clone();
+    let again = f.ui.until(None, "agents.get", json!({ "id": f.x }), |a| a["requests"][0].is_object() && a["requests"][0]["id"] != id).await;
+    let again = &again["requests"][0];
+    assert_eq!((&again["relay"]["hostId"], &again["relay"]["agentId"]), (&json!(b), &json!(f.c)));
+    let notices = f.ui.chat(None, &f.x, "notice").await.join("\n");
+    assert!(notices.contains("was cut off when Coocoo restarted") && notices.contains("asks again"), "{notices}");
+    f.ui.ok(None, "agents.respond", json!({ "id": f.x, "requestId": again["id"], "response": { "value": "prod" } })).await;
+    assert_eq!(f.ui.idle(Some(&b), &f.c).await, "answer: prod");
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_that_meet_are_shown_and_the_user_decides() {
+    let (home_a, home_b) = (Home::new("two-a"), Home::new("two-b"));
+    let (a, b) = (home_a.start("127.0.0.1:0").await, home_b.start("127.0.0.1:0").await);
+    let (mut on_a, mut on_b) = (Client::connect(&a).await, Client::connect(&b).await);
+    let (hq, x) = on_a.project(None, &home_a, "hq").await;
+    let (p, _) = on_b.project(None, &home_b, "p").await;
+    on_a.ok(None, "fleet.set", json!({ "projectId": hq, "enabled": true })).await;
+    on_b.ok(None, "fleet.set", json!({ "projectId": p, "enabled": true })).await;
+    on_a.link(&b.ws_url(), &b.token).await;
+    let state = on_a.until(None, "fleet.get", json!({}), |s| s["hosts"][0]["state"] == "conflict").await;
+    assert_eq!(state["hosts"][0]["other"]["projectId"], json!(p), "{state}");
+    // Each keeps to its own hosts.
+    assert_eq!(on_b.ok(None, "fleet.get", json!({})).await["role"]["projectId"], json!(p));
+    let set = json!([{ "tool": "coocoo_coordinator_set", "args": { "host": b.host_id, "projectId": p, "time": "05:00" } }]);
+    assert!(on_a.result(None, &x, set).await.contains("follows another Fleet Coordinator, that of “p”"));
+    // The user switches one off (from the first host's client); the other takes over by itself.
+    on_a.ok(Some(&b.host_id), "fleet.set", json!({ "projectId": p, "enabled": false })).await;
+    on_a.until(None, "fleet.get", json!({}), |s| s["hosts"][0]["state"] == "joined").await;
+    assert_eq!(on_b.ok(None, "fleet.get", json!({})).await["role"]["agentId"], json!(x));
+
+    // The host with the role goes for good, unannounced: released on the one it left behind.
+    a.shutdown().await;
+    let err = on_b.call(None, "fleet.set", json!({ "projectId": p, "enabled": true })).await.unwrap_err();
+    assert_eq!(err["code"], json!("conflict"));
+    on_b.ok(None, "fleet.release", json!({})).await;
+    on_b.ok(None, "fleet.set", json!({ "projectId": p, "enabled": true })).await;
+    // Switching the coordinator off ends the role.
+    on_b.ok(None, "coordinators.set", json!({ "projectId": p, "enabled": false })).await;
+    assert_eq!(on_b.ok(None, "fleet.get", json!({})).await, json!({}));
+    b.shutdown().await;
+}
+
+/// A daemon from before the Fleet Coordinator: links, lists and prompts, knows no `fleet.*`.
+async fn old_daemon() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(message)) = ws.next().await {
+                    let Message::Text(text) = message else { continue };
+                    let req: Value = serde_json::from_str(text.as_str()).unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let host = json!({ "id": "old", "name": "old box", "kind": "local", "online": true, "version": "0.19.0" });
+                    let result = match method {
+                        "system.hello" => json!({ "host": host, "hosts": [host] }),
+                        "system.subscribe" | "agents.prompt" => json!({}),
+                        "agents.list" | "projects.list" => json!([]),
+                        _ => Value::Null,
+                    };
+                    let reply = if result.is_null() {
+                        json!({ "id": req["id"], "error": { "code": "unknown_method", "message": format!("unknown method `{method}`") } })
+                    } else {
+                        json!({ "id": req["id"], "result": result })
+                    };
+                    ws.send(Message::Text(reply.to_string().into())).await.unwrap();
+                }
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_host_is_named_as_such() {
+    let home = Home::new("older");
+    let a = home.start("127.0.0.1:0").await;
+    let mut ui = Client::connect(&a).await;
+    ui.link(&old_daemon().await, "token").await;
+    let (hq, x) = ui.project(None, &home, "hq").await;
+    let state = ui.ok(None, "fleet.set", json!({ "projectId": hq, "enabled": true })).await;
+    assert_eq!(state["hosts"][0]["state"], json!("outdated"), "{state}");
+    let answer = ui
+        .result(None, &x, json!([
+            { "tool": "coocoo_coordinator_set", "args": { "host": "old", "projectId": "p", "time": "05:00" } },
+            { "tool": "coocoo_coordinators" },
+            { "tool": "coocoo_send", "args": { "host": "old", "agentId": "c", "message": "hi" } },
+        ]))
+        .await;
+    assert_eq!(answer.matches("runs an older Coocoo that does not know the Fleet Coordinator").count(), 2, "{answer}");
+    assert!(answer.contains("sends no reports to other hosts. Call coocoo_wait"), "{answer}");
+    let me = ui.ok(None, "agents.get", json!({ "id": x })).await;
+    assert!(me["summary"].get("awaiting").is_none(), "nothing is owed that never comes: {me}");
+    a.shutdown().await;
+}

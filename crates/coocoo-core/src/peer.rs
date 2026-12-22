@@ -631,7 +631,7 @@ impl PeerLink {
         if app.peers.read().iter().any(|l| !std::ptr::eq(l.as_ref(), self.as_ref()) && l.id() == remote.id) {
             return Err(format!("host {} ({}) is already in the fleet", remote.name, remote.id));
         }
-        handshake_call(&mut tx, &mut rx, u64::MAX - 1, "system.subscribe", json!({ "scope": "local" })).await?;
+        handshake_call(&mut tx, &mut rx, u64::MAX - 1, "system.subscribe", json!({ "scope": "local", "host": self.local_id })).await?;
 
         let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUT_QUEUE);
         let (old_id, id_changed) = {
@@ -808,6 +808,11 @@ fn request_timeout(method: &str) -> Duration {
         "schedules.run",
         // Switching it on creates its agent.
         "coordinators.set",
+        "coordinators.run",
+        "fleet.set",
+        "fleet.configure",
+        "fleet.round",
+        "fleet.provide",
         "git.commit",
         "git.merge",
         "git.fetch",

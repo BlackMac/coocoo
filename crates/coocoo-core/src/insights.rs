@@ -53,6 +53,13 @@ const ACTIONS: &[&str] = &[
     "coordinators.set",
     "coordinators.run",
     "coordinators.rulesSave",
+    "fleet.set",
+    "fleet.release",
+    "fleet.configure",
+    "fleet.rulesSave",
+    "fleet.round",
+    "fleet.answer",
+    "fleet.relay",
     // Only ids are recorded (never `value`, never the name): see `Action::begin`.
     "secrets.set",
     "secrets.remove",

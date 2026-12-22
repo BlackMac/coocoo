@@ -96,6 +96,11 @@ pub mod events {
     pub const PROJECT_COORDINATOR: &str = "project.coordinator";
     /// `SecretsEvent` — a project's secrets changed (names and files only, never values).
     pub const PROJECT_SECRETS: &str = "project.secrets";
+    /// `FleetState` — which Fleet Coordinator this host follows, or (on its own host) how far it
+    /// reaches, changed.
+    pub const FLEET_UPDATED: &str = "fleet.updated";
+    /// `{ "hostId": String }` — something waits here for agents of that linked host (`fleet.mail`).
+    pub const FLEET_MAIL: &str = "fleet.mail";
     /// `CommandsEvent` — an agent's slash-command catalog changed.
     pub const AGENT_COMMANDS: &str = "agent.commands";
     /// `BrowserProfileInfo` — profile started/stopped or its tab list changed.

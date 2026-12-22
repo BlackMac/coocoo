@@ -19,10 +19,12 @@ mod branch;
 mod coordinator;
 mod coworkers;
 mod cron;
+mod fleet;
 mod fresh;
 mod handoff;
 mod image;
 mod long_message;
+mod mailbox;
 mod mapper;
 mod process;
 mod relay;
@@ -136,6 +138,20 @@ pub struct Agents {
     coordinators_file: PathBuf,
     /// Serializes `coordinators.set`.
     coordinator_setup: tokio::sync::Mutex<()>,
+    /// Serializes changes to the coordinators' rules files.
+    rules_io: tokio::sync::Mutex<()>,
+    /// The Fleet Coordinator this host follows ([`fleet`]), persisted in `fleet_file`.
+    fleet: parking_lot::Mutex<fleet::Fleet>,
+    fleet_file: PathBuf,
+    /// Serializes `fleet.set`.
+    fleet_setup: tokio::sync::Mutex<()>,
+    /// What waits here for agents of linked hosts ([`mailbox`]), persisted in `mail_file`.
+    mail: parking_lot::Mutex<mailbox::Mailbox>,
+    mail_file: PathBuf,
+    /// Watch ids of hand-outs to linked hosts that have not returned yet.
+    handing_out: parking_lot::Mutex<HashSet<String>>,
+    /// One fetch at a time per linked host.
+    mail_fetch: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Coordinator agents on their daily round, until it ends or another message reaches them:
     /// nobody is there to answer a dialog.
     rounds: parking_lot::Mutex<HashSet<String>>,
@@ -164,6 +180,8 @@ impl Agents {
         let schedules = schedule::load(&schedules_file);
         let coordinators_file = paths.data_dir.join("coordinators.json");
         let coordinators = coordinator::load(&coordinators_file);
+        let fleet_file = paths.data_dir.join("fleet.json");
+        let mail_file = paths.data_dir.join("fleet-mail.json");
         board::migrate_agent_boards(&root, &boards_dir, |id| {
             let summary = agents.get(id)?.summary();
             Some((summary.project_id?, summary.title))
@@ -174,7 +192,7 @@ impl Agents {
             let mut st = agent.state.lock();
             st.summary.fresh_after = fresh::fresh_after(&config, &st);
         }
-        Arc::new_cyclic(|me| Self {
+        let agents = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             emitter,
             root,
@@ -196,13 +214,26 @@ impl Agents {
             coordinators: parking_lot::Mutex::new(coordinators),
             coordinators_file,
             coordinator_setup: tokio::sync::Mutex::new(()),
+            rules_io: tokio::sync::Mutex::new(()),
+            fleet: parking_lot::Mutex::new(fleet::load(&fleet_file)),
+            fleet_file,
+            fleet_setup: tokio::sync::Mutex::new(()),
+            mail: parking_lot::Mutex::new(mailbox::load(&mail_file)),
+            mail_file,
+            handing_out: parking_lot::Mutex::new(HashSet::new()),
+            mail_fetch: parking_lot::Mutex::new(HashMap::new()),
             rounds: parking_lot::Mutex::new(HashSet::new()),
             confirmations: parking_lot::Mutex::new(HashMap::new()),
             secrets_dir: paths.data_dir.join("secrets"),
             secrets: parking_lot::Mutex::new(HashMap::new()),
             secret_io: parking_lot::Mutex::new(()),
             secret_waiters: parking_lot::Mutex::new(HashMap::new()),
-        })
+        });
+        for agent in agents.agents.read().values() {
+            let fleet = agents.is_fleet_coordinator(&agent.id);
+            agent.state.lock().summary.fleet = fleet;
+        }
+        agents
     }
 
     /// Must be called once before the first `dispatch`, inside the runtime. Also starts the
@@ -213,6 +244,7 @@ impl Agents {
             let _ = self.runtime.set(handle);
             self.start_board_poller();
             self.start_scheduler();
+            self.start_fleet();
         }
     }
 
@@ -236,7 +268,7 @@ impl Agents {
         self.agents.read().get(id).map(|agent| agent.summary())
     }
 
-    /// `agents.*`, `boards.*`, `schedules.*`, `coordinators.*` and `secrets.*`.
+    /// `agents.*`, `boards.*`, `schedules.*`, `coordinators.*`, `fleet.*` and `secrets.*`.
     pub async fn dispatch(self: &Arc<Self>, method: &str, params: Value) -> ApiResult<Value> {
         self.runtime.get_or_init(Handle::current);
         self.handle_method(method, params).await

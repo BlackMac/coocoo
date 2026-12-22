@@ -396,7 +396,12 @@ impl Agents {
         let coordinator = summary.role == Some(AgentRole::Coordinator);
         // A coordinator and a persona's assistant get the tools to tidy up after other agents.
         let manages = self.manages(&summary).await;
-        for part in [coordinator.then(|| crate::coordinator::ROLE_APPENDIX.to_owned()), self.coworker_prompt(agent)].into_iter().flatten() {
+        let fleet = self.is_fleet_coordinator(&agent.id);
+        for part in [
+            coordinator.then(|| crate::coordinator::ROLE_APPENDIX.to_owned()),
+            fleet.then(|| crate::fleet::ROLE_APPENDIX.to_owned()),
+            self.coworker_prompt(agent),
+        ].into_iter().flatten() {
             appendix.push_str("\n\n");
             appendix.push_str(&part);
         }
@@ -420,7 +425,7 @@ impl Agents {
                 cdp_url,
                 agent_id: agent.id.clone(),
                 host_id: self.host_id().to_owned(),
-                tools: crate::tools::host_tools(self, &agent.id, orchestrator.clone(), done_action, manages),
+                tools: crate::tools::host_tools(self, &agent.id, orchestrator.clone(), done_action, manages, fleet),
                 env: secrets.env,
                 appendix,
             }

@@ -1,0 +1,597 @@
+//! Reports and passed-on requests between agents of linked hosts.
+//!
+//! A peer link goes one way (the home daemon calls the peer), so the host of the agent that works
+//! keeps what is due and the owner's host fetches it:
+//!
+//! - **Handing out**: the owner's tool sends `agents.prompt`/`agents.create`/`boards.cardStart`
+//!   with a `report` id. The target's host notes it as a [`Watch`] of the calling agent (who that
+//!   is comes from the request's origin, not from its parameters) and the owner's host as an
+//!   [`Awaited`] with that id.
+//! - **Mail**: what ends a watch (or a passed-on request) becomes a [`Mail`] with a growing `seq`
+//!   in [`Mailbox`] (`<data_dir>/fleet-mail.json`), announced with the event `fleet.mail`. The
+//!   owner's host fetches it with `fleet.mail`, writes it into the owner's `meta.json` and only
+//!   then acknowledges it, which deletes it here. Fetched again after a crash in between, a mail
+//!   whose watch is settled (or whose `seq` was seen) is dropped: every report arrives once.
+//! - **Reconciling**: every fetch also names the watches and passed-on requests still open here;
+//!   what the owner's host has beyond them can never be settled and is dropped.
+//! - Fetches happen when a link comes up, on `fleet.mail`, after handing out, and once a minute
+//!   while something is open.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use coocoo_proto::insights::{Actor, current_origin, current_peer};
+use coocoo_proto::util::{now_ms, write_json_atomic};
+use coocoo_proto::{ApiError, ApiResult, ItemKind, UiRequest, events};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::relay::RelayAgain;
+use crate::report::{Awaited, Outcome, Report};
+use crate::state::{Agent, Life};
+use crate::{Agents, write_meta};
+
+/// Mail and watches of a host that never comes back are dropped after this long.
+const KEEP_MS: i64 = 30 * 86_400_000;
+
+/// An agent of another host is owed a report by one of this host's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Watch {
+    pub id: String,
+    pub host: String,
+    pub owner: String,
+    pub agent_id: String,
+    pub since: i64,
+    /// When the latest report that did not end the watch was made ([`Report::more`]).
+    #[serde(default)]
+    pub told: i64,
+}
+
+/// A request of this host's agent that an agent of another host passed on to the user there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteRelay {
+    pub host: String,
+    pub owner: String,
+    pub agent_id: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub(crate) enum Body {
+    Report { watch: String, report: Report },
+    /// A passed-on request was closed; `report` is missing when there is nothing to act on.
+    Closed { agent_id: String, request_id: String, notice: String, report: Option<Report> },
+    /// A request that was cut off by a restart here was asked again: pass it on again.
+    Relayed { request: UiRequest, title: String, note: Option<String> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Mail {
+    pub seq: i64,
+    pub owner: String,
+    pub body: Body,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Queued {
+    host: String,
+    mail: Mail,
+}
+
+/// `<data_dir>/fleet-mail.json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct Mailbox {
+    seq: i64,
+    watches: Vec<Watch>,
+    pub relays: Vec<RemoteRelay>,
+    queue: Vec<Queued>,
+}
+
+impl Mailbox {
+    /// Never repeats, also when the file was lost: the clock is past every earlier `seq`.
+    fn post(&mut self, host: &str, owner: &str, body: Body) -> String {
+        self.prune();
+        self.seq = (self.seq + 1).max(now_ms());
+        self.queue.push(Queued { host: host.to_owned(), mail: Mail { seq: self.seq, owner: owner.to_owned(), body } });
+        host.to_owned()
+    }
+
+    fn prune(&mut self) {
+        let old = now_ms() - KEEP_MS;
+        self.queue.retain(|q| q.mail.seq > old);
+        self.watches.retain(|w| w.since.max(w.told) > old);
+    }
+}
+
+/// `fleet.mail`'s result.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Delivery {
+    items: Vec<Mail>,
+    /// Ids of the watches of the calling host's agents that are still open.
+    watches: Vec<String>,
+    /// Passed-on requests still open: `[agentId, requestId]`.
+    relays: Vec<(String, String)>,
+}
+
+#[derive(Deserialize)]
+struct MailParams {
+    /// Everything up to this `seq` was stored by the caller.
+    ack: Option<i64>,
+}
+
+pub(crate) fn load(path: &std::path::Path) -> Mailbox {
+    let mut mailbox: Mailbox = match coocoo_proto::util::read_json(path) {
+        Ok(stored) => stored.unwrap_or_default(),
+        Err(err) => {
+            tracing::warn!(path = %path.display(), "unreadable fleet mail: {err}");
+            Mailbox::default()
+        }
+    };
+    mailbox.prune();
+    mailbox
+}
+
+/// Hand-outs on their way: a fetch meanwhile neither settles nor drops them.
+pub(crate) struct HandingOut<'a> {
+    agents: &'a Agents,
+    pub watch: String,
+}
+
+impl Drop for HandingOut<'_> {
+    fn drop(&mut self) {
+        self.agents.handing_out.lock().remove(&self.watch);
+    }
+}
+
+impl Agents {
+    // ─── the working agent's host ─────────────────────────────────────────────────────────
+
+    /// Run `f` on the mailbox; persist it when `f` says it changed, and announce new mail to the
+    /// hosts `f` returns.
+    pub(crate) fn mailbox<R>(&self, f: impl FnOnce(&mut Mailbox) -> (R, bool, Vec<String>)) -> R {
+        let (result, hosts) = {
+            let mut mailbox = self.mail.lock();
+            let (result, changed, hosts) = f(&mut mailbox);
+            if changed && let Err(err) = write_json_atomic(&self.mail_file, &*mailbox) {
+                tracing::error!(%err, "cannot persist the fleet mail");
+            }
+            (result, hosts)
+        };
+        for host in hosts.into_iter().collect::<HashSet<_>>() {
+            self.emitter.emit(events::FLEET_MAIL, &json!({ "hostId": host }));
+        }
+        result
+    }
+
+    /// The request being handled asks for a report (`report`: its watch id) of `target`'s turn:
+    /// note it for the agent of the linked host that sent it. `false` when nothing is owed: the
+    /// request comes from no such agent, or `target` works for it and this message answers it.
+    pub(crate) fn watch(&self, watch: Option<&str>, target: &Agent) -> bool {
+        let Some(id) = watch.filter(|w| !w.is_empty()) else { return false };
+        let Some(host) = current_peer().filter(|h| !h.is_empty()) else { return false };
+        let Some(owner) = current_origin().filter(|o| o.actor == Actor::Agent).and_then(|o| o.agent_id) else { return false };
+        if target.state.lock().awaiting.iter().any(|a| a.agent_id == owner && a.host.as_deref() == Some(host.as_str())) {
+            return false;
+        }
+        let watch = Watch { id: id.to_owned(), host, owner, agent_id: target.id.clone(), since: now_ms(), told: 0 };
+        self.mailbox(|m| {
+            // Messaged again before it answered: one report for both, under the newer id. The
+            // owner's host drops the older one at its next fetch.
+            m.watches.retain(|w| !(w.host == watch.host && w.owner == watch.owner && w.agent_id == watch.agent_id));
+            m.watches.push(watch);
+            (true, true, Vec::new())
+        })
+    }
+
+    /// The prompt a watch was noted for did not go out.
+    pub(crate) fn unwatch(&self, watch: Option<&str>) {
+        let Some(id) = watch else { return };
+        self.mailbox(|m| {
+            let before = m.watches.len();
+            m.watches.retain(|w| w.id != id);
+            ((), m.watches.len() != before, Vec::new())
+        });
+    }
+
+    /// `report` ends (or, with `more`, goes on) what `agent_id` owes agents of linked hosts.
+    pub(crate) fn mail_report(&self, agent_id: &str, report: &Report) {
+        self.mailbox(|m| {
+            let mut due = Vec::new();
+            m.watches.retain_mut(|w| {
+                if w.agent_id != agent_id {
+                    return true;
+                }
+                due.push((w.host.clone(), w.owner.clone(), w.id.clone()));
+                w.told = now_ms();
+                report.more || report.outcome == Outcome::Waiting
+            });
+            let changed = !due.is_empty();
+            let hosts =
+                due.into_iter().map(|(host, owner, watch)| m.post(&host, &owner, Body::Report { watch, report: report.clone() })).collect();
+            ((), changed, hosts)
+        });
+    }
+
+    pub(crate) fn watched_remotely(&self, agent_id: &str) -> bool {
+        self.mail.lock().watches.iter().any(|w| w.agent_id == agent_id)
+    }
+
+    /// `agent_id` was archived or deleted: it owes nothing any more.
+    pub(crate) fn mail_target_gone(&self, agent_id: &str) {
+        self.mailbox(|m| {
+            let hosts: Vec<String> = m.watches.iter().filter(|w| w.agent_id == agent_id).map(|w| w.host.clone()).collect();
+            m.watches.retain(|w| w.agent_id != agent_id);
+            // Announced, so the owner's host learns that nothing is coming.
+            ((), !hosts.is_empty(), hosts)
+        });
+    }
+
+    /// The watches of agents that ended unseen, after a start ([`Agents::settle_reports`]).
+    pub(crate) fn settle_watches(&self) {
+        let watches = self.mail.lock().watches.clone();
+        for w in watches {
+            let Ok(target) = self.get(&w.agent_id) else {
+                self.mail_target_gone(&w.agent_id);
+                continue;
+            };
+            if target.state.lock().life == Life::Stopped {
+                self.mail_target_gone(&w.agent_id);
+                continue;
+            }
+            let report = target.state.lock().unseen_report(&target.id, w.since.max(w.told + 1));
+            if let Some(report) = report {
+                self.mail_report(&w.agent_id, &report);
+            }
+        }
+    }
+
+    /// Request `request_id` of `agent_id` was closed: tell the hosts whose agents passed it on.
+    /// `texts` gives the notice and report for an owner.
+    pub(crate) fn mail_closed(&self, agent_id: &str, request_id: &str, texts: impl Fn(&str) -> (String, Option<Report>)) {
+        self.mailbox(|m| {
+            let (closed, kept): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut m.relays).into_iter().partition(|r| r.agent_id == agent_id && r.request_id == request_id);
+            m.relays = kept;
+            // Its “waiting” report is stale now.
+            let before = m.queue.len();
+            m.queue.retain(|q| {
+                !matches!(&q.mail.body, Body::Report { report, .. }
+                    if report.outcome == Outcome::Waiting && report.agent_id == agent_id && report.request_id.as_deref() == Some(request_id))
+            });
+            let changed = !closed.is_empty() || m.queue.len() != before;
+            let hosts = closed
+                .into_iter()
+                .map(|r| {
+                    let (notice, report) = texts(&r.owner);
+                    m.post(&r.host, &r.owner, Body::Closed { agent_id: r.agent_id, request_id: r.request_id, notice, report })
+                })
+                .collect();
+            ((), changed, hosts)
+        });
+    }
+
+    /// After a start: the dialogs behind requests passed on elsewhere died with the daemon.
+    pub(crate) fn remote_relays_after_restart(&self) {
+        let relays = std::mem::take(&mut self.mail.lock().relays);
+        if relays.is_empty() {
+            return;
+        }
+        for r in &relays {
+            if let Ok(target) = self.get(&r.agent_id) {
+                let mut st = target.state.lock();
+                if !st.deleted && st.life != Life::Stopped {
+                    st.relay_again.push(RelayAgain { owner_id: r.owner.clone(), host: Some(r.host.clone()), note: r.note.clone() });
+                    drop(st);
+                    self.changed(&target);
+                }
+            }
+        }
+        self.mailbox(|m| {
+            let hosts = relays
+                .into_iter()
+                .map(|r| {
+                    let title = self.summary(&r.agent_id).map_or_else(|| "An agent".to_owned(), |s| format!("“{}”", s.title));
+                    let notice = crate::relay::cut_off_notice(&title);
+                    m.post(&r.host, &r.owner, Body::Closed { agent_id: r.agent_id, request_id: r.request_id, notice, report: None })
+                })
+                .collect();
+            ((), true, hosts)
+        });
+    }
+
+    /// Offer `request` again to the agent of a linked host that passed its predecessor on.
+    pub(crate) fn mail_relay_again(&self, host: &str, owner: &str, request: &UiRequest, title: &str, note: Option<String>) {
+        self.mailbox(|m| {
+            m.relays.push(RemoteRelay {
+                host: host.to_owned(),
+                owner: owner.to_owned(),
+                agent_id: request.agent_id.clone(),
+                request_id: request.id.clone(),
+                note: note.clone(),
+            });
+            let host = m.post(host, owner, Body::Relayed { request: request.clone(), title: title.to_owned(), note });
+            ((), true, vec![host])
+        });
+    }
+
+    /// `fleet.mail`: what waits for agents of the calling host; `ack` deletes what it stored.
+    pub(crate) fn mail_for_peer(&self, p: Value) -> ApiResult<Value> {
+        let MailParams { ack } = coocoo_proto::error::params(p)?;
+        let peer = self.calling_peer()?;
+        let delivery = self.mailbox(|m| {
+            let before = m.queue.len();
+            if let Some(ack) = ack {
+                m.queue.retain(|q| q.host != peer || q.mail.seq > ack);
+            }
+            let delivery = Delivery {
+                items: m.queue.iter().filter(|q| q.host == peer).map(|q| q.mail.clone()).collect(),
+                watches: m.watches.iter().filter(|w| w.host == peer).map(|w| w.id.clone()).collect(),
+                relays: m.relays.iter().filter(|r| r.host == peer).map(|r| (r.agent_id.clone(), r.request_id.clone())).collect(),
+            };
+            (delivery, m.queue.len() != before, Vec::new())
+        });
+        coocoo_proto::error::ok(delivery)
+    }
+
+    // ─── the owner's host ─────────────────────────────────────────────────────────────────
+
+    /// Begin handing work to an agent on another host: keeps fetches off the new watch until the
+    /// guard drops.
+    pub(crate) fn hand_out(&self) -> HandingOut<'_> {
+        let watch = coocoo_proto::util::new_id();
+        self.handing_out.lock().insert(watch.clone());
+        HandingOut { agents: self, watch }
+    }
+
+    /// `owner` handed work to `target` on `host` under `watch`.
+    pub(crate) fn await_remote(&self, owner: &str, host: &str, target: &str, watch: &str) {
+        let Ok(agent) = self.get(owner) else { return };
+        let quiet = self.on_round(owner);
+        {
+            let mut st = agent.state.lock();
+            st.awaiting.retain(|a| !(a.agent_id == target && a.host.as_deref() == Some(host)));
+            st.awaiting.push(Awaited {
+                agent_id: target.to_owned(),
+                since: now_ms(),
+                quiet,
+                host: Some(host.to_owned()),
+                watch: Some(watch.to_owned()),
+                seen: 0,
+            });
+            st.sync_awaiting();
+        }
+        // Before the turn can be reported: a crash must not forget it.
+        write_meta(&agent);
+        self.changed(&agent);
+    }
+
+    /// Hosts this host's agents wait for something from.
+    pub(crate) fn hosts_awaited(&self) -> HashSet<String> {
+        let mut hosts = HashSet::new();
+        for agent in self.agents.read().values() {
+            let st = agent.state.lock();
+            hosts.extend(st.awaiting.iter().filter_map(|a| a.host.clone()));
+            hosts.extend(st.relays.iter().filter_map(|r| r.relay.as_ref()?.host_id.clone()));
+        }
+        hosts
+    }
+
+    /// Fetch what waits on `host` for this host's agents, store it, acknowledge it, deliver it.
+    pub(crate) async fn fetch_mail(self: &Arc<Self>, host: &str) -> ApiResult<()> {
+        let lock = self.mail_fetch.lock().entry(host.to_owned()).or_default().clone();
+        let _one = lock.lock().await;
+        let mut ack: Option<i64> = None;
+        loop {
+            // Taken before the call: what is handed out while it runs is not judged by its answer.
+            let open = self.open_on(host);
+            let delivery: Delivery =
+                serde_json::from_value(self.orch()?.call(Some(host.to_owned()), "fleet.mail".to_owned(), json!({ "ack": ack })).await?)?;
+            let mut stored = BTreeMap::new();
+            let mut last = None;
+            let mut held = false;
+            for mail in delivery.items {
+                let seq = mail.seq;
+                match self.receive(host, mail) {
+                    Received::Stored(agent) => {
+                        stored.insert(agent.id.clone(), agent);
+                    }
+                    Received::Dropped => {}
+                    Received::NotYet => {
+                        held = true;
+                        break;
+                    }
+                }
+                last = Some(seq);
+            }
+            if !held && last.is_none() {
+                self.drop_unknown(host, open, &delivery.watches, &delivery.relays, &mut stored);
+            }
+            let owners: Vec<Arc<Agent>> = stored.into_values().collect();
+            let written = owners.clone();
+            tokio::task::spawn_blocking(move || written.iter().for_each(|agent| write_meta(agent))).await.map_err(ApiError::internal)?;
+            for owner in &owners {
+                self.changed(owner);
+                self.deliver_reports(owner);
+            }
+            match last {
+                Some(seq) => ack = Some(seq),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// What this host's agents have open on `host`.
+    fn open_on(&self, host: &str) -> Vec<Open> {
+        let flying = self.handing_out.lock().clone();
+        let mut open = Vec::new();
+        for agent in self.agents.read().values() {
+            let st = agent.state.lock();
+            let watches: Vec<String> =
+                st.awaiting.iter().filter(|a| a.host.as_deref() == Some(host)).filter_map(|a| a.watch.clone()).filter(|w| !flying.contains(w)).collect();
+            let relays: Vec<(String, String)> = st
+                .relays
+                .iter()
+                .filter_map(|r| r.relay.as_ref())
+                .filter(|r| r.host_id.as_deref() == Some(host))
+                .map(|r| (r.agent_id.clone(), r.request_id.clone()))
+                .collect();
+            drop(st);
+            if !watches.is_empty() || !relays.is_empty() {
+                open.push(Open { agent: agent.clone(), watches, relays });
+            }
+        }
+        open
+    }
+
+    fn drop_unknown(
+        &self,
+        host: &str,
+        open: Vec<Open>,
+        watches: &[String],
+        relays: &[(String, String)],
+        stored: &mut BTreeMap<String, Arc<Agent>>,
+    ) {
+        for Open { agent, watches: mine, relays: copies } in open {
+            let gone: Vec<&String> = mine.iter().filter(|w| !watches.contains(w)).collect();
+            if !gone.is_empty() {
+                let mut st = agent.state.lock();
+                st.awaiting.retain(|a| a.watch.as_ref().is_none_or(|w| !gone.contains(&w)));
+                st.sync_awaiting();
+                drop(st);
+                stored.insert(agent.id.clone(), agent.clone());
+            }
+            for (from, request) in copies.iter().filter(|c| !relays.contains(c)) {
+                if let Some(title) = self.take_copy(&agent, host, from, request) {
+                    self.notice_later(&agent, format!("“{title}”'s request is no longer open."));
+                    stored.insert(agent.id.clone(), agent.clone());
+                }
+            }
+        }
+    }
+
+    /// Take the copy of request `request_id` of `from` on `host` out of `owner`'s chat; the
+    /// asking agent's title, when there was one.
+    fn take_copy(&self, owner: &Arc<Agent>, host: &str, from: &str, request_id: &str) -> Option<String> {
+        let copy = {
+            let mut st = owner.state.lock();
+            let at = st.relays.iter().position(|r| {
+                r.relay.as_ref().is_some_and(|r| r.host_id.as_deref() == Some(host) && r.agent_id == from && r.request_id == request_id)
+            })?;
+            let copy = st.relays.remove(at);
+            st.sync();
+            copy
+        };
+        self.emit_resolved(&owner.id, &copy.id);
+        copy.relay.map(|r| r.agent_title)
+    }
+
+    fn receive(&self, host: &str, mail: Mail) -> Received {
+        let Ok(owner) = self.get(&mail.owner) else { return Received::Dropped };
+        match mail.body {
+            Body::Report { watch, mut report } => {
+                if self.handing_out.lock().contains(&watch) {
+                    return Received::NotYet;
+                }
+                report.foreign |= report.outcome == Outcome::Waiting && !self.is_fleet_coordinator(&owner.id);
+                {
+                    let mut st = owner.state.lock();
+                    let Some(at) = st.awaiting.iter().position(|a| a.watch.as_deref() == Some(watch.as_str()) && a.seen < mail.seq) else {
+                        return Received::Dropped;
+                    };
+                    report.quiet = st.awaiting[at].quiet;
+                    report.host = Some(host.to_owned());
+                    if report.more || report.outcome == Outcome::Waiting {
+                        st.awaiting[at].seen = mail.seq;
+                    } else {
+                        st.awaiting.remove(at);
+                    }
+                    st.sync_awaiting();
+                    st.reports.push(report);
+                }
+                Received::Stored(owner)
+            }
+            Body::Closed { agent_id, request_id, notice, report } => {
+                if self.take_copy(&owner, host, &agent_id, &request_id).is_none() {
+                    return Received::Dropped;
+                }
+                self.notice_later(&owner, notice);
+                if let Some(mut report) = report {
+                    report.host = Some(host.to_owned());
+                    report.quiet = self.on_round(&owner.id);
+                    owner.state.lock().reports.push(report);
+                }
+                Received::Stored(owner)
+            }
+            Body::Relayed { request, title, note } => {
+                if !self.is_fleet_coordinator(&owner.id) || self.add_relay(&owner, &request, &title, note, Some(host)).is_none() {
+                    return Received::Dropped;
+                }
+                self.notice_later(&owner, format!("“{title}” asks again after its host restarted: passed on here again."));
+                Received::Stored(owner)
+            }
+        }
+    }
+
+    /// A dialog on `host` was closed: a “waiting” report about it that was not delivered is stale.
+    pub(crate) fn remote_request_resolved(&self, host: &str, request_id: &str) {
+        let owners: Vec<Arc<Agent>> = self.agents.read().values().cloned().collect();
+        for owner in owners {
+            let dropped = {
+                let mut st = owner.state.lock();
+                let before = st.reports.len();
+                st.reports.retain(|r| {
+                    !(r.outcome == Outcome::Waiting && r.host.as_deref() == Some(host) && r.request_id.as_deref() == Some(request_id))
+                });
+                st.reports.len() != before
+            };
+            if dropped {
+                self.changed(&owner);
+            }
+        }
+    }
+
+    /// `host` was unlinked: nothing comes from there any more.
+    pub(crate) fn remote_host_gone(self: &Arc<Self>, host: &str) {
+        for Open { agent, relays, .. } in self.open_on(host) {
+            {
+                let mut st = agent.state.lock();
+                st.awaiting.retain(|a| a.host.as_deref() != Some(host));
+                st.sync_awaiting();
+            }
+            for (from, request) in &relays {
+                self.take_copy(&agent, host, from, request);
+            }
+            let me = self.clone();
+            self.handle().spawn(async move {
+                me.push_item(&agent, ItemKind::Notice, "A host this agent had handed work to was unlinked: no report comes from there any more.".to_owned()).await;
+                me.changed(&agent);
+            });
+        }
+    }
+}
+
+/// What an agent has open on a linked host.
+struct Open {
+    agent: Arc<Agent>,
+    /// Watch ids.
+    watches: Vec<String>,
+    /// Requests it passed on: `(asking agent, request)`.
+    relays: Vec<(String, String)>,
+}
+
+enum Received {
+    /// It changed this agent, which is to be written before the mail is acknowledged.
+    Stored(Arc<Agent>),
+    /// Settled before, or its owner is gone.
+    Dropped,
+    /// Its hand-out has not returned yet: fetch it again.
+    NotYet,
+}

@@ -2,7 +2,7 @@
 //! `coocoo_wait`.
 //!
 //! An agent that manages others (a project's coordinator, a persona's assistant) and starts an
-//! agent of this host with `coocoo_spawn` or messages one with `coocoo_send` is owed a report
+//! agent with `coocoo_spawn` or messages one with `coocoo_send` is owed a report
 //! ([`Awaited`] in its `meta.json`). When that agent ends the turn the work caused, finished
 //! (idle) or failed (error, also a crashed process), the report (id, title, outcome, full final
 //! answer) is queued at the owner ([`Report`], also in `meta.json`) and delivered as a message
@@ -13,6 +13,10 @@
 //! out is dropped. Its final answer follows when it is done. A dialog the owner passed on to
 //! the user reports how it ended.
 //!
+//! - A coordinator that ends its turn while agents still work for it has not finished: its answer
+//!   is reported as an intermediate one ([`Report::more`]), and so is every further one until
+//!   nobody works for it any more.
+//! - Agents on linked hosts report the same way through [`crate::mailbox`].
 //! - Collecting the answer with `coocoo_wait` drops the report ([`Agents::report_collected`]).
 //! - A message to an agent that is itself owed a report by the sender is the answer to that
 //!   work and owes nothing back; reports themselves are no `coocoo_send` and owe nothing either,
@@ -24,9 +28,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentStatus, UiRequest};
+use coocoo_proto::{AgentRole, AgentStatus, UiRequest};
 use omp_rpc::PromptStatus;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::Agents;
 use crate::state::{Agent, Life, State};
@@ -44,6 +49,21 @@ pub(crate) struct Awaited {
     /// Handed out on the owner's daily round, when nobody watches.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
+    /// The agent's host, when it is a linked one ([`crate::mailbox`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Id of the watch on that host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<String>,
+    /// The latest report that did not settle this: its `seq` on the linked host, or on this host
+    /// when it was made (Unix ms).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seen: i64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +98,16 @@ pub(crate) struct Report {
     /// The dialog a [`Outcome::Waiting`] or [`Outcome::Closed`] report is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// The agent's host, when it is a linked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Agents still work for the reporting coordinator: its next answer is reported too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+    /// The owner cannot act on what a [`Outcome::Waiting`] report asks: on a linked host only the
+    /// Fleet Coordinator can, and only in coordinators' chats.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
 }
 
 impl State {
@@ -99,45 +129,83 @@ impl State {
             AgentStatus::Idle | AgentStatus::Hibernated => Outcome::Finished,
             _ => return None,
         };
+        let more = self.summary.role == Some(AgentRole::Coordinator)
+            && outcome == Outcome::Finished
+            && (!self.awaiting.is_empty() || !self.reports.is_empty());
+        let mut text = self.last_output.clone();
+        if self.summary.role == Some(AgentRole::Coordinator) && !self.relays.is_empty() {
+            // What it passed on to the user, for a Fleet Coordinator to see.
+            let open: Vec<Value> = self.relays.iter().map(|r| crate::relay::request_view(r, true)).collect();
+            let text = text.get_or_insert_default();
+            text.push_str("\n\nRequests of its agents that wait for the user in its chat:\n");
+            text.push_str(&serde_json::to_string_pretty(&open).unwrap_or_default());
+        }
         Some(Report {
             agent_id: agent_id.to_owned(),
             title: self.summary.title.clone(),
             outcome,
-            text: self.last_output.clone(),
+            text,
             error: (outcome == Outcome::Error).then(|| self.summary.error.clone()).flatten(),
             quiet: false,
             at: now_ms(),
             request_id: None,
+            host: None,
+            more,
+            foreign: false,
         })
+    }
+
+    /// The report of a turn that ended while nobody noticed (the daemon was down), about work
+    /// handed out or last reported at `since`. `None` for an agent a restart paused: it goes on.
+    pub(crate) fn unseen_report(&self, agent_id: &str, since: i64) -> Option<Report> {
+        let ended = self.summary.status == AgentStatus::Error || self.summary.last_activity_at >= since;
+        if self.restart.is_some() || !ended { None } else { self.turn_report(agent_id, None) }
     }
 }
 
-/// The message that brings `reports` to their owner; `host` is this host's id.
-pub(crate) fn report_message(reports: &[Report], host: &str) -> String {
+/// An agent's title inside a header: brackets and line breaks would let it end the header.
+fn title(text: &str) -> String {
+    text.replace(['\n', '\r', '[', ']'], " ")
+}
+
+/// `text` as a quotation, so nothing in it passes for a message or a header of Coocoo's.
+fn quoted(text: &str) -> String {
+    text.trim().lines().map(|line| if line.is_empty() { ">".to_owned() } else { format!("> {line}") }).collect::<Vec<_>>().join("\n")
+}
+
+/// The message that brings `reports` to their owner; `host` is this host's id. `quote`: what the
+/// agents wrote is quoted line by line (for the Fleet Coordinator, whose word counts everywhere).
+pub(crate) fn report_message(reports: &[Report], host: &str, quote: bool) -> String {
+    let theirs = |text: &str| if quote { quoted(text) } else { text.trim().to_owned() };
     let parts: Vec<String> = reports
         .iter()
         .map(|r| {
             let what = match r.outcome {
+                Outcome::Finished if r.more => "ended a turn; agents still work for it, so its next answer is reported too",
                 Outcome::Finished => "finished its turn",
                 Outcome::Aborted => "stopped: its turn was aborted",
                 Outcome::Error => "ended with an error",
                 Outcome::Waiting => "is waiting for the user",
                 Outcome::Closed => "the request you passed on to the user is closed",
             };
-            let mut text = format!("[Report from agent “{}” (agentId {}, host {host}) via Coocoo: {what}]", r.title, r.agent_id);
+            let mut text = format!("[Report from agent “{}” (agentId {}, host {}) via Coocoo: {what}]", title(&r.title), r.agent_id, r.host.as_deref().unwrap_or(host));
             if let Some(error) = &r.error {
-                text.push_str(&format!("\n\nError: {error}"));
+                text.push_str(&format!("\n\nError: {}", theirs(error)));
             }
             match (r.outcome, &r.text) {
-                (Outcome::Waiting, Some(request)) if r.request_id.is_some() => text.push_str(&format!("\n\n{request}\n\n{WAITING_NEXT}")),
-                (Outcome::Closed, Some(how)) => text.push_str(&format!("\n\n{how}")),
+                (Outcome::Waiting, Some(request)) if r.request_id.is_some() && r.foreign => text.push_str(&format!(
+                    "\n\n{}\n\nOnly the user answers this, in that agent's own chat (you cannot answer it or pass it on from here): tell them. Its final answer is reported once it is done.",
+                    theirs(request)
+                )),
+                (Outcome::Waiting, Some(request)) if r.request_id.is_some() => text.push_str(&format!("\n\n{}\n\n{WAITING_NEXT}", theirs(request))),
+                (Outcome::Closed, Some(how)) => text.push_str(&format!("\n\n{}", theirs(how))),
                 (Outcome::Waiting, question) => {
                     if let Some(question) = question {
                         text.push_str(&format!("\n\nIt asks: {question}"));
                     }
                     text.push_str("\n\nThe user answers in its chat; its final answer is reported once it is done.");
                 }
-                (_, Some(answer)) if !answer.trim().is_empty() => text.push_str(&format!("\n\n{}", answer.trim())),
+                (_, Some(answer)) if !answer.trim().is_empty() => text.push_str(&format!("\n\n{}", theirs(answer))),
                 (Outcome::Finished | Outcome::Aborted, _) => text.push_str("\n\n(It gave no answer text.)"),
                 _ => {}
             }
@@ -152,7 +220,7 @@ pub(crate) fn report_message(reports: &[Report], host: &str) -> String {
 
 /// What a waiting report says about `request`: the agent's text leading up to it (`lead`) and
 /// the request itself.
-fn waiting_text(lead: Option<&str>, request: &UiRequest) -> String {
+fn waiting_text(lead: Option<&str>, request: &UiRequest, manager: bool) -> String {
     let mut text = String::new();
     if let Some(lead) = lead {
         text.push_str("Its last text before asking:\n");
@@ -160,7 +228,7 @@ fn waiting_text(lead: Option<&str>, request: &UiRequest) -> String {
         text.push_str("\n\n");
     }
     text.push_str("The request:\n");
-    text.push_str(&serde_json::to_string_pretty(&crate::relay::request_view(request, true)).unwrap_or_default());
+    text.push_str(&serde_json::to_string_pretty(&crate::relay::request_view(request, manager)).unwrap_or_default());
     text
 }
 
@@ -177,7 +245,7 @@ impl Agents {
         {
             let mut st = owner_agent.state.lock();
             if !st.awaiting.iter().any(|a| a.agent_id == target) {
-                st.awaiting.push(Awaited { agent_id: target.to_owned(), since: now_ms(), quiet });
+                st.awaiting.push(Awaited { agent_id: target.to_owned(), since: now_ms(), quiet, host: None, watch: None, seen: 0 });
                 st.sync_awaiting();
             }
         }
@@ -211,6 +279,7 @@ impl Agents {
 
     /// `target` was archived or deleted: nobody waits for it any more.
     pub(crate) fn reports_target_gone(&self, target: &str) {
+        self.mail_target_gone(target);
         for owner in self.owners_of(target) {
             {
                 let mut st = owner.state.lock();
@@ -237,11 +306,17 @@ impl Agents {
         self.relay_turn_ended(agent);
         let report = agent.state.lock().turn_report(&agent.id, stop);
         if let Some(report) = report {
+            self.mail_report(&agent.id, &report);
             for owner in self.owners_of(&agent.id) {
                 {
                     let mut st = owner.state.lock();
-                    let quiet = st.awaiting.iter().any(|a| a.agent_id == agent.id && a.quiet);
-                    st.awaiting.retain(|a| a.agent_id != agent.id);
+                    let Some(at) = st.awaiting.iter().position(|a| a.agent_id == agent.id) else { continue };
+                    let quiet = st.awaiting[at].quiet;
+                    if report.more {
+                        st.awaiting[at].seen = now_ms();
+                    } else {
+                        st.awaiting.remove(at);
+                    }
                     st.sync_awaiting();
                     st.reports.push(Report { quiet, ..report.clone() });
                 }
@@ -258,11 +333,28 @@ impl Agents {
             return;
         }
         let owners = self.owners_of(&agent.id);
-        if owners.is_empty() {
+        let remote = self.watched_remotely(&agent.id);
+        if owners.is_empty() && !remote {
             return;
         }
-        let title = agent.summary().title;
-        let text = waiting_text(crate::relay::lead_text(agent).as_deref(), request);
+        let lead = crate::relay::lead_text(agent);
+        let report = Report {
+            agent_id: agent.id.clone(),
+            title: agent.summary().title,
+            outcome: Outcome::Waiting,
+            text: Some(waiting_text(lead.as_deref(), request, true)),
+            error: None,
+            quiet: false,
+            at: now_ms(),
+            request_id: Some(request.id.clone()),
+            host: None,
+            more: false,
+            foreign: false,
+        };
+        if remote {
+            let foreign = self.coordinator_of(&agent.id).is_none();
+            self.mail_report(&agent.id, &Report { text: Some(waiting_text(lead.as_deref(), request, !foreign)), foreign, ..report.clone() });
+        }
         for owner in owners {
             let told = {
                 let mut st = owner.state.lock();
@@ -270,16 +362,7 @@ impl Agents {
                 let known = st.reports.iter().any(|r| r.agent_id == agent.id && r.request_id.as_deref() == Some(request.id.as_str()));
                 match quiet {
                     Some(quiet) if !known => {
-                        st.reports.push(Report {
-                            agent_id: agent.id.clone(),
-                            title: title.clone(),
-                            outcome: Outcome::Waiting,
-                            text: Some(text.clone()),
-                            error: None,
-                            quiet,
-                            at: now_ms(),
-                            request_id: Some(request.id.clone()),
-                        });
+                        st.reports.push(Report { quiet, ..report.clone() });
                         true
                     }
                     _ => false,
@@ -306,6 +389,8 @@ impl Agents {
         let reports: Vec<Report> = taken
             .into_iter()
             .filter(|r| match (r.outcome, &r.request_id) {
+                // Dropped by `remote_request_resolved` when it closes.
+                (Outcome::Waiting, _) if r.host.is_some() => true,
                 (Outcome::Waiting, Some(id)) => self.get(&r.agent_id).is_ok_and(|a| a.state.lock().requests.iter().any(|q| q.id == *id)),
                 (Outcome::Waiting, None) => self.summary(&r.agent_id).is_some_and(|s| s.status == AgentStatus::Waiting),
                 _ => true,
@@ -314,7 +399,7 @@ impl Agents {
         if reports.is_empty() {
             return None;
         }
-        let message = report_message(&reports, self.host_id());
+        let message = report_message(&reports, self.host_id(), self.is_fleet_coordinator(&owner.id));
         Some((reports, message))
     }
 
@@ -343,6 +428,7 @@ impl Agents {
     /// what is owed ([`Agents::settle_reports`]) and deliver what is due to agents that are not
     /// going to be resumed (those deliver at the end of their resumed turn).
     pub(crate) fn reports_after_restart(&self) {
+        self.settle_watches();
         for owner in self.settle_reports() {
             if owner.state.lock().restart.is_none() {
                 self.deliver_reports(&owner);
@@ -360,7 +446,8 @@ impl Agents {
         for owner in &all {
             let awaiting = owner.state.lock().awaiting.clone();
             let mut settled: Vec<(String, Option<Report>)> = Vec::new();
-            for entry in &awaiting {
+            // Those of agents on linked hosts are settled there.
+            for entry in awaiting.iter().filter(|a| a.host.is_none()) {
                 let Ok(target) = self.get(&entry.agent_id) else {
                     settled.push((entry.agent_id.clone(), None));
                     continue;
@@ -368,17 +455,18 @@ impl Agents {
                 let st = target.state.lock();
                 if st.life == Life::Stopped {
                     settled.push((entry.agent_id.clone(), None));
-                } else if st.restart.is_none()
-                    && (st.summary.status == AgentStatus::Error || st.summary.last_activity_at >= entry.since)
-                    && let Some(report) = st.turn_report(&target.id, None)
-                {
+                } else if let Some(report) = st.unseen_report(&target.id, entry.since.max(entry.seen + 1)) {
                     settled.push((entry.agent_id.clone(), Some(Report { quiet: entry.quiet, ..report })));
                 }
             }
             let has_reports = {
                 let mut st = owner.state.lock();
                 for (id, report) in &settled {
-                    st.awaiting.retain(|a| a.agent_id != *id);
+                    if report.as_ref().is_some_and(|r| r.more) {
+                        st.awaiting.iter_mut().filter(|a| a.agent_id == *id).for_each(|a| a.seen = now_ms());
+                    } else {
+                        st.awaiting.retain(|a| a.agent_id != *id);
+                    }
                     st.reports.extend(report.clone());
                 }
                 st.sync_awaiting();
