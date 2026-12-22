@@ -13,7 +13,7 @@ use coocoo_proto::error::{ok, params};
 use coocoo_proto::orchestrator::BoxFuture;
 use coocoo_proto::insights::{ORIGIN, Origin, TOOL_AGENT, current_origin};
 use coocoo_proto::{
-    ApiError, ApiResult, ConnSink, Emitter, HostInfo, HostKind, Orchestrator, PROTOCOL_VERSION, Paths, Project, Response,
+    ApiError, ApiResult, ConnSink, Emitter, FolderChange, HostInfo, HostKind, Orchestrator, PROTOCOL_VERSION, Paths, Project, Response, RulesMove,
     events,
 };
 use coocoo_workspace::{Stats, Terminals, Workspace};
@@ -270,6 +270,7 @@ impl App {
             "stats" => self.stats.dispatch(method, params, &caller.sink).await,
             "terminal" => self.terminals.dispatch(method, params, &caller.sink).await,
             "projects" if method == "projects.add" => self.add_project(params).await,
+            "projects" if method == "projects.setPath" => self.set_project_path(params).await,
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
             "agents" | "boards" | "schedules" | "secrets" | "coordinators" => self.agents.dispatch(method, params).await,
@@ -291,6 +292,23 @@ impl App {
             self.agents.project_added(&project).await;
         }
         Ok(added)
+    }
+
+    /// `projects.setPath`: the project gets another folder, its coordinator moves along
+    /// ([`Agents::change_project_folder`]). A method of its own, not a field of
+    /// `projects.update`: older daemons ignore unknown fields but refuse unknown methods.
+    async fn set_project_path(&self, p: Value) -> ApiResult<Value> {
+        #[derive(Deserialize)]
+        struct P {
+            id: String,
+            path: String,
+        }
+        let P { id, path } = params(p)?;
+        let (project, path) = self.workspace.check_folder(&id, &path).await?;
+        if project.path == path {
+            return ok(FolderChange { project, coordinator_moved: false, rules: RulesMove::None });
+        }
+        ok(self.agents.change_project_folder(&project, &path, self.workspace.set_folder(&id, &path)).await?)
     }
 
     async fn system(self: &Arc<Self>, caller: &Caller, method: &str, p: Value) -> ApiResult<Value> {

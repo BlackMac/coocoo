@@ -11,6 +11,7 @@
   import NewAgentDialog from './components/NewAgentDialog.svelte';
   import AddHostDialog from './components/AddHostDialog.svelte';
   import AddProjectDialog from './components/AddProjectDialog.svelte';
+  import ProjectFolderDialog from './components/ProjectFolderDialog.svelte';
   import ConfirmDialog from './components/ConfirmDialog.svelte';
   import PushDialog from './components/PushDialog.svelte';
   import ScheduleDialog from './components/ScheduleDialog.svelte';
@@ -155,6 +156,8 @@
     <AddHostDialog />
   {:else if ui.dialog?.kind === 'addProject'}
     <AddProjectDialog hostId={ui.dialog.hostId} />
+  {:else if ui.dialog?.kind === 'projectFolder'}
+    <ProjectFolderDialog hostId={ui.dialog.hostId} projectId={ui.dialog.projectId} />
   {:else if ui.dialog?.kind === 'confirm'}
     <ConfirmDialog dialog={ui.dialog} />
   {:else if ui.dialog?.kind === 'push'}

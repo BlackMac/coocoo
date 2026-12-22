@@ -109,6 +109,8 @@ struct CommitParams {
 struct MergeParams {
     project_id: String,
     branch: String,
+    /// The worktree that has the branch, to refuse one of another repository.
+    path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +244,9 @@ impl Workspace {
             }
             "git.merge" => {
                 let p: MergeParams = params(p)?;
+                if let Some(path) = &p.path {
+                    self.worktree_at(&p.project_id, path).await?;
+                }
                 let (ok_, output) = self.merge(&p.project_id, &p.branch).await?;
                 ok(json!({ "ok": ok_, "output": output }))
             }
@@ -345,14 +350,39 @@ impl Workspace {
         write_json_atomic(&self.file, &stored).map_err(ApiError::from)
     }
 
-    async fn add(self: &Arc<Self>, raw: &Path, name: Option<String>) -> ApiResult<Project> {
-        let dir = tokio::fs::canonicalize(&raw)
-            .await
-            .map_err(|_| ApiError::not_found(format!("directory {}", raw.display())))?;
-        if !tokio::fs::metadata(&dir).await?.is_dir() {
-            return Err(ApiError::invalid(format!("{} is not a directory", dir.display())));
+    /// The project `id` and `raw` as a folder it may have: an existing directory, canonicalised,
+    /// that no other project uses (`conflict`).
+    pub async fn check_folder(&self, id: &str, raw: &str) -> ApiResult<(Project, String)> {
+        let project = self.get(id)?;
+        let path = project_dir(&expand(raw)).await?;
+        refuse_taken(&self.state.lock().projects, id, &path)?;
+        Ok((project, path))
+    }
+
+    /// Give the project `id` the folder `path` (from [`Self::check_folder`]): what is derived from
+    /// it and the file watches follow before this returns.
+    pub async fn set_folder(&self, id: &str, path: &str) -> ApiResult<Project> {
+        {
+            // A refresh under way still belongs to the old folder: let it finish first.
+            let lock = self.refresh_lock(id);
+            let _guard = lock.lock().await;
+            let mut state = self.state.lock();
+            refuse_taken(&state.projects, id, path)?;
+            let at = state.projects.iter().position(|p| p.id == id).ok_or_else(|| ApiError::not_found(format!("project {id}")))?;
+            let old = std::mem::replace(&mut state.projects[at].path, path.to_owned());
+            if let Err(err) = self.save(&state.projects) {
+                state.projects[at].path = old;
+                return Err(err);
+            }
+            let project = &mut state.projects[at];
+            (project.git, project.icon) = (None, None);
+            apply_config(project, actions::Loaded::default(), persona::Loaded::default());
         }
-        let path = dir.to_str().ok_or_else(|| ApiError::invalid("path is not valid UTF-8"))?.to_owned();
+        self.refresh(id, Emit::Always).await
+    }
+
+    async fn add(self: &Arc<Self>, raw: &Path, name: Option<String>) -> ApiResult<Project> {
+        let path = project_dir(raw).await?;
         let name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
 
         let existing = self.state.lock().projects.iter().find(|p| p.path == path).map(|p| p.id.clone());
@@ -364,7 +394,7 @@ impl Workspace {
         }
 
         let name = name.unwrap_or_else(|| {
-            dir.file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned())
+            Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned())
         });
         let project = Project {
             id: new_id(),
@@ -615,10 +645,7 @@ impl Workspace {
         let wanted = expand(wt_path);
         let wanted = std::fs::canonicalize(&wanted).unwrap_or(wanted);
         let worktrees = git::worktrees(&path).await?;
-        let wt = worktrees
-            .iter()
-            .find(|w| Path::new(&w.path) == wanted)
-            .ok_or_else(|| ApiError::not_found(format!("worktree {wt_path}")))?;
+        let wt = worktrees.iter().find(|w| Path::new(&w.path) == wanted).ok_or_else(|| no_worktree(&project, &wanted))?;
         let wt_path = PathBuf::from(&wt.path);
         let status = git::parse_status(&git::run_ok(&wt_path, &["status", "--porcelain=v2", "--branch", "-z"]).await?.stdout);
         let Some(upstream) = status.upstream else {
@@ -653,11 +680,7 @@ impl Workspace {
         let wanted = expand(wt_path);
         let wanted = std::fs::canonicalize(&wanted).unwrap_or(wanted);
         let info = git::info(Path::new(&project.path)).await.ok_or_else(|| ApiError::conflict("not a git repository"))?;
-        let wt = info
-            .worktrees
-            .iter()
-            .find(|w| Path::new(&w.path) == wanted)
-            .ok_or_else(|| ApiError::not_found(format!("worktree {wt_path}")))?;
+        let wt = info.worktrees.iter().find(|w| Path::new(&w.path) == wanted).ok_or_else(|| no_worktree(&project, &wanted))?;
         if wt.is_main {
             return Err(ApiError::invalid("the project checkout has no base to reset to"));
         }
@@ -729,16 +752,30 @@ impl Workspace {
         Ok(WorktreeRef { path: dir_str.to_owned(), branch, base })
     }
 
+    /// The main checkout of the repository the worktree `wanted` belongs to, when Coocoo created
+    /// it for this project: another one than the project's once its folder was changed.
+    async fn repository_of(&self, project_id: &str, wanted: &Path) -> Option<PathBuf> {
+        let root = self.data_dir.join("worktrees");
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let dir = wanted.parent()?;
+        if dir.parent()? != root || !dir.file_name()?.to_str()?.ends_with(&format!("-{project_id}")) || !wanted.is_dir() {
+            return None;
+        }
+        let main = git::worktrees(wanted).await.ok()?.into_iter().find(|w| w.is_main)?;
+        Some(PathBuf::from(main.path))
+    }
+
+    /// Remove a worktree of the project, also one Coocoo created before its folder was changed.
     async fn worktree_remove(&self, project_id: &str, wt_path: &str, delete_branch: bool) -> ApiResult<()> {
-        let project = self.git_project(project_id)?;
-        let path = PathBuf::from(&project.path);
+        let project = self.get(project_id)?;
         let wanted = expand(wt_path);
         let wanted = std::fs::canonicalize(&wanted).unwrap_or(wanted);
+        let path = match self.repository_of(project_id, &wanted).await {
+            Some(repository) => repository,
+            None => PathBuf::from(self.git_project(project_id)?.path),
+        };
         let worktrees = git::worktrees(&path).await?;
-        let wt = worktrees
-            .iter()
-            .find(|w| Path::new(&w.path) == wanted)
-            .ok_or_else(|| ApiError::not_found(format!("worktree {wt_path}")))?;
+        let wt = worktrees.iter().find(|w| Path::new(&w.path) == wanted).ok_or_else(|| no_worktree(&project, &wanted))?;
         if wt.is_main {
             return Err(ApiError::invalid("cannot remove the main worktree"));
         }
@@ -758,6 +795,38 @@ impl Workspace {
         }
         self.refresh(project_id, Emit::IfChanged).await?;
         Ok(())
+    }
+}
+
+/// `raw` as a project's folder: an existing directory, canonicalised.
+async fn project_dir(raw: &Path) -> ApiResult<String> {
+    let dir = tokio::fs::canonicalize(raw).await.map_err(|_| ApiError::not_found(format!("directory {}", raw.display())))?;
+    if !tokio::fs::metadata(&dir).await?.is_dir() {
+        return Err(ApiError::invalid(format!("{} is not a directory", dir.display())));
+    }
+    dir.into_os_string().into_string().map_err(|_| ApiError::invalid("path is not valid UTF-8"))
+}
+
+/// `conflict` when a project other than `id` has the folder `path`.
+fn refuse_taken(projects: &[Project], id: &str, path: &str) -> ApiResult<()> {
+    match projects.iter().find(|p| p.path == path && p.id != id) {
+        Some(other) => Err(ApiError::conflict(format!("{path} is already the folder of the project “{}”", other.name))),
+        None => Ok(()),
+    }
+}
+
+/// Why the directory `path` is no worktree of `project`: gone, or of another repository, as
+/// after the project's folder was changed.
+pub(crate) fn no_worktree(project: &Project, path: &Path) -> ApiError {
+    if path.is_dir() {
+        ApiError::conflict(format!(
+            "{} does not belong to the repository of the project “{}” ({}); if the project's folder was changed, use git there directly",
+            path.display(),
+            project.name,
+            project.path
+        ))
+    } else {
+        ApiError::not_found(format!("worktree {}", path.display()))
     }
 }
 

@@ -674,6 +674,16 @@ export interface Coordinator {
   updatedAt: number;
 }
 
+/** What changing a project's folder did (`projects.setPath`). */
+export interface FolderChange {
+  project: Project;
+  /** The project has a coordinator agent, which continues in the new folder. */
+  coordinatorMoved: boolean;
+  /** The coordinator's rules file: nothing to do, copied to the new folder, or the new folder
+   *  has other rules, which count from now on (both files stay). */
+  rules: 'none' | 'copied' | 'kept';
+}
+
 /** The project's `.coocoo/coordinator.md`. */
 export interface CoordinatorRules {
   path: string;
@@ -1410,6 +1420,8 @@ export interface Methods {
   /** `create` makes `path` as a new directory; `cloneUrl` is `git clone`d into it (up to 600 s). */
   'projects.add': [{ path: string; name?: string; create?: boolean; cloneUrl?: string }, Project];
   'projects.update': [{ id: string; name?: string; devUrls?: string[] }, Project];
+  /** Older daemons answer `unknown_method`. */
+  'projects.setPath': [{ id: string; path: string }, FolderChange];
   'projects.remove': [{ id: string }, Ok];
   'projects.refresh': [{ id: string }, Project];
   'projects.icon': [{ id: string }, { mime: string; data: string }];
@@ -1418,7 +1430,8 @@ export interface Methods {
   'git.diffStat': [{ cwd: string; base?: string }, DiffStat];
   'git.log': [{ cwd: string; limit?: number }, CommitInfo[]];
   'git.commit': [{ cwd: string; message: string }, CommitInfo];
-  'git.merge': [{ projectId: string; branch: string }, { ok: boolean; output: string }];
+  /** `path`: the worktree with the branch, to refuse one of another repository. */
+  'git.merge': [{ projectId: string; branch: string; path?: string }, { ok: boolean; output: string }];
   'git.fetch': [{ projectId: string }, { ok: boolean; output: string }];
   'git.fastForward': [{ projectId: string; path: string }, { ok: boolean; output: string }];
   /** Linked worktree whose changes are all in the base: `git reset --keep <base>`, unsets a gone upstream. */

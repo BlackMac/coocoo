@@ -75,6 +75,7 @@ const ACTIONS: &[&str] = &[
     "terminal.open",
     "actions.run",
     "projects.add",
+    "projects.setPath",
     "projects.remove",
     "hosts.add",
     "hosts.remove",
@@ -174,7 +175,7 @@ impl Action {
                     seen.insert(key, now);
                 }
             }
-            "insights.analyze" | "projects.remove" => {
+            "insights.analyze" | "projects.setPath" | "projects.remove" => {
                 event.project_id = s("projectId").or_else(|| s("id"));
             }
             _ => {}

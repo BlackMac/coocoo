@@ -26,6 +26,7 @@ mod long_message;
 mod mapper;
 mod process;
 mod relay;
+mod relocate;
 mod report;
 mod restart;
 mod sandbox;

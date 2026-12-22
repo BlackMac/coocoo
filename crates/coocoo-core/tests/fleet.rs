@@ -532,6 +532,50 @@ async fn new_projects_get_a_coordinator() {
     daemon.shutdown().await;
 }
 
+/// `projects.setPath`: same project, same coordinator in another folder, also after a restart; the
+/// old folder added again is a new project with a coordinator of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_changes_its_folder() {
+    let home = TempHome::new("folder");
+    let daemon = start(&home, "127.0.0.1:0").await;
+    let mut client = Client::connect(&daemon).await;
+    let root = std::fs::canonicalize(&home.0).unwrap();
+    let (old, new) = (root.join("all"), root.join("all/app"));
+    std::fs::create_dir_all(&new).unwrap();
+    let project = client.call(None, "projects.add", json!({ "path": old, "name": "App" })).await.unwrap();
+    let pid = project["id"].clone();
+    client.call(None, "coordinators.set", json!({ "projectId": pid, "maxAgents": 7 })).await.unwrap();
+    client.call(None, "coordinators.rulesSave", json!({ "projectId": pid, "text": "be nice" })).await.unwrap();
+
+    let same = client.call(None, "projects.setPath", json!({ "id": pid, "path": old })).await.unwrap();
+    assert_eq!((&same["coordinatorMoved"], &same["rules"]), (&json!(false), &json!("none")));
+    let change = client.call(None, "projects.setPath", json!({ "id": pid, "path": new })).await.unwrap();
+    assert_eq!((&change["coordinatorMoved"], &change["rules"]), (&json!(true), &json!("copied")));
+    assert_eq!((&change["project"]["id"], &change["project"]["name"], &change["project"]["path"]), (&pid, &json!("App"), &json!(new)));
+
+    let readded = client.call(None, "projects.add", json!({ "path": old })).await.unwrap();
+    assert_ne!(readded["id"], pid);
+    let taken = client.call(None, "projects.setPath", json!({ "id": pid, "path": old })).await.unwrap_err();
+    assert_eq!(taken["code"], json!("conflict"));
+    daemon.shutdown().await;
+    drop(daemon);
+
+    let daemon = start(&home, "127.0.0.1:0").await;
+    let mut client = Client::connect(&daemon).await;
+    assert_eq!(client.call(None, "projects.get", json!({ "id": pid })).await.unwrap()["path"], json!(new));
+    let coordinators = client.call(None, "coordinators.list", json!({})).await.unwrap();
+    let agents = client.call(None, "agents.list", json!({})).await.unwrap();
+    for (project, dir, max) in [(&pid, &new, 7), (&readded["id"], &old, 3)] {
+        let c = coordinators.as_array().unwrap().iter().find(|c| c["projectId"] == *project).unwrap();
+        assert_eq!((&c["projectPath"], &c["maxAgents"], &c["enabled"]), (&json!(dir), &json!(max), &json!(true)));
+        let agent = agents.as_array().unwrap().iter().find(|a| a["id"] == c["agentId"]).unwrap();
+        assert_eq!((&agent["cwd"], &agent["role"]), (&json!(dir), &json!("coordinator")));
+    }
+    let rules = client.call(None, "coordinators.rules", json!({ "projectId": pid })).await.unwrap();
+    assert_eq!(rules["text"], json!("be nice"));
+    daemon.shutdown().await;
+}
+
 /// A removed project's coordinator gets no round, also when it was removed while an older daemon
 /// ran; it stays on, so adding the directory again sets up a new one, even after its left-over
 /// agent was deleted.

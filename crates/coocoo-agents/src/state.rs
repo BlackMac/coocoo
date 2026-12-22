@@ -350,15 +350,16 @@ impl State {
         self.past_sessions.iter().fold((0.0, 0), |(cost, tokens), s| (cost + s.cost_usd, tokens + s.tokens))
     }
 
+    /// Between turns: no prompt on its way, no dialog open, no subagent running.
+    pub fn quiet(&self) -> bool {
+        !self.busy() && self.requests.is_empty() && self.subagents.is_empty() && self.pending.is_empty() && self.life != Life::Starting
+    }
+
     /// Whether a prompt asking for `mode` starts a fresh session now. Never while the agent is
     /// in a turn, has a dialog open or runs subagents (asking for it then is an error), never
     /// for a slash command, and never before the agent has a session to leave.
     pub fn fresh_start(&self, mode: ContextMode, slash: bool, now: i64) -> ApiResult<bool> {
-        let quiet = !self.busy()
-            && self.requests.is_empty()
-            && self.subagents.is_empty()
-            && self.pending.is_empty()
-            && self.life != Life::Starting;
+        let quiet = self.quiet();
         let possible = self.summary.session_file.is_some() && !slash;
         match mode {
             ContextMode::Keep => Ok(false),

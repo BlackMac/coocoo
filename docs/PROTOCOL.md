@@ -72,10 +72,28 @@ Push delivery: each daemon pushes only its own agents' events (`agent.request` �
 | `projects.get` | `{ id }` | `Project` |
 | `projects.add` | `{ path, name?, create?: bool, cloneUrl? }` | `Project` (directory must exist; git optional). `create`: make `path` as a new directory first (`conflict` if it exists). `cloneUrl`: `git clone` it into `path` first (`path` must not exist or be empty; up to 600 s). Both create missing parents. A project new to the host gets a coordinator (see `coordinators`) |
 | `projects.update` | `{ id, name?, devUrls? }` | `Project` |
+| `projects.setPath` | `{ id, path }` | `FolderChange` = `{ project, coordinatorMoved: bool, rules: "none" \| "copied" \| "kept" }` — gives the project another existing folder, see below. `not_found`/`invalid_params` as for `projects.add`; `conflict` when another project has the folder or the coordinator is in a turn. The folder it has already: no change. Older daemons answer `unknown_method` (which is why it is not a field of `projects.update`) |
 | `projects.remove` | `{ id }` | `{}` (never touches files) |
 | `projects.refresh` | `{ id }` | `Project` (recomputes `git`, `icon`, `actions` and `persona`) |
 | `projects.icon` | `{ id }` | `{ mime, data: base64 }` — the file named by `Project.icon` (`not_found` without one). `icon` is picked from the project's favicon/app icon/logo at the usual places (root, `public/`, `public/icons/`, `static/`, `static/icons/`, `app/`, `src/app/`, `assets/`, `assets/icons/`, `src/assets/`, `src/assets/icons/`, `src/`, `web/`, `web/icons/`, `src-tauri/icons/`, Android `[app/]src/main/res/mipmap-xxxhdpi/` (`ic_launcher`), `resources/`, `Resources/`, `Bundle/`, `build/`, `.github/`, `docs/`), below the root and, ranked after it, below each top-level directory (monorepos; hidden ones, `node_modules`, `target`, `vendor`, `dist`, `build`, `Pods`, `DerivedData` and git repositories of their own, i.e. with a `.git` directory, skipped; submodules are searched): icons before logos, SVG before PNG before WebP before ICO before macOS `.icns`, ≤ 512 KiB. `.icns` files (≤ 32 MiB) count with any name, ranked after `logo`, and only when they hold a PNG (old bitmap and JPEG 2000 entries are ignored). Without any of these, the `AppIcon.appiconset` (else another `*.appiconset`) of the shallowest Xcode asset catalog `*.xcassets` up to four directories below the root is used (breadth first, at most 128 directories read; hidden ones, those skipped above and bundles such as `*.xcodeproj` not entered): of the PNGs its `Contents.json` names without `appearances` (no dark/tinted variants), the smallest of at least 128 px, else the largest. For `.icns` files and asset catalog icons `mime` is `image/png`: the embedded or catalog PNG (≤ 4 MiB, ≤ 2048 px), scaled down to 128 px when it is larger than 256 px or 512 KiB. Re-detected on every git refresh |
 | `projects.personaAvatar` | `{ id }` | `{ mime, data: base64 }` — the image named by the persona's `avatar` (`image/png`, `image/jpeg` or `image/webp`, ≤ 1 MiB); `not_found` without `Project.persona.hasAvatar` |
+
+**Changing a project's folder** (`projects.setPath`) keeps the project with everything stored under its
+id: name, dev URLs, board, schedules, secrets, agents, coordinator settings. `git`, `icon`,
+`actions`, `persona` and the file watches are those of the new folder when the call returns.
+- The coordinator's agent moves along (also a switched-off one, unless archived): `projectPath` and
+  the agent's `cwd` change, its chat stays. omp resumes a session in the directory it was started in
+  whatever `--cwd` says, so the agent continues with its next prompt in a fresh session with a
+  handoff note (usage-log `context.fresh` with trigger `folder`), which `agents.keepContext` cannot
+  take back. While it is `starting`, `running` or `waiting`, or its subagents run, the call is
+  refused with `conflict` and changes nothing.
+- `.coocoo/coordinator.md` is copied when the new folder has none (`copied`); different rules there
+  are kept and count (`kept`; `none`: nothing to copy, or the same text). Nothing is deleted or
+  changed in the old folder, and nothing else is copied: `actions.toml`, `persona.toml` and files
+  secrets were written into belong to the old folder.
+- Other agents keep their `cwd` and worktrees. A worktree of the old folder's repository can still
+  be removed (`git.worktreeRemove`, `agents.delete`); the other methods with `projectId` and `path`
+  refuse it with `conflict`.
 
 `Project.git` (`GitInfo`) describes the main checkout (`branch`, `head`, `upstream`, `ahead`/`behind`
 against it, `changed`, `lastCommit`) plus `fetchedAt` (newest `FETCH_HEAD` mtime over all
@@ -114,7 +132,7 @@ upstream, ≤ 8 in parallel) and `git.prStatus` — never on watcher or turn ref
 | `git.diffStat` | `{ cwd, base? }` | `DiffStat` — same comparison as `git.diff`, counts only |
 | `git.log` | `{ cwd, limit? (20) }` | `CommitInfo[]` |
 | `git.commit` | `{ cwd, message }` | `CommitInfo` — stages everything (`git add -A`) then commits |
-| `git.merge` | `{ projectId, branch }` | `{ ok: bool, output: String }` — merges `branch` into the project's checked-out branch (no fast-forward commit message prompt; aborts and reports on conflict) |
+| `git.merge` | `{ projectId, branch, path? }` | `{ ok: bool, output: String }` — merges `branch` into the project's checked-out branch (no fast-forward commit message prompt; aborts and reports on conflict). `path`: the worktree that has the branch; `conflict` when it belongs to another repository |
 | `git.fetch` | `{ projectId }` | `{ ok: bool, output: String }` — `git fetch --all --prune --no-auto-gc` in the project's checkout, at most 60 s; never prompts (ssh runs with `BatchMode=yes` unless `GIT_SSH`/`GIT_SSH_COMMAND`/`core.sshCommand` is set), so missing credentials fail with git's message |
 | `git.fastForward` | `{ projectId, path }` | `{ ok: bool, output: String }` — `git merge --ff-only @{upstream}` in the project's worktree at `path`, using the last fetch; `conflict` when the branch has no upstream (or it is gone), has commits of its own, or the tree has uncommitted files |
 | `git.resetToBase` | `{ projectId, path }` | `{ ok: bool, output: String }` — `git reset --keep <base>` in the linked worktree at `path` (base = the main worktree's branch), then `git branch --unset-upstream` when the upstream is gone. `conflict` on a detached HEAD, with uncommitted files, conflicts or an operation in progress, or when the branch has changes not in the base (`baseAhead` > 0 without `changesInBase`) |
@@ -269,7 +287,7 @@ title, directory, model) and starts a new omp session below it:
   The fresh session's file and cost stay counted.
 - `costUsd` and `tokens` of the summary cover all sessions of the agent. omp's title for a
   fresh session does not rename the agent.
-- Usage log: `context.fresh` (`ms` = idle time before it, `meta.trigger` user/auto/schedule,
+- Usage log: `context.fresh` (`ms` = idle time before it, `meta.trigger` user/auto/schedule/folder,
   `meta.tokens` = context size left behind) and `context.keep` (taken back); the Workflows tab
   counts them as the feature “Fresh context for a new task” and the friction “Fresh context
   taken back”. The composer records `ui.context` (`meta.pick`, `meta.suggested`: fresh/keep) for
@@ -600,7 +618,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   (`agents.prompt` with `meta.context` when given),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
-  `terminal.open`, `actions.run`, `projects.add/remove`, `hosts.add/remove`, `insights.analyze`.
+  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `insights.analyze`.
   `actor` is `user` for a client's request (with `device`, `clientId` from `system.hello`), `agent`
   for a host tool's call (`meta.by` = the agent), and comes with the request when a peer link
   forwards it (`Request.origin`). The daemon's own calls (diff stats, refreshes) are not recorded.

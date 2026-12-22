@@ -204,6 +204,9 @@ fn stderr_tail(dir: &Path) -> Option<String> {
 }
 
 fn spawn_omp(spec: SpawnSpec) -> Result<Spawned, String> {
+    if !Path::new(&spec.cwd).is_dir() {
+        return Err(format!("the agent's directory {} no longer exists", spec.cwd));
+    }
     std::fs::create_dir_all(&spec.dir).map_err(|e| format!("cannot create {}: {e}", spec.dir.display()))?;
     let overlay = spec.dir.join("omp-overlay.yml");
     // A JSON string is a valid YAML double-quoted scalar.

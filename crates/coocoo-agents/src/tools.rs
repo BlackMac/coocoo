@@ -217,6 +217,9 @@ impl ToolEnv {
                             "changesInBase": w.changes_in_base,
                             "safeToRemove": crate::coordinator::worktree_loss(w).is_empty(),
                         }),
+                        None if local.is_some() && std::path::Path::new(path).exists() => {
+                            json!({ "path": path, "safeToRemove": false, "note": "belongs to a repository the project no longer uses (its folder was changed); not checked" })
+                        }
                         // The directory is gone or the project is no git repository any more.
                         None => json!({ "path": path, "missing": true }),
                     };

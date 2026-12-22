@@ -7,7 +7,7 @@ import { fleet, key } from './fleet.svelte';
 import { editorLink, openEditor } from './editor.svelte';
 import { folderLabel, openFolder } from './external';
 import { fetchProject } from './git.svelte';
-import { Archive, ArrowDownToLine, Code, Copy, FolderGit2, FolderOpen, Moon, Pencil, Pin, PinOff, Plus, Settings, Trash2 } from './icons';
+import { Archive, ArrowDownToLine, Code, Copy, FolderGit2, FolderOpen, FolderPen, Moon, Pencil, Pin, PinOff, Plus, Settings, Trash2 } from './icons';
 import type { AgentSummary, Project } from './protocol';
 import { router } from './router.svelte';
 import { ui } from './ui.svelte';
@@ -141,6 +141,7 @@ export function projectMenu(p: Project, full?: { rename: () => void }): MenuItem
       : []),
     ...openItems(p.hostId, p.path),
     { label: 'Copy path', icon: Copy, run: () => copy(p.path) },
+    { label: 'Change folder…', icon: FolderPen, run: () => (ui.dialog = { kind: 'projectFolder', hostId: p.hostId, projectId: p.id }) },
     { label: 'Remove project', icon: Trash2, danger: true, run: () => removeProject(p) },
   ];
 }

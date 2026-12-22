@@ -233,7 +233,7 @@ export class Fleet {
   /** Local receipt time per `usage` key (hosts' clocks may differ). */
   #usageAt = new Map<string, number>();
   #usageLoads = new Map<string, Promise<ProviderUsage>>();
-  /** Project icon and persona avatar data URLs per `host:id:path:modified` / `persona:host:id:…`. */
+  /** Project icon and persona avatar data URLs per `host:id:path:modified` / `persona:host:id:path:…`. */
   projectIcons = $state<Record<string, string>>({});
   #iconLoads = new Set<string>();
   /** Sidebar host filter; `null` = all hosts. */
@@ -695,7 +695,7 @@ export class Fleet {
    */
   projectIcon(p: Project): string | undefined {
     if (!p.icon) return undefined;
-    const k = `${key(p.hostId, p.id)}:${p.icon.path}:${p.icon.modified}`;
+    const k = `${key(p.hostId, p.id)}:${p.path}/${p.icon.path}:${p.icon.modified}`;
     const cached = this.projectIcons[k];
     if (cached === undefined && !this.#iconLoads.has(k)) {
       this.#iconLoads.add(k);
@@ -712,7 +712,7 @@ export class Fleet {
    */
   personaAvatar(p: Project): string | undefined {
     if (!p.persona?.hasAvatar) return undefined;
-    const k = `persona:${key(p.hostId, p.id)}:${JSON.stringify(p.persona)}`;
+    const k = `persona:${key(p.hostId, p.id)}:${p.path}:${JSON.stringify(p.persona)}`;
     const cached = this.projectIcons[k];
     if (cached === undefined && !this.#iconLoads.has(k)) {
       this.#iconLoads.add(k);

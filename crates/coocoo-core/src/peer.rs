@@ -822,6 +822,7 @@ fn request_timeout(method: &str) -> Duration {
         "git.worktreeCreate",
         "git.worktreeRemove",
         "projects.refresh",
+        "projects.setPath",
         "browser.start",
         "browser.open",
         "browser.screenshot",

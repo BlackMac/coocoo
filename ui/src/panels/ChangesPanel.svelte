@@ -78,7 +78,7 @@
       run: async () => {
         merging = true;
         try {
-          const r = await fleet.call('git.merge', { projectId: project.id, branch: wt.branch }, a.hostId, 60_000);
+          const r = await fleet.call('git.merge', { projectId: project.id, branch: wt.branch, path: wt.path }, a.hostId, 60_000);
           if (r.ok) ui.toast('success', `Merged ${wt.branch}`, r.output.split('\n')[0]);
           else ui.toast('error', 'Merge failed — aborted', r.output);
         } finally {

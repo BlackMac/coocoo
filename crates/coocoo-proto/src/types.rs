@@ -1225,6 +1225,28 @@ pub struct Coordinator {
     pub updated_at: i64,
 }
 
+/// `projects.setPath`: what changing a project's folder did.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderChange {
+    pub project: Project,
+    /// The project has a coordinator agent, which continues in the new folder.
+    pub coordinator_moved: bool,
+    pub rules: RulesMove,
+}
+
+/// What became of the coordinator's rules (`.coocoo/coordinator.md`) when the folder changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RulesMove {
+    /// The old folder has none, or the new one has the same.
+    None,
+    /// Copied to the new folder; the original stays.
+    Copied,
+    /// The new folder has other rules: those count, both files stay as they are.
+    Kept,
+}
+
 /// `coordinators.rules`: the project's rules for its coordinator (`.coocoo/coordinator.md`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

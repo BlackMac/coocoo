@@ -240,6 +240,15 @@ What it covered is below; treat it as background, the user's message after it is
     }
 }
 
+/// `note` with the information that the project moved to another folder since.
+pub(crate) fn moved(note: &str, from: &str, to: &str) -> String {
+    let body = note.strip_suffix(CLOSE).unwrap_or(note);
+    format!(
+        "{body}The project's folder changed from {from} to {to}: work in {to}, your current directory. Relative paths and \
+statements about the project directory in the earlier conversation refer to {from}.\n\n{CLOSE}"
+    )
+}
+
 /// The first prompt of a fresh session: the note, then the user's message.
 pub(crate) fn wrap(note: &str, message: &str) -> String {
     format!("{note}\n\n{message}")
@@ -383,6 +392,9 @@ mod tests {
         let note = handoff(&tasks, &[], None).render();
         assert_eq!(note.matches(CLOSE).count(), 1, "quoted markers are defused");
         assert_eq!(strip(&wrap(&note, "do the next thing\n\nplease")), "do the next thing\n\nplease");
+        let note = moved(&note, "/old", "/new");
+        assert!(note.contains("changed from /old to /new"));
+        assert_eq!(strip(&wrap(&note, "go on")), "go on");
         // Anything else stays as it is, also a message that only mentions the markers.
         assert_eq!(strip("plain message"), "plain message");
         let mention = format!("why does it say {OPEN}…{CLOSE} here?");

@@ -160,6 +160,67 @@ async fn project_git_info_diff_and_persistence() {
     assert_eq!(err.code, "not_found");
 }
 
+/// The folder of a project changes: what is derived from it follows, also later changes on disk;
+/// a worktree of the old folder's repository can still be removed and is otherwise refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_moves_to_another_folder() {
+    let e = env();
+    let (old, new, taken) = (e.root.join("old"), e.root.join("new"), e.root.join("taken"));
+    for repo in [&old, &new, &taken] {
+        init_repo(repo, true);
+    }
+    git(&new, &["checkout", "-q", "-b", "trunk"]);
+    std::fs::write(new.join("favicon.svg"), "<svg/>").unwrap();
+    std::fs::create_dir_all(old.join(".coocoo")).unwrap();
+    std::fs::write(old.join(".coocoo/actions.toml"), "[[action]]\nname = \"Old\"\nrun = \"true\"\n").unwrap();
+    let project: Project = call(&e.ws, "projects.add", json!({ "path": old, "name": "P" })).await;
+    let _: Project = call(&e.ws, "projects.update", json!({ "id": project.id, "devUrls": ["http://localhost:1"] })).await;
+    let _: Project = call(&e.ws, "projects.add", json!({ "path": taken, "name": "Other" })).await;
+    assert_eq!(project.actions.len(), 1);
+    let wt: WorktreeRef = call(&e.ws, "git.worktreeCreate", json!({ "projectId": project.id, "branch": "feature" })).await;
+
+    // Refused: gone, a file, another project's (also through a symlink).
+    std::os::unix::fs::symlink(&taken, e.root.join("link")).unwrap();
+    for (path, code) in [("missing", "not_found"), ("new/a.txt", "invalid_params"), ("taken", "conflict"), ("link", "conflict")] {
+        let err = e.ws.check_folder(&project.id, e.root.join(path).to_str().unwrap()).await.unwrap_err();
+        assert_eq!(err.code, code, "{path}: {err}");
+        assert!(code != "conflict" || err.message.contains("“Other”"), "{err}");
+    }
+
+    let (_, path) = e.ws.check_folder(&project.id, &format!("{}/", new.display())).await.unwrap();
+    let moved = e.ws.set_folder(&project.id, &path).await.unwrap();
+    assert_eq!((&moved.id, moved.name.as_str(), moved.path.as_str()), (&project.id, "P", new.to_str().unwrap()));
+    assert_eq!(moved.dev_urls, ["http://localhost:1"]);
+    assert_eq!(moved.git.as_ref().unwrap().branch.as_deref(), Some("trunk"));
+    assert_eq!(moved.icon.as_ref().unwrap().path, "favicon.svg");
+    assert!(moved.actions.is_empty());
+    let reloaded = Workspace::new(Emitter::new("h", 16), &Paths::under(e.root.join("home")));
+    assert_eq!(reloaded.projects()[0].path, moved.path);
+
+    // The watches follow.
+    git(&new, &["checkout", "-q", "-b", "later"]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while e.ws.projects()[0].git.as_ref().unwrap().branch.as_deref() != Some("later") {
+        assert!(std::time::Instant::now() < deadline, "the new folder is not watched");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Both repositories have a branch of that name: the wrong one must not be merged.
+    git(&new, &["branch", "feature"]);
+    for (method, params) in [
+        ("git.merge", json!({ "projectId": project.id, "branch": "feature", "path": wt.path })),
+        ("git.push", json!({ "projectId": project.id, "path": wt.path })),
+        ("git.resetToBase", json!({ "projectId": project.id, "path": wt.path })),
+    ] {
+        let err = e.ws.dispatch(method, params).await.unwrap_err();
+        assert!(err.message.contains("does not belong to the repository"), "{method}: {err}");
+    }
+    let _: Value = call(&e.ws, "git.worktreeRemove", json!({ "projectId": project.id, "path": wt.path, "deleteBranch": true })).await;
+    assert!(!Path::new(&wt.path).exists());
+    assert_eq!(git(&old, &["branch", "--list", "feature"]), "");
+    assert_ne!(git(&new, &["branch", "--list", "feature"]), "");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn add_creates_or_clones_the_directory() {
     let e = env();

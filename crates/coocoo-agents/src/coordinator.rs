@@ -247,7 +247,7 @@ impl Agents {
 
     /// Run `f` on all coordinators; persist them, announce the ones of the projects it reports
     /// as changed and wake the scheduler.
-    fn edit_coordinators<R>(&self, f: impl FnOnce(&mut Vec<Coordinator>) -> ApiResult<(R, Vec<String>)>) -> ApiResult<R> {
+    pub(crate) fn edit_coordinators<R>(&self, f: impl FnOnce(&mut Vec<Coordinator>) -> ApiResult<(R, Vec<String>)>) -> ApiResult<R> {
         let mut list = self.coordinators.lock();
         let (result, changed) = f(&mut list)?;
         if changed.is_empty() {
@@ -789,14 +789,26 @@ impl Agents {
         };
         let git = project.as_ref().and_then(|project| project.git.as_ref());
         let state = git.and_then(|git| git.worktrees.iter().find(|w| !w.is_main && same_dir(&w.path, &worktree.path)));
-        let loss = state.map(worktree_loss).unwrap_or_default();
+        // Still there, but not in the project's repository: the project's folder was changed.
+        let elsewhere = state.is_none() && std::path::Path::new(&worktree.path).exists();
+        let loss = match state {
+            Some(state) => worktree_loss(state),
+            None if elsewhere => vec!["its worktree belongs to a repository the project no longer uses, so its work could not be checked".to_owned()],
+            None => Vec::new(),
+        };
         let mut why = self.keep_reasons(&summary);
         why.extend(loss.iter().cloned());
         if !why.is_empty() {
             if self.rounds.lock().contains(caller) {
                 return Ok(format!("Not deleted: “{title}” needs the user's decision ({}). Nobody is there during a round; put it into your report.", why.join("; ")));
             }
-            let lost = if loss.is_empty() { "" } else { " This work is lost." };
+            let lost = if loss.is_empty() {
+                ""
+            } else if elsewhere {
+                " Anything not merged there is lost."
+            } else {
+                " This work is lost."
+            };
             let ask = Confirmation {
                 title: format!("Delete agent “{title}” with its worktree and branch?"),
                 message: format!("{} · branch {}.{lost}", sentence(&why), worktree.branch),
@@ -808,7 +820,7 @@ impl Agents {
             }
         }
         // A worktree git no longer knows has nothing left to remove.
-        let remove = state.is_some();
+        let remove = state.is_some() || elsewhere;
         self.call_as(caller, "agents.delete", json!({ "id": target, "removeWorktree": remove, "deleteBranch": remove }))?;
         Ok(format!("Deleted “{title}” with its worktree and the branch {}.", worktree.branch))
     }

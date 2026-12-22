@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::fs::expand;
-use crate::projects::Emit;
+use crate::projects::{Emit, no_worktree};
 use crate::{Workspace, git};
 
 /// Upper bound of `git.outgoing`.
@@ -72,7 +72,7 @@ async fn push_target(cwd: &Path) -> ApiResult<PushTarget> {
 
 impl Workspace {
     /// The worktree of `project_id` containing `path` (any directory inside it).
-    async fn worktree_at(&self, project_id: &str, path: &str) -> ApiResult<(PathBuf, Worktree, Vec<Worktree>)> {
+    pub(crate) async fn worktree_at(&self, project_id: &str, path: &str) -> ApiResult<(PathBuf, Worktree, Vec<Worktree>)> {
         let project = self.git_project(project_id)?;
         let top = git::toplevel(&expand(path)).await?;
         let top = std::fs::canonicalize(&top).unwrap_or(top);
@@ -84,7 +84,7 @@ impl Workspace {
                 std::fs::canonicalize(p).map_or_else(|_| p == top, |c| c == top)
             })
             .cloned()
-            .ok_or_else(|| ApiError::not_found(format!("worktree {path} in project {}", project.name)))?;
+            .ok_or_else(|| no_worktree(&project, &top))?;
         Ok((PathBuf::from(&wt.path), wt, worktrees))
     }
 

@@ -303,6 +303,13 @@ limit, rules) and *Open Project* (the project's page, its row shown in the *Proj
   what needs your decision. The round is skipped while it is busy and while nothing happened in
   the project since the last one. Its first message on a new day starts a fresh session as well.
 
+Added a project with the wrong folder, or moved it? *Change folder…* in the project's "…" menu
+(project page and sidebar) gives it another one on the same host; name, board, schedules, secrets
+and settings stay. The coordinator goes on there with your next message, in a fresh session with a
+note about the chat so far; while it is working the change is refused. Its rules file is copied
+unless the new folder has one, which then counts. Nothing else in `.coocoo/` is copied and nothing
+in the old folder changes; other agents stay where they work.
+
 Switching it off stops the rounds and leaves the chat as an ordinary agent; archiving or deleting
 that agent switches it off too.
 
