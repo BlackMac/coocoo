@@ -193,10 +193,22 @@ impl Client {
         self.ok(host, "agents.prompt", json!({ "id": agent, "message": format!("RUN {steps}") })).await;
     }
 
-    /// Run `steps` as `agent` and return its answer.
+    /// Run `steps` as `agent` and return its answer: the one to this prompt, as a report may
+    /// have started the next turn already.
     async fn result(&mut self, host: Option<&str>, agent: &str, steps: Value) -> String {
+        let prompt = format!("RUN {steps}");
         self.run(host, agent, steps).await;
-        self.idle(host, agent).await
+        self.idle(host, agent).await;
+        let page = self.ok(host, "agents.timeline", json!({ "id": agent, "limit": 2000 })).await;
+        let items = page["items"].as_array().unwrap();
+        let asked = items.iter().rposition(|i| i["kind"] == "user" && i["text"].as_str().is_some_and(|t| t.contains(&prompt))).expect("the prompt");
+        let answer = items[asked..].iter().find(|i| i["kind"] == "assistant").expect("its answer");
+        answer["text"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// Wait for the link to `host`.
+    async fn online(&mut self, host: &str) {
+        self.until(None, "hosts.list", json!({}), |l| l.as_array().unwrap().iter().any(|h| h["id"] == host && h["online"] == true)).await;
     }
 
     async fn idle(&mut self, host: Option<&str>, agent: &str) -> String {
@@ -443,6 +455,7 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     f.link.send_replace(true);
     let refused = f.ui.idle(None, &f.x).await;
     assert_eq!(refused.matches("ERROR").count(), 2, "{refused}");
+    f.ui.online(&f.b_id).await;
     assert_eq!(f.ui.ok(Some(&f.b_id), "coordinators.list", json!({ "projectId": f.p })).await[0]["time"], json!("07:30"));
     // The link is back: the other host forgot it too.
     f.ui.until(Some(&f.b_id), "fleet.get", json!({}), |s| s.get("role").is_none()).await;
@@ -635,8 +648,9 @@ async fn a_passed_on_request_survives_a_restart_of_its_host() {
     let again = f.ui.until(None, "agents.get", json!({ "id": f.x }), |a| a["requests"][0].is_object() && a["requests"][0]["id"] != id).await;
     let again = &again["requests"][0];
     assert_eq!((&again["relay"]["hostId"], &again["relay"]["agentId"]), (&json!(b), &json!(f.c)));
-    let notices = f.ui.chat(None, &f.x, "notice").await.join("\n");
-    assert!(notices.contains("was cut off when Coocoo restarted") && notices.contains("asks again"), "{notices}");
+    // Notices are written in the background, each on its own.
+    let told = |page: &Value, text: &str| page["items"].as_array().unwrap().iter().any(|i| i["kind"] == "notice" && i["text"].as_str().unwrap().contains(text));
+    f.ui.until(None, "agents.timeline", json!({ "id": f.x, "limit": 2000 }), |p| told(p, "was cut off when Coocoo restarted") && told(p, "asks again after its host")).await;
     f.ui.ok(None, "agents.respond", json!({ "id": f.x, "requestId": again["id"], "response": { "value": "prod" } })).await;
     assert_eq!(f.ui.idle(Some(&b), &f.c).await, "answer: prod");
     f.stop().await;
