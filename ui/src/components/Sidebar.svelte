@@ -466,7 +466,7 @@
     background: var(--bg-active);
     color: var(--text);
   }
-  .row > span:not(.badge):not(.kbd):not(.cnt):not(.more) {
+  .row > span:not(.badge):not(.kbd):not(.cnt):not(.more):not(.caret-pad) {
     flex: 1;
     min-width: 0;
   }
@@ -507,9 +507,12 @@
     padding-left: 2px;
     cursor: default;
   }
+  /* "Other agents" lines up with the project rows: icon under icon, name under name. */
   .prow.loose {
-    gap: 6px;
     color: var(--text-3);
+  }
+  .prow.loose > .ellipsis {
+    margin-left: 3px;
   }
   .caret,
   .caret-pad {
@@ -540,6 +543,10 @@
     flex: none;
     object-fit: contain;
     border-radius: 3px;
+  }
+  /* A long project name shortens, its icon does not. */
+  .plink > :global(svg) {
+    flex: none;
   }
   .plink,
   .alink {
