@@ -59,6 +59,12 @@ driven by the official Rust client (vendored in `crates/omp-rpc`):
   extra process — and route through the Orchestrator, so an agent on a laptop can start and
   supervise agents on any server in the fleet. `coocoo_schedules`, `coocoo_schedule_save` and
   `coocoo_schedule_delete` let an agent schedule runs in its project (`schedules.*`).
+- **Fleet Coordinator:** one project coordinator may lead all others (`coocoo-agents/src/fleet.rs`).
+  Its rights are checked by the daemon that owns the target against that daemon's own record, from
+  the origin the forwarding daemon attaches, not from what the agent says. Reports and passed-on
+  requests cross hosts through a mailbox on the working agent's host that the owner's daemon
+  fetches and acknowledges (`mailbox.rs`), since links go one way. What linked hosts trust each other
+  with is described in `PROTOCOL.md` (“Trust between linked hosts”).
 - **Attention:** omp `ask` (an HTML form since omp 19)/`confirm`/`select`/`input` dialogs become `UiRequest`s, surfaced in the
   overview's needs-you queue and answerable from any client.
 - **Secrets:** `coocoo_secret_request` opens a `secret` `UiRequest`; the value goes from the client

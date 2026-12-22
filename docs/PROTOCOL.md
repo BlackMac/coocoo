@@ -44,7 +44,7 @@ Params marked `?` are optional. Return types refer to `types.rs`.
 | Method | Params | Result |
 |---|---|---|
 | `system.hello` | `{ client?: { id, device: "desktop" \| "phone" \| "browser" } }` | `{ protocol: u32, host: HostInfo, hosts: HostInfo[] }` (`hosts` = local + peers). `client` names the client installation (random id) and device kind for the usage log's actor of this connection's requests |
-| `system.subscribe` | `{ scope: "all" \| "local" }` | `{}` — peer links use `local` (only events originating on this daemon) |
+| `system.subscribe` | `{ scope: "all" \| "local", host? }` | `{}` — peer links use `local` (only events originating on this daemon) and name their own daemon's id in `host`: whatever the link asks for counts as coming from that host (see `fleet`). `invalid_params` when it is this daemon's own id |
 | `system.network` | `{ allowNetwork?: bool, force?: bool }` (per host) | `NetworkInfo`: `{ bound, configured, allowNetwork, overridden?: "commandLine" \| "fallback", connection: "local" \| "network" \| "fleetLink", networkLinks, links: { host, kind: "lan" \| "tailscale" \| "other", interface?, proven, url, qrSvg? }[] }`. Without params it only reports. `allowNetwork` moves the listener to `0.0.0.0:<port>` (`[::]` for IPv6) or back to loopback at once, same port, keeping open connections that the new address still accepts (others are closed), and stores `listen` in `config.toml`. `conflict` when `--listen` set the address (`overridden: "commandLine"`), the port is taken, or switching off would cut the asking client's connection or `networkLinks` fleet links of other daemons that came over the network (repeat with `force: true`); `forbidden` when the request arrives over a fleet link that came over the network (switching off would cut it). In the desktop app's fallback (configured port busy, temporary loopback port) only `listen` is stored. `links`: pairing links for other devices, empty while loopback-only; the address the asking client used first (`proven`), then private LAN IPv4 (default route first), Tailscale (MagicDNS name, then addresses), other; bridges and link-local addresses only when nothing else exists. `qrSvg` is a QR code of `url` |
 | `hosts.list` | – | `HostInfo[]` |
 | `hosts.add` | `{ kind: "direct", url, token?, name? }` or `{ kind: "ssh", target: "user@host", sshPort?, remotePort? (7421), token?, install?: bool, name? }` | `HostInfo` — connects first and fails (`unavailable`, with the reason) if the host cannot be reached; `conflict` if already in the fleet. `url`: `ws://host:port`, `host[:port]`, or a pairing link `http://host:port/#token=…` (then `token` may be omitted). SSH without `token` runs `coocoo token` remotely; `install` copies this `coocoo` binary to `~/.local/bin` when missing (same OS/arch) and starts it (lingering systemd user unit, else `nohup`) |
@@ -219,7 +219,7 @@ fails, nothing hibernates in that round.
 | `agents.prompt` | `{ id, message, mode?: "auto" \| "steer" \| "aside" \| "followUp", images?: ImageInput[], context?: "keep" \| "auto" \| "fresh", handoff?: "auto" \| "none" }` | `{}` — `context`: whether the prompt starts a new task in a fresh omp session, see “Fresh context” below (default `keep`); `handoff: "none"` starts that session without Coocoo's handoff note. `auto`: prompt when idle, follow-up when running; `steer` interrupts a running turn after its running tool call (the step's remaining tool calls are skipped); `aside` reaches it at the next step without interrupting or skipping anything (no queue chip); idle agents start a turn in every mode; wakes hibernated agents; `unavailable` while the daemon drains for a restart (running agents are asked to pause, see ARCHITECTURE.md). A message over 200 kB (any prompt the daemon sends, also the first one of `agents.create`) is saved in full to `<agent dir>/messages/<ms>.txt`; the agent gets the path with the first and last 4 kB, and a `notice` item says where it went |
 | `agents.abort` | `{ id }` | `{}` |
 | `agents.removeQueued` | `{ id, queue: "steering" \| "followUp", message }` | `{ removed }` — withdraws a queued steer or follow-up before the agent gets it; `message` is the entry's text as `AgentDetail.queuedSteering`/`queuedFollowUp` lists it. The first `AgentDetail.queuedLiveSteered` steering entries already reached the running model and cannot be removed. `removed: false` once it was delivered (or the process is gone) |
-| `agents.respond` | `{ id, requestId, response }` | `{}` — see `UiRequest` docs for `response` shapes; for a `secret` request only `{ cancelled: true }` (decline) is accepted, the value goes through `secrets.provide`; a copy passed on (`UiRequest.relay`, see `coordinators`) answers the original, first answer wins (an error once it was answered elsewhere) |
+| `agents.respond` | `{ id, requestId, response }` | `{}` — see `UiRequest` docs for `response` shapes; for a `secret` request only `{ cancelled: true }` (decline) is accepted, the value goes through `secrets.provide`; a copy passed on (`UiRequest.relay`, see `coordinators`) answers the original, also on a linked host (`relay.hostId`; `unavailable` while that is offline), first answer wins (an error once it was answered elsewhere). `forbidden` for agents, as is `secrets.provide` |
 | `agents.timeline` | `{ id, before?: seq, limit? (200) }` | `TimelinePage` — a `user` item's `images` (`TimelineImage[]`: `name`, `mime`, `size`, `width?`, `height?`) are the message's images as the agent got them (omp scales them to at most 1568 px and usually re-encodes them as WebP); a `tool` item's `images` are the images of its result (browser screenshots, image files the agent read), likewise as the agent got them. A tool item that started subagents also carries the images their tool calls returned (`subagent`: its id, `toolCall`: the call's item id in `agents.subagentTimeline`, `title`: the call's intent or tool name), read from their session files (omp's blob store for `blob:sha256:` data) on each update of the item, so they arrive while the subagents run. Fetch each with `agents.image`. Items from before images were stored end in `[N image(s)]` (tool output: `[image]`) instead |
 | `agents.output` | `{ id }` | `{ status: AgentStatus, text: String?, requests: UiRequest[] }` — full last assistant text and the agent's open dialogs |
 | `agents.markRead` | `{ id }` | `{}` |
@@ -415,7 +415,7 @@ and does not fail `projects.add`.
   (usage-log trigger `day`); later prompts of the day go on in it. A report (below) never starts
   one: it goes on with the work it belongs to.
 - **Reports instead of waiting.** An agent that manages others (the coordinator while it is one,
-  a persona's assistant) that starts an agent of its host with `coocoo_spawn` or messages one with
+  a persona's assistant) that starts an agent with `coocoo_spawn` or messages one with
   `coocoo_send` is owed a report; it hands the work out and ends its turn instead of blocking in
   `coocoo_wait`. When the other agent ends the turn this caused as `idle` (finished, or aborted)
   or `error` (failed turn, crashed process, failed start), the daemon queues a report at the owner
@@ -431,8 +431,11 @@ and does not fail `projects.add`.
   answer follows later. A
   `coocoo_send` message that owes a report ends with a note telling the receiver that its final
   answer goes back by itself, so it need not reply with `coocoo_send`.
-  Not owed: messages to an agent on another host (the tool result says to `coocoo_wait` there),
-  messages to an agent that is itself owed a report by the sender (they answer its work), and
+  A coordinator that ends its turn while agents still work for it has only an intermediate answer:
+  it is reported as `ended a turn; agents still work for it, so its next answer is reported too`,
+  the report stays owed, and so on until nobody works for it. A coordinator's report also lists the
+  requests its agents have open in its chat. Agents on linked hosts report the same way (below).
+  Not owed: messages to an agent that is itself owed a report by the sender (they answer its work), and
   reports themselves (no `coocoo_send`), so nothing loops; an answer collected with `coocoo_wait`
   (not timed out) is not reported. What is owed and due is kept in the owner's `meta.json`
   (`awaiting`, `reports`), so it survives hibernation and restarts. While a restart drains, nothing
@@ -444,6 +447,24 @@ and does not fail `projects.add`.
   lists the ids of the agents it is owed a report by, in hand-out order (omitted when none); every
   change (hand-out, report, `coocoo_wait`, archive/delete of the agent, settling on start) is an
   `agent.updated` of the owner. Clients show that agents work for it while it is idle itself.
+- **Reports from linked hosts.** A link goes one way, so the working agent's host keeps what is due
+  and the owner's host fetches it. The owner's tool passes `report: "<id>"` with `agents.prompt`,
+  `agents.create` or `boards.cardStart`; the receiving daemon takes the owner from the request's
+  origin and the link's host (never from parameters; without them `report` is ignored) and notes the
+  watch in `<data_dir>/fleet-mail.json`; `agents.prompt` then answers `{ watched: bool }` (`false`:
+  the message answers work the receiver was handed by that agent). What is due is queued there with
+  a growing `seq` and announced with the event `fleet.mail`. The owner's daemon calls
+  `fleet.mail { ack? }` (daemons of linked hosts only) → `{ items, watches, relays }`: it writes the
+  items into the owner's `meta.json`, then acknowledges the last `seq`, which deletes them; an item
+  whose watch is settled or whose `seq` was seen is dropped, so each report arrives once even when
+  the link or either daemon goes down in between. `watches` and `relays` name what is still open
+  there; anything else the owner still waits for is given up (its agent is gone). It fetches when
+  the link comes up, on `fleet.mail`, after handing out, and every minute while something is owed.
+  Mail nobody fetches is dropped after 30 days; unlinking a host ends what was owed from there.
+  Before handing out, the tool makes such a fetch: `unknown_method` means a daemon without this, and
+  the tool result says to `coocoo_wait`.
+  A dialog reported from a linked host can be answered or passed on only by the Fleet Coordinator,
+  in a coordinator's chat (see `fleet`); for any other the report says that the user answers it there.
 - **Requests of the agents it manages.** The same agents (the coordinator: any agent of its
   project on its host; an assistant: the agents it started) can have their open requests
   answered or passed on, never the managing agent's own:
@@ -457,7 +478,8 @@ and does not fail `projects.add`.
     told apart from other `input`s and count as ordinary input (Coocoo starts no omp login).
   - `coocoo_request_relay { agentId, requestId, note? }` puts a copy of the request into the
     managing agent's chat: a `UiRequest` with a new `id`, its own `agentId`, the original
-    `method`/`payload` and `relay: { agentId, agentTitle, requestId, note? }`, announced with
+    `method`/`payload` and `relay: { agentId, agentTitle, requestId, hostId?, note? }` (`hostId`:
+    the asking agent's host when it is a linked one), announced with
     `agent.request`. Copies are kept apart from the agent's own dialogs (`meta.json` `relays`):
     they appear in `AgentDetail.requests` and count in `pendingRequests` (so the agent shows
     “needs you”), but do not set `status: waiting`, hold back its reports or go with its process.
@@ -502,6 +524,71 @@ and does not fail `projects.add`.
   when the rules, the task or the conversation settle it, pass real decisions of the user's (and
   always secrets and permissions) on with a note, never send the user to the other chat; on a
   round answer only what the rules or the task settle without doubt.
+
+### fleet — `coocoo-agents` (the Fleet Coordinator)
+One coordinator, the Fleet Coordinator, leads the coordinators of all projects on its host and the
+hosts that host is linked to. It stays the coordinator of its own project; its
+`AgentSummary.fleet` is `true`.
+
+`FleetState` = `{ role?: FleetRole, hosts?: FleetHost[] }`, `FleetRole` = `{ hostId, hostName,
+projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state: "joined" |
+"offline" | "outdated" | "conflict" | "error", other?: FleetRole, error? }`.
+
+| Method | Who | Params | Result |
+|---|---|---|---|
+| `fleet.get` | all | – | `FleetState` — the Fleet Coordinator this host follows; `hosts` (the linked ones and how far they follow) only on its own host |
+| `fleet.set` | user | `{ projectId, enabled }` | `FleetState` — makes the project's coordinator (which must be on) the Fleet Coordinator, or takes that away. `conflict` while this or a reachable linked host follows another one. A round still at the default `07:30` moves to `08:30`, after the others' |
+| `fleet.release` | user | – | `FleetState` — this host stops following one on another host (gone or out of reach); one that is linked and still has the role joins again. `conflict` when it is on this host |
+| `fleet.join` / `fleet.leave` | linked daemon | `{ role }` / – | `FleetState` afterwards |
+| `fleet.mail` | linked daemon | `{ ack? }` | see “Reports from linked hosts” |
+| `fleet.respond` / `fleet.provide` | linked daemon | `{ agentId, requestId, response }` / `{ agentId, requestId, value }` | `{}` — the user's answer to a request that was passed on to an agent of that host; only for such requests |
+| `fleet.coordinators` | Fleet Coordinator | `{ reports? }` | `{ projects: { projectId, project, path, note?, coordinator \| null }[] }` — with settings, state, rounds, rules length, open `requests` (its own, and copies it passed on with `passedOnFrom`) and on demand the latest `coordinator-report` card |
+| `fleet.configure` | Fleet Coordinator | as `coordinators.set` | `{ project, agentId, changes: { setting, old, new }[], text }`; `invalid_params` for a model the host does not have |
+| `fleet.rules` | Fleet Coordinator | `{ projectId }` | as `coordinators.rules`, plus `revision` |
+| `fleet.rulesSave` | Fleet Coordinator | `{ projectId, revision, text }` | `{ project, revision, text (changed lines) }`; `conflict`, nothing written, when the file is no longer the one with `revision` |
+| `fleet.round` | Fleet Coordinator | `{ projectId }` | as `coordinators.run` |
+| `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator, `requestId` a request in its chat; a copy it passed on stands for the original. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
+
+- **One at most.** Every host stores the one it follows in `<data_dir>/fleet.json`, and the first one
+  stays until the user takes the role away. Its daemon tells the linked hosts (`fleet.join`) when it
+  gets the role and whenever a link comes up, so offline hosts join later; without the role it says
+  `fleet.leave` instead, which clears what an earlier link left. When hosts are linked that have one
+  each, neither is replaced: each leads the hosts that follow it, the other host is `conflict`, and
+  clients show both until the user switches one off; then the remaining one joins by itself.
+  Unlinking a host (`hosts.remove`) sends `fleet.leave` first. The role ends when its coordinator is
+  switched off, or its agent is archived or deleted.
+- **Who may call.** Checked by the daemon that owns the target. *User*: an origin with actor `user`.
+  *Linked daemon*: a call over a peer link without origin; it acts for its own host only (the id the
+  link gave). *Fleet Coordinator*: an origin with actor `agent` that is the agent and host in this
+  host's own record, and which that host's daemon still marks as its Fleet Coordinator
+  (`Origin.fleet`, set when forwarding, never taken from an agent or client). So taking the role
+  away works at once, also while a linked host cannot be told. Everything else is `forbidden`;
+  agents, the Fleet Coordinator included, get `forbidden` for every `coordinators.*` method but
+  `list`, and for `fleet.set`/`fleet.release`.
+- **Tools.** `coocoo_coordinators`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
+  `coocoo_coordinator_rules_save` and `coocoo_coordinator_round`, and `host` for
+  `coocoo_request_answer`/`coocoo_request_relay`, which then act on requests in other coordinators'
+  chats with the limits described above (secrets, permissions and Coocoo's own confirmations stay
+  the user's). `coocoo_spawn` (`agents.create`, `boards.cardStart`) is refused in another project
+  that has a coordinator, with that one's id. Changes are noted in both chats with old and new values. Archiving and deleting stay
+  limited to its own project.
+- **Messages.** `agents.prompt` to a coordinator replaces the header `[Message from agent “…”` by
+  `[Message from the Fleet Coordinator, agent “…”` when the call passes the check above; a message
+  that only claims to be one is marked as not verified. In reports to the Fleet Coordinator what
+  agents wrote is quoted line by line (`> `). No other agent may set up or change a scheduled run
+  that prompts it.
+- **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. It
+  is skipped only when nothing happened in its project and no other coordinator was active on a
+  reachable host.
+- **Older hosts** answer `unknown_method`: they are `outdated`, the tools say so, and nothing is sent
+  to them that they would ignore silently.
+- **Trust between linked hosts.** A link holds the other daemon's token, and with it everything a
+  client of that daemon can do: start agents, read and write files, answer dialogs. A daemon that
+  was taken over could name any of its agents the Fleet Coordinator of the hosts it is linked to, or
+  simply act as the user; these checks do not protect against that. They do keep agents from getting
+  the role or its rights through Coocoo's tools, keep one host from speaking for another's agents,
+  and keep a second claim from replacing the first. Agents run as the user's account, without a
+  sandbox: one that reads the token from `config.toml` is a client like any other.
 
 ### secrets — `coocoo-agents` (secrets for agents, per project)
 Stored on the project's host in `<data_dir>/secrets/<projectId>.json` (directory 0700, file 0600,
@@ -618,7 +705,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   (`agents.prompt` with `meta.context` when given),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
-  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `insights.analyze`.
+  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/answer/relay`, `insights.analyze`.
   `actor` is `user` for a client's request (with `device`, `clientId` from `system.hello`), `agent`
   for a host tool's call (`meta.by` = the agent), and comes with the request when a peer link
   forwards it (`Request.origin`). The daemon's own calls (diff stats, refreshes) are not recorded.
@@ -628,7 +715,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   `request.cancel` (`ms` = wait, `meta.reason` user/omp/process), `model.change` (`meta.cause`
   user/switch/fallback/respawn), `retry.start`/`retry.end`, `compaction`, `agent.crash`,
   `agent.hibernate`, `agent.resume`, `context.fresh`, `context.keep`, `command.refused`,
-  `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
+  `fleet.role`, `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
 - **Client events** (`insights.track`): `ui.route`, `ui.tab`, `ui.panel`, `ui.palette.open|run`,
   `ui.shortcut`, `ui.dialog.open|submit|cancel`, `ui.slash`, `ui.model.open|pick`, `ui.context`,
   `ui.leave`, `ui.return`, `ui.example`.
@@ -653,6 +740,8 @@ agents stay in the statistics.
 | `project.board` | `BoardEvent` (`{ projectId, board }`, the whole board after every change) | all |
 | `project.schedules` | `{ projectId, schedules: Schedule[] }` — the project's whole list after every change, including each run | all |
 | `project.coordinator` | `Coordinator` — the project's coordinator after every change, including each round | all |
+| `fleet.updated` | `FleetState` — who the Fleet Coordinator of this host is, or how far it reaches, changed | all |
+| `fleet.mail` | `{ hostId }` — something waits here for agents of that linked host | all (for its daemon) |
 | `project.secrets` | `{ projectId, secrets: SecretInfo[] }` — the project's whole list after every change (never values) | all |
 | `agent.commands` | `{ agentId, commands: SlashCommand[] }` — the catalog changed (startup, skills/plugins reloaded) | all |
 | `browser.updated` | `BrowserProfileInfo` | all |
@@ -703,7 +792,7 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   spawn fails with an agent error if the endpoint cannot be obtained;
 - registers host tools (`coocoo_hosts`, `coocoo_projects`, `coocoo_agents`, `coocoo_spawn`,
   `coocoo_send`, `coocoo_wait`) so agents orchestrate other agents on any host of the fleet.
-  Agents that manage others get the results of `coocoo_spawn`/`coocoo_send` on their host as
+  Agents that manage others get the results of `coocoo_spawn`/`coocoo_send` on any host as
   reports without waiting (see `coordinators`, “Reports instead of waiting”); their tool texts say
   so. Every other agent collects results with `coocoo_wait` as before.
   `coocoo_agents` leaves archived agents out unless `archived: true` and lists per agent
@@ -718,7 +807,7 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   the rules for sharing it (its changes are not the caller's, commit only your own, don't switch
   the branch). A project's
   coordinator and a persona's assistant also get `coocoo_agent_archive`, `coocoo_agent_delete`,
-  `coocoo_models`, `coocoo_request_answer` and `coocoo_request_relay` (see `coordinators`). Further:
+  `coocoo_models`, `coocoo_request_answer` and `coocoo_request_relay` (see `coordinators`); the Fleet Coordinator the tools listed under `fleet`. Further:
   `coocoo_insights` (read-only: the Stats/Workflows numbers by section — usage, workflows,
   friction, features, sequences, events — for a period, project and host),
   `coocoo_actions` (read-only: the project's parsed `.coocoo/actions.toml` and its problems; the tool description carries the file format),
