@@ -350,6 +350,10 @@ this. It stays that project's coordinator, comes first in the sidebar's *Coordin
   the board, shows old and new values. Where a coordinator is, only that one starts cards and tidies up
   the inbox; elsewhere the Fleet Coordinator can. Before a script importer is deleted you are asked, as
   in the app.
+- **Schedules.** It lists the scheduled runs of any project, creates, changes, pauses and deletes them and
+  runs one now. As every run costs money, it sets up a recurring one only when you ask for it. The
+  answer names the next run with its time zone, the chat of the project's coordinator shows what
+  changed, and you confirm a deletion, as in the app.
 - **Questions.** It answers questions waiting in the other coordinators' chats or passes them on to
   you in its own chat, also ones that come from their agents. The first answer counts everywhere.
   Secrets, permissions and Coocoo's own confirmations stay yours, and a secret is kept only on the

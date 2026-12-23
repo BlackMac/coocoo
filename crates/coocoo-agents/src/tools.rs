@@ -1338,12 +1338,66 @@ impl ToolEnv {
         })
     }
 
-    fn schedules(&self) -> ToolResult {
+    /// The result of a change of another project's schedule, with its times in its zone.
+    fn schedule_result(&self, mut result: Value) -> HostToolOutput {
+        result["schedule"] = self.schedule_view(&result["schedule"]);
+        text(&result)
+    }
+
+    fn schedules(&self, args: Map<String, Value>) -> ToolResult {
+        let at = match self.elsewhere(&args)? {
+            None if args.get("id").is_some_and(|v| !v.is_null()) => Some(Elsewhere { host: None, project: self.project_id()? }),
+            at => at,
+        };
+        if let Some(at) = at {
+            let mut result = self.fleet_call(at.host.clone(), "fleet.schedules", at.params(&args, &["id", "offset"]))?;
+            if let Some(list) = result["schedules"].as_array() {
+                let list: Vec<Value> = list
+                    .iter()
+                    .map(|s| {
+                        let mut view = self.schedule_view(s);
+                        if let Some(chars) = s["promptChars"].as_u64() {
+                            view["promptCut"] = json!(format!("{chars} characters in all, which `id` shows"));
+                        }
+                        view
+                    })
+                    .collect();
+                result["schedules"] = Value::Array(list);
+                name_left_out(&mut result, "schedules", &args);
+            } else {
+                result["schedule"] = self.schedule_view(&result["schedule"]);
+                if let Some(schedule) = result["schedule"].as_object_mut() {
+                    schedule.remove("prompt");
+                }
+                name_rest(&mut result, "prompt");
+            }
+            result["about"] = json!(INFORMATION);
+            return Ok(text(&result));
+        }
         let list = self.call(None, "schedules.list", json!({ "projectId": self.project_id()? }))?;
         Ok(text(&Value::Array(list.as_array().into_iter().flatten().map(|s| self.schedule_view(s)).collect())))
     }
 
     fn schedule_save(&self, args: Map<String, Value>) -> ToolResult {
+        const KEYS: &[&str] = &["name", "prompt", "cron", "at", "timezone", "agentId", "freshContext", "worktree", "model", "enabled"];
+        let at = self.change_elsewhere(&args)?;
+        if args.get("runNow").and_then(Value::as_bool).unwrap_or(false) {
+            required(&args, "id")?;
+            if KEYS.iter().any(|key| args.get(*key).is_some_and(|v| !v.is_null())) {
+                return Err(err("`runNow` goes with `id` alone: save the changes first, then run it"));
+            }
+            let at = match at {
+                Some(at) => at,
+                None => Elsewhere { host: None, project: self.project_id()? },
+            };
+            return Ok(self.schedule_result(self.set_elsewhere(&at, "Schedules", "fleet.scheduleRun", &args, &["id"])?));
+        }
+        if let Some(at) = at {
+            if str_arg(&args, "agentId").as_deref() == Some("self") {
+                return Err(err("you are no agent of that project: give one of its agents, or none for a new agent per run"));
+            }
+            return Ok(self.schedule_result(self.set_elsewhere(&at, "Schedules", "fleet.scheduleSave", &args, &[&["id"], KEYS].concat())?));
+        }
         let project_id = self.project_id()?;
         let id = str_arg(&args, "id");
         let existing = match &id {
@@ -1391,8 +1445,11 @@ impl ToolEnv {
         Ok(text(&self.schedule_view(&schedule)))
     }
 
-    fn schedule_delete(&self, args: Map<String, Value>) -> ToolResult {
+    fn schedule_delete(&self, args: Map<String, Value>, ctx: &HostToolContext) -> ToolResult {
         let id = required(&args, "id")?;
+        if let Some(at) = self.change_elsewhere(&args)? {
+            return self.delete_elsewhere(&at, "Schedules", "fleet.scheduleDelete", &args, ctx);
+        }
         self.call(None, "schedules.remove", json!({ "projectId": self.project_id()?, "scheduleId": id }))?;
         Ok(text(&json!({ "deleted": id })))
     }
@@ -1994,14 +2051,17 @@ Without a column the card goes to the bottom of todo: use that only for work the
             "coocoo_schedules",
             "Scheduled runs",
             "List your project's scheduled agent runs: name, prompt, timing (cron or one-off `at`, times shown in the schedule's zone), target (a new agent per run, or an existing agent: \"you\" for yourself), enabled, next run and the outcome of the last run.",
-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-            |env, _, _| env.schedules(),
+            across(json!({ "type": "object", "properties": {}, "additionalProperties": false }), json!({
+                "id": { "type": "string", "description": "Only this one, with its whole prompt." },
+                "offset": { "type": "integer", "description": "Go on after so many schedules, or characters of the prompt." }
+            })),
+            |env, args, _| env.schedules(args),
         ),
         tool(
             "coocoo_schedule_save",
             "Save schedule",
             SCHEDULE_SAVE_DOC,
-            json!({
+            across(json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Schedule to change; omit to create one." },
@@ -2017,20 +2077,23 @@ Without a column the card goes to the bottom of todo: use that only for work the
                     "enabled": { "type": "boolean", "description": "Pause (false) or resume (true)." }
                 },
                 "additionalProperties": false
-            }),
+            }), json!({
+                "rule": rule_prop,
+                "runNow": { "type": "boolean", "description": "With `id` alone: run it now; its times stay." }
+            })),
             |env, args, _| env.schedule_save(args),
         ),
         tool(
             "coocoo_schedule_delete",
             "Delete schedule",
             "Delete a scheduled run of your project (agents it started stay).",
-            json!({
+            across(json!({
                 "type": "object",
                 "properties": { "id": { "type": "string" } },
                 "required": ["id"],
                 "additionalProperties": false
-            }),
-            |env, args, _| env.schedule_delete(args),
+            }), json!({ "rule": rule_prop })),
+            |env, args, ctx| env.schedule_delete(args, ctx),
         ),
         tool(
             "coocoo_actions",

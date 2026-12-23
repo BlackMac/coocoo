@@ -832,6 +832,7 @@ fn request_timeout(method: &str) -> Duration {
         "fleet.agentSet",
         "fleet.boardTidy",
         "fleet.importerSave",
+        "fleet.scheduleRun",
         "browser.start",
         "browser.open",
         "browser.screenshot",

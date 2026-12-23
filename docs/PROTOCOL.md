@@ -561,6 +561,10 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 | `fleet.importers` | Fleet Coordinator | `{ projectId, id?, offset? }` | `{ projectId, host, project, coordinator, importers: (BoardSource without script, plus scriptChars)[], more }`, with `id` `{ …, importer, script: { text, from, of } }` |
 | `fleet.importerSave` | Fleet Coordinator | `{ projectId, id?, name?, script?, feedUrl?, intervalMins? }` | `{ projectId, host, was, source, imported, text }` — as `kanban_importer_save`; `command` importers only get another name or interval |
 | `fleet.importerDelete` | Fleet Coordinator | `{ projectId, id, confirmed?: bool }` | `{ projectId, host, was, deleted, text }`, or `{ project, confirm: { title, message } }` and nothing deleted: ask the user, then call it again with `confirmed` |
+| `fleet.schedules` | Fleet Coordinator | `{ projectId, id?, offset? }` | `{ projectId, host, project, coordinator, schedules: (Schedule, its prompt cut to 500 characters with promptChars)[], more }`, with `id` `{ …, schedule, prompt: { text, from, of } }` |
+| `fleet.scheduleSave` | Fleet Coordinator | `{ projectId, id?, name?, prompt?, cron?, at? (ISO 8601), timezone?, agentId?, freshContext?, worktree?, model?, enabled? }` | `{ projectId, host, was, schedule, text }` — see “Schedules” |
+| `fleet.scheduleRun` | Fleet Coordinator | `{ projectId, id }` | `{ projectId, host, was, schedule, text }` — as `schedules.run` |
+| `fleet.scheduleDelete` | Fleet Coordinator | `{ projectId, id, confirmed?: bool }` | as `fleet.importerDelete`; the confirmation is always needed |
 | `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator, `requestId` a request in its chat; a copy it passed on stands for the original. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
 
 - **One at most.** Every host stores the one it follows in `<data_dir>/fleet.json`, and the first one
@@ -624,13 +628,21 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   only a `script` importer needs the user's confirmation to go, which the tool gets in the Fleet
   Coordinator's chat (on a round it is refused). Cards are started with `boards.cardStart`. Other
   fields are refused in all of these.
+- **Schedules.** `fleet.scheduleSave` is `schedules.add`, or with `id` `schedules.update`; `at` without an
+  offset is read in the schedule's zone, by default the called host's. What those would leave out is
+  `invalid_params`: `worktree` or `model` with an existing agent, `freshContext` without one, a model
+  the host does not have, an overlong name. `text`, which goes as a notice into the chat of the
+  project's coordinator, names old and new values and the next run with its zone. A run started with
+  `fleet.scheduleRun` is the schedule's own, so it may start an agent in a project with a coordinator.
+  As in the UI the user confirms a deletion first. Other fields are refused in all of these.
 - **Tools.** `coocoo_coordinators`, `coocoo_project_add`, `coocoo_project_set`, `coocoo_agent_set`,
   `coocoo_agent_stop`, `coocoo_agent_chat`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
   `coocoo_coordinator_rules_save`, `coocoo_coordinator_round` and `kanban_board_set` (`fleet.boardSet`,
   `fleet.boardTidy`; also for its own board); `projectId`, `host` and, for changes, `rule` for
   `kanban_list` (also `column`, `after`, `cardId`, `offset`), `kanban_add`, `kanban_edit`, `kanban_move`,
   `kanban_delete`, `kanban_importers` (also `offset`), `kanban_importer_save` and
-  `kanban_importer_delete`, which without a project act on its own board as for every agent; any other
+  `kanban_importer_delete`, and for `coocoo_schedules` (also `id`, `offset`), `coocoo_schedule_save`
+  (also `runNow`) and `coocoo_schedule_delete`, which without a project act on its own as for every agent; any other
   agent that names a project gets `forbidden`; and `host` for
   `coocoo_request_answer`/`coocoo_request_relay`, which then act on requests in other coordinators'
   chats with the limits described above (secrets, permissions and Coocoo's own confirmations stay
@@ -643,14 +655,14 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   agents wrote is quoted line by line (`> `). No other agent may set up or change a scheduled run
   that prompts it.
 - **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. The
-  tools that add or change projects or their boards (starting a card included), change or stop agents
+  tools that add or change projects, their boards (starting a card included) or schedules, change or stop agents
   and change or start other coordinators refuse during it unless `rule` quotes a line of its own rules file; reading is always allowed. It
   is skipped only when nothing happened in its project and no other coordinator was active on a
   reachable host.
 - **Older hosts** answer `unknown_method`: they are `outdated`, the tools say so, and nothing is sent
   to them that they would ignore silently. One that knows the role but not `fleet.projectAdd` (0.20.1
   and before) or `fleet.projectSet`, `fleet.agentSet`, `fleet.agentStop` and
-  `fleet.agentChat` (0.21.0 and before) or the methods for boards (0.22.0 and before) is `joined`; the tool that needs the method
+  `fleet.agentChat` (0.21.0 and before) or the methods for boards and schedules (0.22.0 and before) is `joined`; the tool that needs the method
   says that the host is too old.
 - **Trust between linked hosts.** A link holds the other daemon's token, and with it everything a
   client of that daemon can do: start agents, read and write files, answer dialogs. A daemon that

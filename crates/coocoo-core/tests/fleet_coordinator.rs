@@ -1254,6 +1254,121 @@ async fn it_keeps_importers_on_every_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_keeps_schedules_on_every_host() {
+    let mut f = Fleet::new("schedules").await;
+    let x = f.x.clone();
+    let (here, chief) = f.ui.project(None, &f.home_a, "here").await;
+    for (host, id, agent) in [(None, here, chief), (Some(f.b_id.clone()), f.p.clone(), f.c.clone())] {
+        let h = host.as_deref();
+        let step = |tool: &str, args: Value| json!([at(tool, h, &id, args)]);
+        let mut watching = Client::connect(&f.a).await;
+        watching.ok(None, "system.subscribe", json!({ "scope": "all" })).await;
+
+        // Created, seen without a reload; the next run comes with its zone.
+        let long = format!("Look\n{}END", "x".repeat(20_500));
+        let new = json!({ "name": "Daily look", "prompt": "Look around", "cron": "0 8 * * *", "timezone": "America/New_York", "model": "p/small" });
+        let saved = parsed(&f.ui.result(None, &x, step("coocoo_schedule_save", new)).await);
+        let s = &saved["schedule"];
+        assert!(s["nextRun"].as_str().unwrap().contains(" 08:00 E") && s["timezone"] == "America/New_York" && s["by"] == "you", "{saved}");
+        let schedule = s["id"].as_str().unwrap().to_owned();
+        let event = watching.event("project.schedules", |e| e["projectId"] == json!(id)).await;
+        assert_eq!((&event["schedules"][0]["id"], &event["schedules"][0]["addedBy"]["id"]), (&json!(schedule), &json!(x)));
+        let told = f.ui.chat(h, &agent, "notice").await.pop().unwrap();
+        assert!(told.starts_with("Schedules changed by the Fleet Coordinator (“hq”") && told.contains("next run ") && told.contains("(America/New_York)"), "{told}");
+        assert!(f.ui.chat(None, &x, "notice").await.pop().unwrap().contains("“Daily look”"));
+
+        // Changed: only what is given.
+        let edit = json!({ "id": schedule, "prompt": long, "cron": "30 9 * * 1" });
+        let saved = f.ui.result(None, &x, step("coocoo_schedule_save", edit.clone())).await;
+        assert!(parsed(&saved)["schedule"]["nextRun"].as_str().unwrap().starts_with("Mon "), "{saved}");
+        let told = f.ui.chat(h, &agent, "notice").await.pop().unwrap();
+        assert!(told.contains("time: `0 8 * * *` (America/New_York) → `30 9 * * 1` (America/New_York)") && told.contains("- Look around"), "{told}");
+        assert!(f.ui.result(None, &x, step("coocoo_schedule_save", edit)).await.contains("Nothing changed"));
+
+        // Read: cut visibly, and in full in parts.
+        let list = parsed(&f.ui.result(None, &x, step("coocoo_schedules", json!({}))).await);
+        assert_eq!(list["schedules"][0]["target"]["model"], json!("p/small"), "{list}");
+        assert!(list["schedules"][0]["promptCut"].as_str().unwrap().starts_with("20508 characters") && list["about"].is_string(), "{list}");
+        let first = parsed(&f.ui.result(None, &x, step("coocoo_schedules", json!({ "id": schedule }))).await);
+        assert!(first["leftOut"].as_str().unwrap().contains("`offset: 20000`"), "{first}");
+        let rest = parsed(&f.ui.result(None, &x, step("coocoo_schedules", json!({ "id": schedule, "offset": 20_000 }))).await);
+        assert_eq!(format!("{}{}", first["prompt"].as_str().unwrap(), rest["prompt"].as_str().unwrap()), long);
+
+        // Paused; run now all the same, in a new agent although a coordinator leads the project.
+        let paused = parsed(&f.ui.result(None, &x, step("coocoo_schedule_save", json!({ "id": schedule, "enabled": false }))).await);
+        assert_eq!((&paused["schedule"]["enabled"], &paused["schedule"]["nextRun"]), (&json!(false), &Value::Null));
+        assert!(f.ui.chat(h, &agent, "notice").await.pop().unwrap().contains("state: on → paused; no next run"));
+        let ran = parsed(&f.ui.result(None, &x, step("coocoo_schedule_save", json!({ "id": schedule, "runNow": true }))).await);
+        assert_eq!((&ran["schedule"]["lastRun"]["outcome"], &ran["schedule"]["enabled"]), (&json!("started"), &json!(false)), "{ran}");
+        let agents = f.ui.ok(h, "agents.list", json!({ "projectId": id })).await;
+        assert!(agents.as_array().unwrap().iter().any(|a| a["title"] == "Daily look"), "{agents}");
+        assert!(f.ui.chat(h, &agent, "notice").await.pop().unwrap().contains("“Daily look” ("));
+
+        // Once, for an agent of the project, in the host's zone; read there.
+        let once = json!({ "name": "Once", "prompt": "Hi", "at": "2099-01-01T09:00", "timezone": "Asia/Tokyo", "agentId": agent });
+        let saved = parsed(&f.ui.result(None, &x, step("coocoo_schedule_save", once)).await);
+        assert_eq!((&saved["schedule"]["nextRun"], &saved["schedule"]["target"]["agentId"]), (&json!("Thu 2099-01-01 09:00 JST"), &json!(agent)));
+        let once = saved["schedule"]["id"].clone();
+
+        let base = |more: Value| {
+            let mut args = json!({ "name": "n", "prompt": "p", "cron": "0 8 * * *" });
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            args
+        };
+        for (args, why) in [
+            (json!({ "name": "n", "cron": "0 8 * * *" }), "needs `name` and `prompt`"),
+            (json!({ "name": "n", "prompt": "p" }), "either `cron` or `at`"),
+            (base(json!({ "cron": "* * * * *" })), "less than 5 minutes"),
+            (base(json!({ "timezone": "Mars" })), "unknown time zone"),
+            (base(json!({ "model": "p/huge" })), "no model `p/huge`"),
+            (base(json!({ "agentId": "self" })), "no agent of that project"),
+            (base(json!({ "agentId": f.x })), if h.is_some() { "not found" } else { "does not belong to this project" }),
+            (base(json!({ "agentId": agent, "model": "p/small" })), "for runs in new agents"),
+            (base(json!({ "freshContext": true })), "for an existing agent"),
+            (base(json!({ "worktree": true })), "is not a git repository"),
+            (base(json!({ "name": "n".repeat(101) })), "longer than 100"),
+            (json!({ "id": "absent", "enabled": false }), "schedule absent"),
+            (json!({ "id": "absent", "runNow": true }), "schedule absent"),
+            (json!({ "runNow": true }), "`id` is required"),
+            (json!({ "id": once, "runNow": true, "enabled": false }), "with `id` alone"),
+        ] {
+            let answer = f.ui.result(None, &x, step("coocoo_schedule_save", args.clone())).await;
+            assert!(answer.starts_with("ERROR") && answer.contains(why), "{args}: {answer}");
+        }
+
+        // Deleted only when the user confirms it.
+        for (confirmed, left) in [(false, 2), (true, 1)] {
+            f.ui.run(None, &x, step("coocoo_schedule_delete", json!({ "id": schedule }))).await;
+            let ask = f.ui.request_in(None, &x).await;
+            assert!(ask["payload"]["title"].as_str().unwrap().contains("Delete the schedule “Daily look”?"), "{ask}");
+            f.ui.ok(None, "agents.respond", json!({ "id": x, "requestId": ask["id"], "response": { "confirmed": confirmed } })).await;
+            assert_eq!(f.ui.idle(None, &x).await.contains("chose to keep it"), !confirmed);
+            assert_eq!(f.ui.ok(h, "schedules.list", json!({ "projectId": id })).await.as_array().unwrap().len(), left);
+        }
+        assert!(f.ui.chat(h, &agent, "notice").await.pop().unwrap().contains("deleted: `30 9 * * 1` (America/New_York)"));
+    }
+
+    // On its round only by a rule of its own; reading always, deleting never.
+    let b = f.b_id.clone();
+    let id = f.ui.ok(Some(&b), "schedules.list", json!({ "projectId": f.p })).await[0]["id"].clone();
+    f.ui.ok(None, "coordinators.rulesSave", json!({ "projectId": f.hq, "text": "- pause p\n" })).await;
+    for (rule, allowed) in [(None, false), (Some("the user said so"), false), (Some("pause p"), true)] {
+        let pause = at("coocoo_schedule_save", Some(&b), &f.p, json!({ "id": id, "enabled": false, "rule": rule }));
+        let said = f.round(json!([pause, at("coocoo_schedules", Some(&b), &f.p, json!({}))])).await;
+        assert!(said.contains("not on your daily round") != allowed && said.contains("Once"), "{said}");
+        assert_eq!(f.ui.ok(Some(&b), "schedules.list", json!({ "projectId": f.p })).await[0]["enabled"], json!(!allowed));
+    }
+    let said = f.round(json!([at("coocoo_schedule_delete", Some(&b), &f.p, json!({ "id": id, "rule": "pause p" }))])).await;
+    assert!(said.contains("put it into your report"), "{said}");
+    // Its own schedules as ever, plus *Run now*.
+    let mine = json!([{ "tool": "coocoo_schedule_save", "args": { "name": "Mine", "prompt": "p", "cron": "@daily" } }]);
+    let mine = parsed(&f.ui.result(None, &x, mine).await)["id"].clone();
+    let ran = f.ui.result(None, &x, json!([{ "tool": "coocoo_schedule_save", "args": { "id": mine, "runNow": true } }])).await;
+    assert_eq!(parsed(&ran)["schedule"]["lastRun"]["outcome"], json!("started"), "{ran}");
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_host_learns_the_new_name_of_its_project() {
     let mut f = Fleet::new("renamed").await;
     let (b, x) = (f.b_id.clone(), f.x.clone());
@@ -1313,6 +1428,10 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
         ("fleet.importers", json!({ "projectId": f.p })),
         ("fleet.importerSave", json!({ "projectId": f.p, "name": "n", "script": "echo" })),
         ("fleet.importerDelete", json!({ "projectId": f.p, "id": "i", "confirmed": true })),
+        ("fleet.schedules", json!({ "projectId": f.p })),
+        ("fleet.scheduleSave", json!({ "projectId": f.p, "name": "n", "prompt": "p", "cron": "@daily" })),
+        ("fleet.scheduleRun", json!({ "projectId": f.p, "id": "s" })),
+        ("fleet.scheduleDelete", json!({ "projectId": f.p, "id": "s", "confirmed": true })),
     ];
 
     // Another host claiming to speak for the Fleet Coordinator, with and without the mark.
@@ -1387,7 +1506,7 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
         assert!(f.ui.result(None, &other, json!([{ "tool": tool }])).await.contains("not registered"));
     }
     // Neither its own board nor the other one is touched when it names a project.
-    for (tool, args) in [("kanban_list", json!({})), ("kanban_add", json!({ "title": "mine" })), ("kanban_importers", json!({}))] {
+    for (tool, args) in [("kanban_list", json!({})), ("kanban_add", json!({ "title": "mine" })), ("kanban_importers", json!({})), ("coocoo_schedules", json!({})), ("coocoo_schedule_save", json!({ "name": "n", "prompt": "p", "cron": "@daily" }))] {
         for (host, id) in [(Some(f.b_id.as_str()), &f.p), (None, &f.hq)] {
             let refused = f.ui.result(None, &other, json!([at(tool, host, id, args.clone())])).await;
             assert!(refused.contains("only the Fleet Coordinator"), "{tool}: {refused}");
@@ -1715,9 +1834,11 @@ async fn an_older_host_is_named_as_such() {
             { "tool": "coocoo_agent_chat", "args": { "host": "old", "agentId": "c" } },
             at("kanban_list", Some("old"), "p", json!({})),
             at("kanban_add", Some("old"), "p", json!({ "title": "q" })),
+            at("coocoo_schedules", Some("old"), "p", json!({})),
+            at("coocoo_schedule_delete", Some("old"), "p", json!({ "id": "s" })),
         ]))
         .await;
-    for what in ["change agents", "stop agents", "show agents' chats", "show boards", "change boards"] {
+    for what in ["change agents", "stop agents", "show agents' chats", "show boards", "change boards", "show schedules", "change schedules"] {
         assert!(answer.contains(&format!("too old to {what} for the Fleet Coordinator; nothing was changed there")), "{answer}");
     }
     assert!(answer.contains("too old to change projects for the Fleet Coordinator; nothing was changed there"), "{answer}");

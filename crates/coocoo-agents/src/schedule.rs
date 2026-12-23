@@ -23,7 +23,7 @@ use crate::api::Start;
 use crate::cron::{self, Cron};
 use crate::state::Life;
 
-const MAX_NAME: usize = 100;
+pub(crate) const MAX_NAME: usize = 100;
 const MAX_PROMPT: usize = 32 * 1024;
 /// Runs of one schedule are at least this far apart (a new agent per minute helps nobody).
 pub(crate) const MIN_GAP_MINS: u32 = 5;
@@ -214,7 +214,7 @@ impl Agents {
         }
     }
 
-    fn find_schedule(&self, project_id: &str, schedule_id: &str) -> ApiResult<Schedule> {
+    pub(crate) fn find_schedule(&self, project_id: &str, schedule_id: &str) -> ApiResult<Schedule> {
         let list = self.schedules.lock();
         let found = list.iter().find(|s| s.id == schedule_id && s.project_id == project_id);
         found.cloned().ok_or_else(|| ApiError::not_found(format_args!("schedule {schedule_id}")))
@@ -455,7 +455,7 @@ impl Agents {
     }
 
     /// Run `schedule` now and record the outcome as its `lastRun`.
-    async fn run_schedule(self: &Arc<Self>, schedule: Schedule, manual: bool) -> ScheduleRun {
+    pub(crate) async fn run_schedule(self: &Arc<Self>, schedule: Schedule, manual: bool) -> ScheduleRun {
         let run = self.start_run(&schedule, manual).await;
         self.record(|| {
             let event = InsightEvent::new("schedule.run")

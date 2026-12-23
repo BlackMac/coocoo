@@ -69,6 +69,9 @@ const ACTIONS: &[&str] = &[
     "fleet.boardTidy",
     "fleet.importerSave",
     "fleet.importerDelete",
+    "fleet.scheduleSave",
+    "fleet.scheduleRun",
+    "fleet.scheduleDelete",
     "fleet.answer",
     "fleet.relay",
     // Only ids are recorded (never `value`, never the name): see `Action::begin`.
