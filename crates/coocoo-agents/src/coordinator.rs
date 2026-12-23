@@ -114,10 +114,10 @@ pub(crate) enum Manages {
 
 /// A dialog of Coocoo's own at the coordinator's chat: answered through `agents.respond`.
 pub(crate) struct Confirmation {
-    title: String,
-    message: String,
-    yes: &'static str,
-    danger: bool,
+    pub title: String,
+    pub message: String,
+    pub yes: &'static str,
+    pub danger: bool,
 }
 
 /// Coordinators of `<data_dir>/coordinators.json`; an unreadable file starts empty.
@@ -664,6 +664,11 @@ impl Agents {
         self.coordinators.lock().iter().find(|c| c.enabled && c.agent_id == agent_id).cloned()
     }
 
+    /// The coordinator that leads project `project_id`: one that is switched on.
+    pub(crate) fn leading(&self, project_id: &str) -> Option<Coordinator> {
+        self.coordinators.lock().iter().find(|c| c.enabled && c.project_id == project_id).cloned()
+    }
+
     /// Whether `agent_id` is on its daily round (nobody watches).
     pub(crate) fn on_round(&self, agent_id: &str) -> bool {
         self.rounds.lock().contains(agent_id)
@@ -864,7 +869,7 @@ impl Agents {
     }
 
     /// Ask the user in the coordinator's chat and wait for the answer; `false` when dismissed.
-    fn confirm(self: &Arc<Self>, caller: &str, ask: Confirmation, ctx: &HostToolContext) -> ApiResult<bool> {
+    pub(crate) fn confirm(self: &Arc<Self>, caller: &str, ask: Confirmation, ctx: &HostToolContext) -> ApiResult<bool> {
         let agent = self.get(caller)?;
         let id = new_id();
         let request = UiRequest {

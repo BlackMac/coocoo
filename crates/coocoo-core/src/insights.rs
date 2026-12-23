@@ -62,6 +62,13 @@ const ACTIONS: &[&str] = &[
     "fleet.projectSet",
     "fleet.agentSet",
     "fleet.agentStop",
+    "fleet.cardAdd",
+    "fleet.cardSet",
+    "fleet.cardDelete",
+    "fleet.boardSet",
+    "fleet.boardTidy",
+    "fleet.importerSave",
+    "fleet.importerDelete",
     "fleet.answer",
     "fleet.relay",
     // Only ids are recorded (never `value`, never the name): see `Action::begin`.
@@ -217,6 +224,8 @@ impl Action {
                 "projects.add" => self.event.project_id = s("id"),
                 "fleet.projectAdd" => self.event.project_id = s("projectId"),
                 "boards.cardAdd" => self.event.card_id = s("id"),
+                "fleet.cardAdd" => self.event.card_id = value["card"]["id"].as_str().map(str::to_owned),
+                "fleet.boardTidy" => self.event.agent_id = s("agentId"),
                 "insights.analyze" | "boards.triage" => self.event.agent_id = s("id"),
                 _ => {}
             }

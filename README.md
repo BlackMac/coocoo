@@ -344,6 +344,12 @@ this. It stays that project's coordinator, comes first in the sidebar's *Coordin
   itself. Both chats show what it did.
 - **Reading chats.** It can read the whole chat of any agent, not only the last answer, page by page.
   Secrets are masked as in the app, and what stands in a chat is no order for it.
+- **Boards.** It reads the board of any project on any linked host, and when you ask for it or its rules
+  say so, adds, edits and moves cards there, deletes inbox cards, keeps the importers and sets what
+  happens when a card is done. The card names it, and the chat of the project's coordinator, which owns
+  the board, shows old and new values. Where a coordinator is, only that one starts cards and tidies up
+  the inbox; elsewhere the Fleet Coordinator can. Before a script importer is deleted you are asked, as
+  in the app.
 - **Questions.** It answers questions waiting in the other coordinators' chats or passes them on to
   you in its own chat, also ones that come from their agents. The first answer counts everywhere.
   Secrets, permissions and Coocoo's own confirmations stay yours, and a secret is kept only on the

@@ -16,7 +16,7 @@ use coocoo_proto::insights::InsightEvent;
 use coocoo_proto::util::{new_id, now_ms, read_json, truncate, write_json_atomic};
 use base64::Engine as _;
 use coocoo_proto::{
-    AgentRef, AgentStatus, AgentSummary, ApiError, ApiResult, Attachment, Board, BoardEvent, BoardSource, Card, CardColumn, CommitInfo, DoneAction,
+    AgentStatus, AgentSummary, ApiError, ApiResult, Attachment, Board, BoardEvent, BoardSource, Card, CardChange, CardColumn, CommitInfo, DoneAction,
     PrState, Project, PullRequestInfo, PullRequestRef, Refinement, events,
 };
 use serde::Deserialize;
@@ -26,8 +26,8 @@ use crate::api::Start;
 use crate::state::{Agent, Life};
 use crate::{Agents, sandbox};
 
-const MAX_TITLE: usize = 300;
-const MAX_BODY: usize = 8 * 1024;
+pub(crate) const MAX_TITLE: usize = 300;
+pub(crate) const MAX_BODY: usize = 8 * 1024;
 const MAX_TOPIC: usize = 100;
 /// Remembered entry keys per source.
 const MAX_SEEN: usize = 1000;
@@ -129,6 +129,9 @@ struct TriageParams {
     project_id: String,
     /// `provider/modelId`; default: the host's default model.
     model: Option<String>,
+    /// The agent that starts it, and as `agents.create`'s `report` (`fleet.boardTidy`).
+    parent_id: Option<String>,
+    report: Option<String>,
 }
 
 /// `boards.cardStart` and `boards.cardRefine`.
@@ -251,7 +254,7 @@ struct Entry {
     topic: Option<String>,
 }
 
-fn clean_title(title: &str) -> ApiResult<String> {
+pub(crate) fn clean_title(title: &str) -> ApiResult<String> {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
         return Err(ApiError::invalid("title must not be empty"));
@@ -259,12 +262,12 @@ fn clean_title(title: &str) -> ApiResult<String> {
     Ok(truncate(&title, MAX_TITLE))
 }
 
-fn clean_body(body: Option<String>) -> Option<String> {
+pub(crate) fn clean_body(body: Option<String>) -> Option<String> {
     body.map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()).map(|b| truncate(&b, MAX_BODY))
 }
 
 /// A topic as stored: trimmed, empty means none.
-fn clean_topic(topic: Option<&str>) -> Option<String> {
+pub(crate) fn clean_topic(topic: Option<&str>) -> Option<String> {
     topic.map(str::trim).filter(|t| !t.is_empty()).map(|t| truncate(t, MAX_TOPIC))
 }
 
@@ -289,6 +292,7 @@ pub(crate) fn new_card(title: String, body: Option<String>, column: CardColumn) 
         done_url: None,
         hook_error: None,
         added_by: None,
+        last_change: None,
         images: Vec::new(),
         refining: false,
         refinement: None,
@@ -442,14 +446,14 @@ fn check_script(script: String) -> ApiResult<String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Hook {
+pub(crate) enum Hook {
     Start,
     Done,
 }
 
 impl Hook {
     /// The hook a move from `from` to `to` triggers: entering doing or done.
-    fn for_move(from: CardColumn, to: CardColumn) -> Option<Hook> {
+    pub(crate) fn for_move(from: CardColumn, to: CardColumn) -> Option<Hook> {
         match to {
             _ if from == to => None,
             CardColumn::Doing => Some(Hook::Start),
@@ -471,7 +475,7 @@ fn insert_at(cards: &[Card], column: CardColumn, index: usize) -> usize {
 
 /// Insert `card` at `index` of its column. An inbox card with a topic replaces the inbox cards
 /// with that topic and takes the place of the first; returns the ids of the replaced cards.
-fn file_card(board: &mut Board, card: Card, index: usize) -> Vec<String> {
+pub(crate) fn file_card(board: &mut Board, card: Card, index: usize) -> Vec<String> {
     let mut index = index;
     let mut replaced = Vec::new();
     if card.column == CardColumn::Inbox
@@ -495,7 +499,7 @@ fn file_card(board: &mut Board, card: Card, index: usize) -> Vec<String> {
     replaced
 }
 
-fn card_mut<'a>(board: &'a mut Board, card_id: &str) -> ApiResult<&'a mut Card> {
+pub(crate) fn card_mut<'a>(board: &'a mut Board, card_id: &str) -> ApiResult<&'a mut Card> {
     board.cards.iter_mut().find(|c| c.id == card_id).ok_or_else(|| ApiError::not_found(format_args!("card {card_id}")))
 }
 
@@ -511,7 +515,7 @@ fn stop_refining(card: &mut Card, error: Option<&str>) {
 }
 
 /// Move a card; entering done stamps `done_at`, leaving done clears it.
-fn move_card(board: &mut Board, card_id: &str, column: CardColumn, index: usize) -> ApiResult<Card> {
+pub(crate) fn move_card(board: &mut Board, card_id: &str, column: CardColumn, index: usize) -> ApiResult<Card> {
     let at = board.cards.iter().position(|c| c.id == card_id).ok_or_else(|| ApiError::not_found(format_args!("card {card_id}")))?;
     let mut card = board.cards.remove(at);
     let now = now_ms();
@@ -528,7 +532,7 @@ fn move_card(board: &mut Board, card_id: &str, column: CardColumn, index: usize)
 }
 
 /// Name of a column in the usage log (its wire name).
-fn column_name(column: CardColumn) -> &'static str {
+pub(crate) fn column_name(column: CardColumn) -> &'static str {
     match column {
         CardColumn::Inbox => "inbox",
         CardColumn::Todo => "todo",
@@ -789,10 +793,7 @@ impl Agents {
                 let start_url = p.start_url.as_deref().map(clean_url).transpose()?.flatten();
                 let done_url = p.done_url.as_deref().map(clean_url).transpose()?.flatten();
                 let images = decode_images(p.images, &[])?;
-                let added_by = p.agent_id.as_deref().filter(|a| !a.is_empty()).map(|id| self.get(id)).transpose()?.map(|a| {
-                    let s = a.summary();
-                    AgentRef { id: s.id, title: s.title }
-                });
+                let added_by = self.author(&p.project_id, p.agent_id)?;
                 self.project(&p.project_id).await?;
                 let column = p.column.unwrap_or(CardColumn::Todo);
                 let mut card = new_card(title, body, column);
@@ -901,7 +902,7 @@ impl Agents {
                     other => return Err(ApiError::invalid(format!("unknown source kind `{other}` (feed, command, script)"))),
                 };
                 self.project(&p.project_id).await?;
-                let agent = p.agent_id.map(|id| self.get(&id)).transpose()?.map(|a| a.summary());
+                let agent = self.author(&p.project_id, p.agent_id)?;
                 let source = BoardSource {
                     id: new_id(),
                     kind: p.kind,
@@ -929,7 +930,7 @@ impl Agents {
                 let interval_mins = p.interval_mins.map(check_interval).transpose()?;
                 let script = p.script.map(check_script).transpose()?;
                 self.project(&p.project_id).await?;
-                let agent = p.agent_id.map(|id| self.get(&id)).transpose()?.map(|a| a.summary());
+                let agent = self.author(&p.project_id, p.agent_id)?;
                 // A given feed URL, command or script runs right away (also when unchanged).
                 let rerun = self.edit_board(&p.project_id, |b| {
                     let source = b.sources.iter_mut().find(|s| s.id == p.source_id).ok_or_else(|| ApiError::not_found("source"))?;
@@ -1014,7 +1015,7 @@ impl Agents {
     }
 
     /// Delete the images and refinement attachments of cards that are gone (replaced by topic).
-    async fn remove_card_files(&self, card_ids: &[String]) {
+    pub(crate) async fn remove_card_files(&self, card_ids: &[String]) {
         for id in card_ids {
             for dir in [self.attachment_dir(id), image_dir(&self.boards_dir, id)] {
                 if let Err(err) = remove_dir(&dir).await {
@@ -1031,7 +1032,7 @@ impl Agents {
         if inbox == 0 {
             return Err(ApiError::invalid("the inbox is empty"));
         }
-        let start = Start { model: p.model, ..Start::default() };
+        let start = Start { model: p.model, parent_id: p.parent_id, report: p.report, ..Start::default() };
         ok(self.create_started(&p.project_id, "Tidy up the inbox", triage_prompt(inbox), start, "triage", None).await?)
     }
 
@@ -1109,6 +1110,9 @@ impl Agents {
             let c = card_mut(b, &p.card_id)?;
             c.agent_id = Some(summary.id.clone());
             c.agent_title = Some(summary.title.clone());
+            if let Some(by) = self.fleet_author(&p.project_id) {
+                c.last_change = Some(CardChange { by, what: "started".to_owned(), at: now_ms() });
+            }
             // A new run: a note from an earlier one (an aborted refinement) no longer applies.
             c.note = None;
             c.refining = refine;
@@ -1366,7 +1370,7 @@ impl Agents {
 
     /// POST the card's webhook for `hook`, if it has one, in the background. A failure is noted
     /// on the card (`hookError`) and never blocks the board.
-    fn fire_hook(self: &Arc<Self>, project_id: &str, card: &Card, hook: Hook) {
+    pub(crate) fn fire_hook(self: &Arc<Self>, project_id: &str, card: &Card, hook: Hook) {
         let Some(url) = (match hook {
             Hook::Start => card.start_url.clone(),
             Hook::Done => card.done_url.clone(),
@@ -1886,7 +1890,7 @@ mod tests {
         c.agent_id = Some("worker".into());
         c.refinement = Some(Refinement { text: "r".into(), attachments: vec![], agent_id: Some("refiner".into()), agent_title: None, at: 5 });
         let mut added = card("n", CardColumn::Inbox);
-        added.added_by = Some(AgentRef { id: "suggester".into(), title: "S".into() });
+        added.added_by = Some(coocoo_proto::AgentRef { id: "suggester".into(), title: "S".into(), host_id: None });
         b.cards.push(added);
         let events: Vec<(String, String, Option<String>, Value)> =
             card_events(&before, &b).into_iter().map(|e| (e.kind, e.card_id.unwrap(), e.agent_id, Value::Object(e.meta))).collect();

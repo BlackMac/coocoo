@@ -830,6 +830,8 @@ fn request_timeout(method: &str) -> Duration {
         "projects.setPath",
         "fleet.projectSet",
         "fleet.agentSet",
+        "fleet.boardTidy",
+        "fleet.importerSave",
         "browser.start",
         "browser.open",
         "browser.screenshot",

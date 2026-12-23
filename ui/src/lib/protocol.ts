@@ -576,7 +576,9 @@ export interface Card {
   /** Its agent is working out a refinement (`boards.cardRefine`). */
   refining?: boolean;
   /** The agent that put the card on the board (`kanban_add`), e.g. a suggestion in the inbox. */
-  addedBy?: { id: string; title: string };
+  addedBy?: AgentRef;
+  /** What the Fleet Coordinator changed here last, from outside the project. */
+  lastChange?: { by: AgentRef; what: string; at: number };
   /** Context images from the user (`boards.cardImage`); the agent gets their paths. */
   images?: Attachment[];
   /** The latest refinement, handed to the agent that implements the card. */
@@ -585,6 +587,14 @@ export interface Card {
   pullRequest?: { number: number; url: string };
   /** Why push / PR creation after `kanban_done` failed; cleared by a successful `boards.cardPublish`. */
   gitError?: string;
+}
+
+/** An agent as remembered on what it made. */
+export interface AgentRef {
+  id: string;
+  title: string;
+  /** Its host, when that is a linked one (the Fleet Coordinator). */
+  hostId?: string;
 }
 
 export interface Refinement {
@@ -684,7 +694,7 @@ export interface Schedule {
   createdAt: number;
   updatedAt: number;
   /** The agent that created it via its `coocoo_schedule_save` tool. */
-  addedBy?: { id: string; title: string };
+  addedBy?: AgentRef;
 }
 
 /** A project's coordinator (`coordinators.*`). The record stays when it is switched off
@@ -922,7 +932,7 @@ export interface SecretInfo {
   name: string;
   files: SecretFile[];
   /** The agent that asked for it via coocoo_secret_request; absent = added by the user. */
-  addedBy?: { id: string; title: string };
+  addedBy?: AgentRef;
   createdAt: number;
   updatedAt: number;
 }

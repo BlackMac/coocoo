@@ -231,7 +231,7 @@ impl Agents {
             return Err(ApiError::conflict(format!("agent “{}” is archived", summary.title)));
         }
         self.may_schedule_for(agent_id)?;
-        Ok(AgentRef { id: summary.id, title: summary.title })
+        Ok(AgentRef { id: summary.id, title: summary.title, host_id: None })
     }
 
     /// A scheduled prompt reads like one of the user's, so no other agent may set one up (or
@@ -264,10 +264,7 @@ impl Agents {
         if target.is_none() && p.worktree && project.git.is_none() {
             return Err(ApiError::invalid(format!("“{}” is not a git repository, so runs cannot get their own worktree", project.name)));
         }
-        let added_by = p.by_agent_id.filter(non_empty).map(|id| self.get(&id)).transpose()?.map(|a| {
-            let s = a.summary();
-            AgentRef { id: s.id, title: s.title }
-        });
+        let added_by = self.author(&p.project_id, p.by_agent_id)?;
         // Every run of a recurring schedule is a task of its own.
         let fresh_context = target.is_some() && p.fresh_context.unwrap_or(cron.is_some());
         let mut schedule = Schedule {

@@ -369,7 +369,7 @@
                     <StartCard {host} {projectId} {card} {agent} primary offerRefine />
                   {/if}
                 </div>
-                {#if !open && (card.agentId || card.source || card.commit || card.note || card.startUrl || card.doneUrl || card.refinement || card.refining || card.images?.length || card.addedBy || card.pullRequest || card.gitError)}
+                {#if !open && (card.agentId || card.source || card.commit || card.note || card.startUrl || card.doneUrl || card.refinement || card.refining || card.images?.length || card.addedBy || card.lastChange || card.pullRequest || card.gitError)}
                   <div class="sub faint">
                     {#if card.refining || card.refinement}
                       <span class="refb" class:on={card.refining} title={card.refining ? 'An agent is refining it' : 'Has a refinement; open the card to read it'}>
@@ -382,7 +382,8 @@
                     {#if card.pullRequest}{@render prBadge(card.pullRequest)}{/if}
                     {#if card.gitError}{@render gitError(card)}{/if}
                     {#if card.startUrl || card.doneUrl}<span class="hooks" class:err={!!card.hookError} title={card.hookError ?? 'Webhooks on start/done'}><Webhook size={11} /></span>{/if}
-                    {#if card.note}<span class="ellipsis">{card.note}</span>{:else if card.source}<span class="ellipsis">{sourceName(card.source)}</span>{:else if card.addedBy && !card.agentId}<span class="by">by {@render agentLink(card.addedBy.id, card.addedBy.title)}</span>{/if}
+                    {#if card.note}<span class="ellipsis">{card.note}</span>{:else if card.source}<span class="ellipsis">{sourceName(card.source)}</span>{:else if card.addedBy && !card.agentId}<span class="by">by {@render agentLink(card.addedBy.id, card.addedBy.title, card.addedBy.hostId)}</span>{/if}
+                    {#if card.lastChange}{@render lastChange(card.lastChange)}{/if}
                   </div>
                 {/if}
                 {#if !open && card.hookError}<div class="herr">{card.hookError}</div>{/if}
@@ -413,7 +414,7 @@
                         {#if card.gitError}{@render gitError(card)}{/if}
                       </div>
                     {/if}
-                    <div class="faint meta">Added {ago(card.createdAt, now.value)} ago{card.source ? ` from ${sourceName(card.source) ?? 'a removed source'}` : ''}{#if card.addedBy}&nbsp;by {@render agentLink(card.addedBy.id, card.addedBy.title)}{/if}{saving && progress ? ` · ${progress}` : ''}</div>
+                    <div class="faint meta">Added {ago(card.createdAt, now.value)} ago{card.source ? ` from ${sourceName(card.source) ?? 'a removed source'}` : ''}{#if card.addedBy}&nbsp;by {@render agentLink(card.addedBy.id, card.addedBy.title, card.addedBy.hostId)}{/if}{#if card.lastChange}&nbsp;· {@render lastChange(card.lastChange)}{/if}{saving && progress ? ` · ${progress}` : ''}</div>
                     <div class="acts">
                       <button class="btn primary sm" disabled={saving} onclick={() => save(card)}>{#if saving}<span class="spinner"></span>{/if}Save</button>
                       {#if col.id === 'inbox' || col.id === 'todo'}
@@ -516,13 +517,21 @@
   <button class="retry" disabled={publishing[card.id]} onclick={() => publish(card)}>{publishing[card.id] ? 'Retrying…' : 'Retry'}</button>
 {/snippet}
 
+<!-- What the Fleet Coordinator of another project did to the card last. -->
+{#snippet lastChange(change: NonNullable<Card['lastChange']>)}
+  {@const age = ago(change.at, now.value)}
+  <span class="by" title={new Date(change.at).toLocaleString()}>{change.what} {age === 'now' ? 'just now' : `${age} ago`} by {@render agentLink(change.by.id, change.by.title, change.by.hostId)}</span>
+{/snippet}
+
 <!-- An agent whose last run failed stays red here after it hibernated (it keeps `error` until
      its next run), so a card in Doing shows that its work stopped. -->
-{#snippet agentLink(id: string, title?: string)}
-  {@const live = fleet.agents[key(host, id)]}
+{#snippet agentLink(id: string, title?: string, from: string = host)}
+  {@const live = fleet.agents[key(from, id)]}
   {#if live}
     {@const failed = live.status === 'error' || (live.status === 'hibernated' && !!live.error)}
-    <a class="agent" href={href({ name: 'agent', host, id: live.id })} title={failed && live.error ? `Open agent · stopped with an error: ${live.error}` : 'Open agent'}><StatusDot state={failed ? 'error' : agentState(live)} size={6} />{live.title}</a>
+    <a class="agent" href={href({ name: 'agent', host: from, id: live.id })} title={failed && live.error ? `Open agent · stopped with an error: ${live.error}` : 'Open agent'}><StatusDot state={failed ? 'error' : agentState(live)} size={6} />{live.fleet ? 'Fleet Coordinator' : live.title}</a>
+  {:else if from !== host}
+    <span class="agent gone" title="An agent on another host">{title}</span>
   {:else}
     <span class="agent gone" title="Agent deleted">{title ?? 'Deleted agent'}</span>
   {/if}

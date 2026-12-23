@@ -1019,7 +1019,7 @@ End your turn now with a one-line note; Coocoo restarts your session and tells y
             name: waiter.name.clone(),
             value: Some(value),
             file: waiter.file.clone().map(|f| (PathBuf::from(&summary.cwd), f)),
-            by: Some(AgentRef { id: summary.id.clone(), title: summary.title.clone() }),
+            by: Some(AgentRef { id: summary.id.clone(), title: summary.title.clone(), host_id: None }),
         };
         let me = self.clone();
         let saved = match tokio::task::spawn_blocking(move || me.save_secret(spec)).await.map_err(ApiError::internal) {

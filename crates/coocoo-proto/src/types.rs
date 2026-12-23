@@ -1084,6 +1084,9 @@ pub struct Card {
     /// The agent that put the card on the board (`kanban_add`), e.g. a suggestion in the inbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_by: Option<AgentRef>,
+    /// What the Fleet Coordinator changed here last, from outside the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_change: Option<CardChange>,
     /// Context images from the user (`boards.cardImage`); the agent gets their paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Attachment>,
@@ -1104,12 +1107,25 @@ pub struct Card {
     pub git_error: Option<String>,
 }
 
+/// A change of a card by the Fleet Coordinator of another project.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardChange {
+    pub by: AgentRef,
+    /// E.g. `text changed, moved from inbox to todo`.
+    pub what: String,
+    pub at: i64,
+}
+
 /// An agent as remembered on a card: its title at the time, for when it has been deleted since.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRef {
     pub id: String,
     pub title: String,
+    /// Its host, when that is a linked one (the Fleet Coordinator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

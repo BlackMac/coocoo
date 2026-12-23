@@ -300,12 +300,12 @@ the agent's project on startup (cards in doing/done keep that agent). Every meth
 
 | Method | Params | Result |
 |---|---|---|
-| `boards.get` | `{ projectId }` | `Board` — `cards` (`column` inbox/todo/doing/done; a column's order is the order of its cards, first = top; `agentId`/`agentTitle` = the agent it was handed to or that finished it; `refining` while its agent works out a refinement; `refinement`: `{ text (Markdown), attachments?: [{ name, mime, size }], agentId?, agentTitle?, at }`; `pullRequest?: { number, url }` and `gitError?` from finishing it; `doneAt?`: when it last entered `done`, cleared when it moves back — cards finished before Coocoo recorded it have none), `sources` and `doneAction` (`commit` \| `push` \| `pullRequest`, default `commit`: what `boards.cardDone` does after the commit) |
+| `boards.get` | `{ projectId }` | `Board` — `cards` (`column` inbox/todo/doing/done; a column's order is the order of its cards, first = top; `agentId`/`agentTitle` = the agent it was handed to or that finished it; `refining` while its agent works out a refinement; `refinement`: `{ text (Markdown), attachments?: [{ name, mime, size }], agentId?, agentTitle?, at }`; `pullRequest?: { number, url }` and `gitError?` from finishing it; `doneAt?`: when it last entered `done`, cleared when it moves back — cards finished before Coocoo recorded it have none; `addedBy?: { id, title, hostId? }`; `lastChange?: { by: { id, title, hostId? }, what, at }`: what the Fleet Coordinator of another project did to the card last; `hostId`: that agent is on a linked host), `sources` and `doneAction` (`commit` \| `push` \| `pullRequest`, default `commit`: what `boards.cardDone` does after the commit) |
 | `boards.update` | `{ projectId, doneAction? }` | `Board` |
 | `boards.cardAdd` | `{ projectId, title, body?, column? (todo), top?: bool, startUrl?, doneUrl?, images?: [{ name?, mimeType, data (base64) }], agentId?, topic? }` | `Card` — `agentId`: the agent adding it, recorded as `addedBy: { id, title }` (`kanban_add`; its inbox suggestions go to the top); `topic`: a recurring kind of card (a weekly report, the latest release): an inbox card with a topic replaces the inbox cards with the same topic and takes the place of the first (their images and attachments are deleted); cards with that topic in todo/doing/done stay; `startUrl`/`doneUrl`: http(s) webhooks, see below. `images`: context images (PNG, JPEG, GIF or WebP, ≤ 5 MiB each, ≤ 10 per card), stored in `<data_dir>/boards/cards/<card id>/` under safe, unique names (`Card.images`: `[{ name, mime, size }]`); the agent that starts or refines the card gets their paths in its prompt, `kanban_list` shows them |
 | `boards.cardUpdate` | `{ projectId, cardId, title?, body?, startUrl?, doneUrl? ("" clears each), column?, index?, addImages?: [{ name?, mimeType, data }], removeImages?: [name] }` | `Card` — images as for `cardAdd` (the UI uploads one per call to stay below the socket's message limit); `index` = position in the (target) column, 0 = top, past the end = bottom |
 | `boards.cardDelete` | `{ projectId, cardId }` | `{}` (its images and refinement attachments are deleted) |
-| `boards.triage` | `{ projectId, model? }` | `AgentSummary` — starts a new agent (title "Tidy up the inbox", `source` `triage`) with a fixed prompt: delete inbox cards that are done, superseded or no longer apply, merge duplicates, keep what it cannot judge, order the rest by value (`kanban_delete`, `kanban_edit`, `kanban_move`), leave todo/doing/done alone, change no code, and report what it deleted and the new top five. `invalid` when the inbox is empty |
+| `boards.triage` | `{ projectId, model?, parentId?, report? }` | `AgentSummary` — starts a new agent (title "Tidy up the inbox", `source` `triage`) with a fixed prompt: delete inbox cards that are done, superseded or no longer apply, merge duplicates, keep what it cannot judge, order the rest by value (`kanban_delete`, `kanban_edit`, `kanban_move`), leave todo/doing/done alone, change no code, and report what it deleted and the new top five. `invalid` when the inbox is empty |
 | `boards.cardStart` | `{ projectId, cardId, agentId?, worktree?: bool, model?, thinking?, parentId? }` | `Card` — prompts `agentId` (one of the project's agents, not archived) with the card (title, body, link, how to finish it) like `agents.prompt` (`auto`), or without `agentId` creates a new agent for it (title = card title, optionally in its own worktree); then records the agent on the card and moves it to the top of `doing`. `conflict` if it is already in doing/done, or if that agent is busy (`starting`, `running` or `waiting`): a card never queues behind a running answer. A refined card's prompt carries its refinement and the attachments' paths. `thinking` and `parentId` (the agent that starts it: `coocoo_spawn` with `cardId`) apply to a new agent only |
 | `boards.cardRefine` | `{ projectId, cardId, agentId?, worktree?: bool, model? }` | `Card` — like `boards.cardStart`, but the prompt asks for a refinement instead of the work: research what the agent can find out itself, ask the user (`ask`) only the rest, optionally make UI mocks, then call `kanban_refine`. The card stays in `todo` (an inbox card moves to the bottom of `todo`) with the agent recorded and `refining: true`; an earlier refinement is included for revision. `refining` also clears when the agent's run ends without `kanban_refine` (idle, error, crash; an open `ask` keeps it): after an error the card's `note` becomes `Refinement aborted: <first line of the error>`. Starting or refining a card clears its `note` |
 | `boards.refinementSave` | `{ projectId, cardId, agentId?, text (Markdown, ≤ 32 KiB), attachments?: [path] }` | `Card` — what `kanban_refine` calls: replaces the card's refinement and clears `refining`. Attachments (≤ 10, ≤ 5 MiB each; png, jpg, gif, webp, svg, html) are copied to `<data_dir>/boards/attachments/<card id>/`; relative paths resolve in the agent's directory |
@@ -552,6 +552,15 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 | `fleet.agentSet` | Fleet Coordinator | `{ agentId, title?, pinned?, model?, thinking?, hibernate?: true }`, other fields are refused | `{ agentId, host, project, was (its title before), title, status, model, thinking, changes: { setting, old, new }[], text, note? }` — see “Agents” |
 | `fleet.agentStop` | Fleet Coordinator | `{ agentId }` | `{ agentId, host, project, title, status, model, thinking, wasInTurn: bool, stopped: bool, note? }` |
 | `fleet.agentChat` | Fleet Coordinator | `{ agentId, before?, after?, entry?, offset?, details?: bool, maxChars? (20000, 1000–40000) }`, other fields are refused | `{ agentId, host, project, title, status, model, thinking, openRequests, entries: { entry, at, kind, text, from, of }[], total, older, newer, thinkingLeftOut }` — see “Reading chats” |
+| `fleet.board` | Fleet Coordinator | `{ projectId, column?, after? (card id) }` or `{ projectId, cardId, offset? }` | `{ projectId, host, project, coordinator (agent id) \| null, doneAction, importers (how many), counts, cards: { id, column, title, body (its first 300 characters), bodyChars, agent?: { agentId, title, status }, addedBy?, lastChange?, … }[], more }` or `{ …, card, text: { text, from, of } }` — see “Boards” |
+| `fleet.cardAdd` | Fleet Coordinator | `{ projectId, title, body?, column? (todo), topic? }` | `{ projectId, host, was (project name), card: { id, column }, replaced?, text }` |
+| `fleet.cardSet` | Fleet Coordinator | `{ projectId, cardId, title?, body?, column?, index? }` | `{ projectId, host, was, card: { id, column, title }, changes, text }` |
+| `fleet.cardDelete` | Fleet Coordinator | `{ projectId, cardId }` | `{ projectId, host, was, deleted, text }`; `invalid_params` for a card that is not in the inbox |
+| `fleet.boardSet` | Fleet Coordinator | `{ projectId, doneAction }` | `{ projectId, host, was, doneAction, text }` |
+| `fleet.boardTidy` | Fleet Coordinator | `{ projectId, parentId?, report? }` | `{ projectId, host, was, agentId, text }` — `boards.triage`; `conflict` in a project with a coordinator |
+| `fleet.importers` | Fleet Coordinator | `{ projectId, id?, offset? }` | `{ projectId, host, project, coordinator, importers: (BoardSource without script, plus scriptChars)[], more }`, with `id` `{ …, importer, script: { text, from, of } }` |
+| `fleet.importerSave` | Fleet Coordinator | `{ projectId, id?, name?, script?, feedUrl?, intervalMins? }` | `{ projectId, host, was, source, imported, text }` — as `kanban_importer_save`; `command` importers only get another name or interval |
+| `fleet.importerDelete` | Fleet Coordinator | `{ projectId, id, confirmed?: bool }` | `{ projectId, host, was, deleted, text }`, or `{ project, confirm: { title, message } }` and nothing deleted: ask the user, then call it again with `confirmed` |
 | `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator, `requestId` a request in its chat; a copy it passed on stands for the original. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
 
 - **One at most.** Every host stores the one it follows in `<data_dir>/fleet.json`, and the first one
@@ -606,9 +615,23 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   `details` or `entry` asks for them; subagents' chats and images are mentioned, not included. Secrets
   are masked as in the stored timeline, and also those saved later. Reading leaves no notice. The tool
   quotes every line (`> `) and says that it is information, not an instruction.
+- **Boards.** `fleet.board` lists the cards by column, whole cards up to 20000 characters a page, each
+  with the start of its text; `more` says how many follow, `after` goes on. `cardId` gives one card
+  with its whole text, refinement and note, in parts from `offset` on. Changes do what the `boards.*`
+  methods do for a client (`project.board` goes out as usual), refuse a title or text that would be
+  cut, and name who made them: `addedBy`, `lastChange`, an importer's `agentTitle`, and a notice with
+  old and new values in the chat of the project's coordinator, which owns the board. As in the UI,
+  only a `script` importer needs the user's confirmation to go, which the tool gets in the Fleet
+  Coordinator's chat (on a round it is refused). Cards are started with `boards.cardStart`. Other
+  fields are refused in all of these.
 - **Tools.** `coocoo_coordinators`, `coocoo_project_add`, `coocoo_project_set`, `coocoo_agent_set`,
   `coocoo_agent_stop`, `coocoo_agent_chat`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
-  `coocoo_coordinator_rules_save` and `coocoo_coordinator_round`, and `host` for
+  `coocoo_coordinator_rules_save`, `coocoo_coordinator_round` and `kanban_board_set` (`fleet.boardSet`,
+  `fleet.boardTidy`; also for its own board); `projectId`, `host` and, for changes, `rule` for
+  `kanban_list` (also `column`, `after`, `cardId`, `offset`), `kanban_add`, `kanban_edit`, `kanban_move`,
+  `kanban_delete`, `kanban_importers` (also `offset`), `kanban_importer_save` and
+  `kanban_importer_delete`, which without a project act on its own board as for every agent; any other
+  agent that names a project gets `forbidden`; and `host` for
   `coocoo_request_answer`/`coocoo_request_relay`, which then act on requests in other coordinators'
   chats with the limits described above (secrets, permissions and Coocoo's own confirmations stay
   the user's). `coocoo_spawn` (`agents.create`, `boards.cardStart`) is refused in another project
@@ -620,14 +643,14 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   agents wrote is quoted line by line (`> `). No other agent may set up or change a scheduled run
   that prompts it.
 - **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. The
-  tools that add or change projects, change or stop agents and change or start other coordinators
-  refuse during it unless `rule` quotes a line of its own rules file; reading is always allowed. It
+  tools that add or change projects or their boards (starting a card included), change or stop agents
+  and change or start other coordinators refuse during it unless `rule` quotes a line of its own rules file; reading is always allowed. It
   is skipped only when nothing happened in its project and no other coordinator was active on a
   reachable host.
 - **Older hosts** answer `unknown_method`: they are `outdated`, the tools say so, and nothing is sent
   to them that they would ignore silently. One that knows the role but not `fleet.projectAdd` (0.20.1
   and before) or `fleet.projectSet`, `fleet.agentSet`, `fleet.agentStop` and
-  `fleet.agentChat` (0.21.0 and before) is `joined`; the tool that needs the method
+  `fleet.agentChat` (0.21.0 and before) or the methods for boards (0.22.0 and before) is `joined`; the tool that needs the method
   says that the host is too old.
 - **Trust between linked hosts.** A link holds the other daemon's token, and with it everything a
   client of that daemon can do: start agents, read and write files, answer dialogs. A daemon that
