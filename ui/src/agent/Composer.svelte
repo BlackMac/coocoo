@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { fleet, key, type Outgoing } from '../lib/fleet.svelte';
   import { ui, type Draft } from '../lib/ui.svelte';
   import { track } from '../lib/track';
@@ -301,12 +301,15 @@
     }
   }
 
-  async function setThinking(level: string) {
+  async function setThinking(select: HTMLSelectElement) {
     try {
-      fleet.agents[k] = await fleet.call('agents.setThinking', { id: a.id, level }, a.hostId);
+      fleet.agents[k] = await fleet.call('agents.setThinking', { id: a.id, level: select.value }, a.hostId);
     } catch (err) {
       ui.error('Could not change thinking level', err);
     }
+    // The model may lack the chosen level: when the old one stays, nothing re-renders the select.
+    await tick();
+    select.value = a.thinking ?? '';
   }
 
   // Esc outside the composer aborts only when nothing else has focus (no button, field, menu,
@@ -442,9 +445,10 @@
         }}
       />
       <ModelPicker bind:this={picker} {models} value={a.model ?? ''} onselect={setModel} onopen={() => refreshModels()} loading={!models.length} error={modelsError} />
-      <select class="mini think" value={a.thinking ?? ''} onchange={(e) => setThinking(e.currentTarget.value)} title="Thinking level" aria-label="Thinking level">
+      <select class="mini think" value={a.thinking ?? ''} onchange={(e) => setThinking(e.currentTarget)} title="Thinking level" aria-label="Thinking level">
         {#if !a.thinking}<option value="">Thinking: default</option>{/if}
         {#each THINKING as t (t)}<option value={t}>Thinking: {t}</option>{/each}
+        {#if a.thinking && !THINKING.includes(a.thinking)}<option value={a.thinking}>Thinking: {a.thinking}</option>{/if}
       </select>
       <UsageMeter host={a.hostId} model={a.model} {running} />
       <span class="grow"></span>

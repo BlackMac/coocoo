@@ -149,6 +149,7 @@
         <select class="select" bind:value={thinking}>
           <option value="">Default</option>
           {#each THINKING as t (t)}<option value={t}>{t}</option>{/each}
+          {#if seed.thinking && !THINKING.includes(seed.thinking)}<option value={seed.thinking}>{seed.thinking}</option>{/if}
         </select>
       </label>
     </div>
