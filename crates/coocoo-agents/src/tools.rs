@@ -541,8 +541,12 @@ impl ToolEnv {
         let request_id = required(&args, "requestId")?;
         let response = args.get("response").cloned().ok_or_else(|| err("`response` is required"))?;
         if let Some(host) = self.fleet_target(&agents, &args, &target)? {
-            let answer = json!({ "agentId": target, "requestId": request_id, "response": response });
-            let result = self.fleet_call(host.clone(), "fleet.answer", answer)?;
+            let mut answer = json!({ "agentId": target, "requestId": request_id, "response": response });
+            if self.allowed_now(&args).is_err() {
+                // Only there it is known whether a coordinator asks.
+                answer["unruled"] = json!(true);
+            }
+            let result = self.request_call(host.clone(), "fleet.answer", answer)?;
             if host.is_some() {
                 self.tell(&format!("Answered a request in the chat of agent {target} for the user. {}", result["text"].as_str().unwrap_or_default()));
             }
@@ -558,7 +562,7 @@ impl ToolEnv {
         let request_id = required(&args, "requestId")?;
         if let Some(host) = self.fleet_target(&agents, &args, &target)? {
             let note = str_arg(&args, "note");
-            let result = self.fleet_call(host.clone(), "fleet.relay", json!({ "agentId": target, "requestId": request_id, "note": note }))?;
+            let result = self.request_call(host.clone(), "fleet.relay", json!({ "agentId": target, "requestId": request_id, "note": note }))?;
             return match host {
                 Some(host) => agents.adopt_request(&self.agent_id, &host, result, note).map_err(|e| Box::new(e) as HostToolError),
                 None => Ok(result["text"].as_str().unwrap_or("Passed on.").to_owned()),
@@ -570,7 +574,7 @@ impl ToolEnv {
 
     // ─── the Fleet Coordinator ────────────────────────────────────────────────────────────
 
-    /// Whether a request tool acts on another coordinator's chat, through `fleet.*`: `Some(host)`
+    /// Whether a request tool acts outside its own project, through `fleet.*`: `Some(host)`
     /// (`Some(None)`: on this host); `None`: on an agent this one manages itself.
     #[allow(clippy::option_option)]
     fn fleet_target(&self, agents: &Agents, args: &Map<String, Value>, target: &str) -> Result<Option<Option<String>>, HostToolError> {
@@ -583,6 +587,21 @@ impl ToolEnv {
 
     fn fleet_call(&self, host: Option<String>, method: &str, params: Value) -> Result<Value, HostToolError> {
         self.call(host.clone(), method, params).map_err(|e| explained(e, method, host.as_deref()))
+    }
+
+    /// `fleet.answer` or `fleet.relay`: an older host refuses agents that are no coordinators, also
+    /// where none is.
+    fn request_call(&self, host: Option<String>, method: &str, params: Value) -> Result<Value, HostToolError> {
+        self.fleet_call(host.clone(), method, params).map_err(|e| {
+            let refused = e.downcast_ref::<ApiError>().is_some_and(|e| e.code == "forbidden");
+            let Some(name) = host.clone().filter(|_| refused) else { return e };
+            match self.fleet_call(host, "fleet.coordinators", json!({})) {
+                Ok(overview) if overview.get("requestsOfAgents").is_none() => Box::new(ApiError::unavailable(format!(
+                    "host {name} runs an older Coocoo, where only requests in coordinators' chats can be answered or passed on; nothing was done. Update it there, or let the user answer in that agent's chat"
+                ))),
+                _ => e,
+            }
+        })
     }
 
     /// Another project than its own (`projectId`, on `host`) that a board or schedule tool is to
@@ -629,7 +648,7 @@ impl ToolEnv {
             let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
             let title = ask["title"].as_str().unwrap_or("Delete it?").to_owned();
             if agents.on_round(&self.agent_id) {
-                return Ok(HostToolOutput::Text(format!("Not deleted: “{title}” is the user's decision. Nobody is there during a round; put it into your report.")));
+                return Ok(HostToolOutput::Text(format!("Not deleted: that is the user's decision ({title}). Nobody is there during a round; put it into your report.")));
             }
             let message = format!("Project {}. {}", self.place(at.host.as_deref(), &result["project"]), ask["message"].as_str().unwrap_or_default());
             let ask = Confirmation { title, message, yes: "Delete", danger: true };
@@ -668,7 +687,12 @@ impl ToolEnv {
                 entry["missing"] = json!("offline");
             } else {
                 match self.fleet_call((id != local).then(|| id.to_owned()), "fleet.coordinators", query.clone()) {
-                    Ok(overview) => entry["projects"] = overview["projects"].clone(),
+                    Ok(overview) => {
+                        entry["projects"] = overview["projects"].clone();
+                        if overview.get("requestsOfAgents").is_none() {
+                            entry["note"] = json!("runs an older Coocoo: open requests of agents in projects without a coordinator are not listed here, and it does not know the tools for other projects' boards and schedules");
+                        }
+                    }
                     // On its own host a refusal is the answer (not the Fleet Coordinator).
                     Err(e) if id == local => return Err(e),
                     Err(e) => entry["missing"] = json!(e.downcast_ref::<ApiError>().map_or_else(|| e.to_string(), |e| e.message.clone())),
@@ -1074,7 +1098,8 @@ impl ToolEnv {
 
     fn kanban_move(&self, args: Map<String, Value>) -> ToolResult {
         if let Some(at) = self.change_elsewhere(&args)? {
-            (required(&args, "cardId")?, required(&args, "column")?);
+            required(&args, "cardId")?;
+            required(&args, "column")?;
             return Ok(text(&self.set_elsewhere(&at, "Board", "fleet.cardSet", &args, &["cardId", "column", "index"])?));
         }
         let mut params = json!({ "projectId": self.project_id()?, "cardId": required(&args, "cardId")?, "column": required(&args, "column")? });
@@ -2133,16 +2158,16 @@ Without a column the card goes to the bottom of todo: use that only for work the
     // Whose requests the request tools reach.
     let (askers, agent_prop) = if fleet {
         (
-            "an agent of your project, or one that waits in the chat of another project's coordinator (`requests` in coocoo_coordinators; `agentId` is then that coordinator, `host` its host)",
+            "an agent of your project, or one that waits in the chat of another project's coordinator or is asked by an agent of a project without one (`requests` in coocoo_coordinators, `host` its host)",
             json!({ "agentId": { "type": "string", "description": "In whose chat it waits." }, "host": { "type": "string", "description": HOST_PROP } }),
         )
     } else {
         ("", json!({ "agentId": { "type": "string", "description": "The agent that asks." } }))
     };
-    let request_schema = |extra: Value, required: &[&str]| {
+    let request_schema = |extra: Value, fleet_only: Value, required: &[&str]| {
         let mut properties = schema(agent_prop.clone());
         properties.extend(schema(extra));
-        json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+        with(json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false }), fleet_only)
     };
     // Whose agents these tools reach, as the descriptions say it.
     let theirs = match manages {
@@ -2182,6 +2207,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
                         "requestId": { "type": "string", "description": "`requestId` of the open request." },
                         "response": { "type": "object", "description": "The answer, as the request's `answerWith` says." }
                     }),
+                    json!({ "rule": rule_prop }),
                     &["agentId", "requestId", "response"],
                 ),
                 |env, args, _| env.request_answer(args),
@@ -2195,6 +2221,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
                         "requestId": { "type": "string", "description": "`requestId` of the open request." },
                         "note": { "type": "string", "description": "Short context or your recommendation, shown with the dialog." }
                     }),
+                    json!({}),
                     &["agentId", "requestId"],
                 ),
                 |env, args, _| env.request_relay(args),
@@ -2233,7 +2260,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
             tool(
                 "coocoo_coordinators",
                 "Coordinators",
-                "As the Fleet Coordinator: list the projects of every host with their coordinators: agentId (for coocoo_send), whether it is on, status, model, thinking level, round time and timezone, last and next round, limit of agents, length of the rules, and the open requests in its chat (its own and, with `passedOnFrom`, those of its agents). `coordinator: null` means the project has none. Hosts that cannot be asked have `missing` with the reason.",
+                "As the Fleet Coordinator: list the projects of every host with their coordinators: agentId (for coocoo_send), whether it is on, status, model, thinking level, round time and timezone, last and next round, limit of agents, length of the rules, and the open requests in its chat (its own and, with `passedOnFrom`, those of its agents). `coordinator: null` means the project has none; `requests` beside it are those of the agents there. Hosts that cannot be asked have `missing` with the reason.",
                 json!({
                     "type": "object",
                     "properties": {

@@ -105,7 +105,7 @@ pub(crate) struct Report {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
     /// The owner cannot act on what a [`Outcome::Waiting`] report asks: on a linked host only the
-    /// Fleet Coordinator can, and only in coordinators' chats.
+    /// Fleet Coordinator can, and only in coordinators' chats and where no coordinator is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub foreign: bool,
 }
@@ -352,7 +352,7 @@ impl Agents {
             foreign: false,
         };
         if remote {
-            let foreign = self.coordinator_of(&agent.id).is_none();
+            let foreign = !self.fleet_may_act(&agent.summary());
             self.mail_report(&agent.id, &Report { text: Some(waiting_text(lead.as_deref(), request, !foreign)), foreign, ..report.clone() });
         }
         for owner in owners {

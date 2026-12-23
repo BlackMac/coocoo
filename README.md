@@ -355,7 +355,8 @@ this. It stays that project's coordinator, comes first in the sidebar's *Coordin
   answer names the next run with its time zone, the chat of the project's coordinator shows what
   changed, and you confirm a deletion, as in the app.
 - **Questions.** It answers questions waiting in the other coordinators' chats or passes them on to
-  you in its own chat, also ones that come from their agents. The first answer counts everywhere.
+  you in its own chat, also ones that come from their agents. In a project without a coordinator it does
+  so for every agent there; where one is, that one comes first. The first answer counts everywhere.
   Secrets, permissions and Coocoo's own confirmations stay yours, and a secret is kept only on the
   host of the agent that asked.
 - **What it leaves alone.** It starts no agents in projects that have a coordinator and cannot archive

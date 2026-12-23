@@ -464,7 +464,7 @@ and does not fail `projects.add`.
   Before handing out, the tool makes such a fetch: `unknown_method` means a daemon without this, and
   the tool result says to `coocoo_wait`.
   A dialog reported from a linked host can be answered or passed on only by the Fleet Coordinator,
-  in a coordinator's chat (see `fleet`); for any other the report says that the user answers it there.
+  in a coordinator's chat or in a project without one (see `fleet`); for any other the report says that the user answers it there.
 - **Requests of the agents it manages.** The same agents (the coordinator: any agent of its
   project on its host; an assistant: the agents it started) can have their open requests
   answered or passed on, never the managing agent's own:
@@ -542,7 +542,7 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 | `fleet.join` / `fleet.leave` | linked daemon | `{ role }` / – | `FleetState` afterwards |
 | `fleet.mail` | linked daemon | `{ ack? }` | see “Reports from linked hosts” |
 | `fleet.respond` / `fleet.provide` | linked daemon | `{ agentId, requestId, response }` / `{ agentId, requestId, value }` | `{}` — the user's answer to a request that was passed on to an agent of that host; only for such requests |
-| `fleet.coordinators` | Fleet Coordinator | `{ reports? }` | `{ projects: { projectId, project, path, note?, coordinator \| null }[] }` — with settings, state, rounds, rules length, open `requests` (its own, and copies it passed on with `passedOnFrom`), the project's `devUrls` if it has any, and on demand the latest `coordinator-report` card |
+| `fleet.coordinators` | Fleet Coordinator | `{ reports? }` | `{ projects: { projectId, project, path, note?, coordinator \| null }[] }` — with settings, state, rounds, rules length, open `requests` (its own, and copies it passed on with `passedOnFrom`), the project's `devUrls` if it has any, and on demand the latest `coordinator-report` card; `requests` of a project without a coordinator that is on: those of its agents, with `agentId` and `agent` (title). `requestsOfAgents: true` beside `projects`: this daemon knows those |
 | `fleet.configure` | Fleet Coordinator | as `coordinators.set` | `{ project, agentId, changes: { setting, old, new }[], text }`; `invalid_params` for a model the host does not have |
 | `fleet.rules` | Fleet Coordinator | `{ projectId }` | as `coordinators.rules`, plus `revision` |
 | `fleet.rulesSave` | Fleet Coordinator | `{ projectId, revision, text }` | `{ project, revision, text (changed lines) }`; `conflict`, nothing written, when the file is no longer the one with `revision` |
@@ -565,7 +565,7 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 | `fleet.scheduleSave` | Fleet Coordinator | `{ projectId, id?, name?, prompt?, cron?, at? (ISO 8601), timezone?, agentId?, freshContext?, worktree?, model?, enabled? }` | `{ projectId, host, was, schedule, text }` — see “Schedules” |
 | `fleet.scheduleRun` | Fleet Coordinator | `{ projectId, id }` | `{ projectId, host, was, schedule, text }` — as `schedules.run` |
 | `fleet.scheduleDelete` | Fleet Coordinator | `{ projectId, id, confirmed?: bool }` | as `fleet.importerDelete`; the confirmation is always needed |
-| `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator, `requestId` a request in its chat; a copy it passed on stands for the original. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
+| `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response, unruled?: bool }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator or an agent of a project without one, `requestId` a request in its chat; a copy it passed on stands for the original. `forbidden` for an agent whose project has a coordinator, with that one's id, and with `unruled` (on its round, no rule) for every agent that is no coordinator. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
 
 - **One at most.** Every host stores the one it follows in `<data_dir>/fleet.json`, and the first one
   stays until the user takes the role away. Its daemon tells the linked hosts (`fleet.join`) when it
@@ -644,8 +644,8 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   `kanban_importer_delete`, and for `coocoo_schedules` (also `id`, `offset`), `coocoo_schedule_save`
   (also `runNow`) and `coocoo_schedule_delete`, which without a project act on its own as for every agent; any other
   agent that names a project gets `forbidden`; and `host` for
-  `coocoo_request_answer`/`coocoo_request_relay`, which then act on requests in other coordinators'
-  chats with the limits described above (secrets, permissions and Coocoo's own confirmations stay
+  `coocoo_request_answer` (also `rule`)/`coocoo_request_relay`, which then act on requests in other
+  coordinators' chats and of agents in projects without a coordinator with the limits described above (secrets, permissions and Coocoo's own confirmations stay
   the user's). `coocoo_spawn` (`agents.create`, `boards.cardStart`) is refused in another project
   that has a coordinator, with that one's id. Changes are noted in both chats with old and new values. Archiving and deleting stay
   limited to its own project.
@@ -654,15 +654,18 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   that only claims to be one is marked as not verified. In reports to the Fleet Coordinator what
   agents wrote is quoted line by line (`> `). No other agent may set up or change a scheduled run
   that prompts it.
-- **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. The
-  tools that add or change projects, their boards (starting a card included) or schedules, change or stop agents
-  and change or start other coordinators refuse during it unless `rule` quotes a line of its own rules file; reading is always allowed. It
+- **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. Adding
+  or changing projects, their boards (starting a card included) or schedules, changing or stopping agents,
+  changing or starting other coordinators, and answers to agents in projects without a coordinator, are
+  refused during it unless `rule` quotes a line of its own rules file; reading and passing requests on
+  are always allowed. It
   is skipped only when nothing happened in its project and no other coordinator was active on a
   reachable host.
 - **Older hosts** answer `unknown_method`: they are `outdated`, the tools say so, and nothing is sent
   to them that they would ignore silently. One that knows the role but not `fleet.projectAdd` (0.20.1
   and before) or `fleet.projectSet`, `fleet.agentSet`, `fleet.agentStop` and
-  `fleet.agentChat` (0.21.0 and before) or the methods for boards and schedules (0.22.0 and before) is `joined`; the tool that needs the method
+  `fleet.agentChat` (0.21.0 and before) or the methods for boards and schedules (0.22.0 and before) is `joined`; `requestsOfAgents` is missing there, by which the tools
+  tell that it lists and answers no requests of agents in projects without a coordinator; the tool that needs the method
   says that the host is too old.
 - **Trust between linked hosts.** A link holds the other daemon's token, and with it everything a
   client of that daemon can do: start agents, read and write files, answer dialogs. A daemon that

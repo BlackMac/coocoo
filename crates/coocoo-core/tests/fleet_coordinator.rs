@@ -1697,6 +1697,110 @@ async fn requests_of_other_coordinators_are_answered_or_passed_on() {
     assert!(on_b.len() == 1 && on_b[0].parent().unwrap().ends_with("secrets"), "{on_b:?}");
 }
 
+/// Where no coordinator is, on this host and the other one, its agents' questions are the Fleet
+/// Coordinator's to answer or pass on; where one is, that one comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn questions_without_a_coordinator_reach_it() {
+    let mut f = Fleet::new("unled").await;
+    let x = f.x.clone();
+    let (here, chief) = f.ui.project(None, &f.home_a, "here").await;
+    let question = json!([{ "ask": { "title": "Deploy where?", "options": ["staging", "prod"] } }]);
+    let mut reports = 0;
+    for (host, id, chief) in [(None, here, chief), (Some(f.b_id.clone()), f.p.clone(), f.c.clone())] {
+        let h = host.as_deref();
+        let on = host.clone().unwrap_or_else(|| f.a.host_id.clone());
+        let w = f.ui.ok(h, "agents.create", json!({ "projectId": id, "title": "Lone" })).await["id"].as_str().unwrap().to_owned();
+        let step = |tool: &str, r: &Value, extra: Value| {
+            let mut args = json!({ "host": h, "agentId": w, "requestId": r["id"] });
+            args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!([{ "tool": tool, "args": args }])
+        };
+        let overview = json!([{ "tool": "coocoo_coordinators", "args": { "host": on } }]);
+        let project = |answer: String| {
+            let hosts = parsed(&answer);
+            assert!(hosts[0].get("note").is_none(), "{hosts}");
+            hosts[0]["projects"].as_array().unwrap().iter().find(|p| p["projectId"] == json!(id)).unwrap().clone()
+        };
+        let staging = json!({ "response": { "value": "staging" } });
+
+        // Its coordinator comes first, and is named.
+        f.ui.run(h, &w, question.clone()).await;
+        let r = f.ui.request_in(h, &w).await;
+        assert!(project(f.ui.result(None, &x, overview.clone()).await).get("requests").is_none());
+        for tool in ["coocoo_request_answer", "coocoo_request_relay"] {
+            let refused = f.ui.result(None, &x, step(tool, &r, staging.clone())).await;
+            assert!(refused.starts_with("ERROR") && refused.contains(&format!("comes first (agentId {chief}")), "{refused}");
+        }
+
+        // Without one: listed, and answered for the user in both chats.
+        f.ui.ok(h, "coordinators.set", json!({ "projectId": id, "enabled": false })).await;
+        let listed = project(f.ui.result(None, &x, overview.clone()).await);
+        let shown = &listed["requests"][0];
+        assert_eq!((&shown["requestId"], &shown["agentId"], &shown["agent"]), (&r["id"], &json!(w), &json!("Lone")), "{listed}");
+        assert_eq!(shown["options"], json!(["staging", "prod"]));
+        let wrong = f.ui.result(None, &x, step("coocoo_request_answer", &r, json!({ "response": { "value": "mars" } }))).await;
+        assert!(wrong.starts_with("ERROR") && wrong.contains("one of"), "{wrong}");
+        assert!(f.ui.result(None, &x, step("coocoo_request_answer", &r, staging.clone())).await.contains("for the user: staging"));
+        assert_eq!(f.ui.idle(h, &w).await, "answer: staging");
+        assert!(f.ui.chat(h, &w, "notice").await.join("\n").contains("Answered by the Fleet Coordinator (“hq”"));
+        let late = f.ui.result(None, &x, step("coocoo_request_answer", &r, staging.clone())).await;
+        assert!(late.starts_with("ERROR") && late.contains("answered or withdrawn"), "{late}");
+
+        // Passed on: the user answers in its chat, and it hears of that.
+        f.ui.run(h, &w, question.clone()).await;
+        let r = f.ui.request_in(h, &w).await;
+        assert!(f.ui.result(None, &x, step("coocoo_request_relay", &r, json!({ "note": "Staging, I think." }))).await.contains("Passed on"));
+        let mine = f.ui.request_in(None, &x).await;
+        assert_eq!((&mine["relay"]["agentId"], &mine["relay"]["note"]), (&json!(w), &json!("Staging, I think.")));
+        f.ui.ok(None, "agents.respond", json!({ "id": x, "requestId": mine["id"], "response": { "value": "prod" } })).await;
+        assert_eq!(f.ui.idle(h, &w).await, "answer: prod");
+        reports += 1;
+        assert!(f.ui.reports(&x, reports).await.pop().unwrap().contains("The user answered the request you passed on in your chat: prod"));
+
+        // A permission stays the user's.
+        f.ui.run(h, &w, json!([{ "ask": { "title": "Run rm?", "options": ["Allow", "Deny"], "approval": true } }])).await;
+        let r = f.ui.request_in(h, &w).await;
+        let refused = f.ui.result(None, &x, step("coocoo_request_answer", &r, json!({ "response": { "value": "Allow" } }))).await;
+        assert!(refused.contains("only the user grants it"), "{refused}");
+        f.ui.ok(h, "agents.respond", json!({ "id": w, "requestId": r["id"], "response": { "value": "Deny" } })).await;
+        f.ui.idle(h, &w).await;
+
+        // On its round: listed and passed on always, answered only by a rule of its own.
+        f.ui.ok(None, "coordinators.rulesSave", json!({ "projectId": f.hq, "text": "- deploys go to staging\n" })).await;
+        for (rule, allowed) in [(None, false), (Some("the user said so"), false), (Some("deploys go to staging"), true)] {
+            f.ui.run(h, &w, question.clone()).await;
+            let r = f.ui.request_in(h, &w).await;
+            let mut extra = staging.clone();
+            extra["rule"] = json!(rule);
+            let said = f.round(json!([overview[0], step("coocoo_request_answer", &r, extra)[0]])).await;
+            assert!(said.contains(r["id"].as_str().unwrap()), "{said}");
+            assert_eq!(said.contains("not on your daily round"), !allowed, "{said}");
+            if !allowed {
+                let said = f.round(step("coocoo_request_relay", &r, json!({}))).await;
+                assert!(said.contains("Passed on"), "{said}");
+                f.ui.ok(h, "agents.respond", json!({ "id": w, "requestId": r["id"], "response": { "value": "staging" } })).await;
+                reports += 1;
+                f.ui.reports(&x, reports).await;
+            }
+            assert_eq!(f.ui.idle(h, &w).await, "answer: staging");
+            f.ui.idle(None, &x).await;
+        }
+
+        // One it started itself reports what it asks, with how to answer.
+        let spawn = json!([at("coocoo_spawn", h, &id, json!({ "title": "Mine", "prompt": format!("RUN {question}") }))]);
+        let mine = parsed(&f.ui.result(None, &x, spawn).await)["agentId"].as_str().unwrap().to_owned();
+        reports += 1;
+        let report = f.ui.reports(&x, reports).await.pop().unwrap();
+        assert!(report.contains("is waiting for the user") && report.contains("Answer it yourself with coocoo_request_answer"), "{report}");
+        let r = f.ui.request_in(h, &mine).await;
+        let answer = json!([{ "tool": "coocoo_request_answer", "args": { "host": h, "agentId": mine, "requestId": r["id"], "response": { "value": "prod" } } }]);
+        assert!(f.ui.result(None, &x, answer).await.contains("for the user: prod"));
+        reports += 1;
+        f.ui.reports(&x, reports).await;
+    }
+    f.stop().await;
+}
+
 /// A passed-on request that a restart of the asking host cuts off comes back to both chats.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_passed_on_request_survives_a_restart_of_its_host() {
@@ -1765,6 +1869,14 @@ async fn two_that_meet_are_shown_and_the_user_decides() {
 
 /// A daemon from before the Fleet Coordinator: links, lists and prompts, knows no `fleet.*`.
 async fn old_daemon() -> String {
+    daemon_with(&[]).await
+}
+
+/// A method and what a daemon answers to it.
+type Answer = (&'static str, fn() -> Result<Value, Value>);
+
+/// One that also answers `extra`.
+async fn daemon_with(extra: &'static [Answer]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -1776,13 +1888,20 @@ async fn old_daemon() -> String {
                     let req: Value = serde_json::from_str(text.as_str()).unwrap();
                     let method = req["method"].as_str().unwrap();
                     let host = json!({ "id": "old", "name": "old box", "kind": "local", "online": true, "version": "0.19.0" });
+                    let more = extra.iter().find(|(name, _)| *name == method).map(|(_, answer)| answer());
                     let result = match method {
+                        _ if more.is_some() => Value::Null,
                         "system.hello" => json!({ "host": host, "hosts": [host] }),
                         "system.subscribe" | "agents.prompt" => json!({}),
                         "agents.list" | "projects.list" => json!([]),
                         _ => Value::Null,
                     };
-                    let reply = if result.is_null() {
+                    let reply = if let Some(more) = more {
+                        match more {
+                            Ok(result) => json!({ "id": req["id"], "result": result }),
+                            Err(error) => json!({ "id": req["id"], "error": error }),
+                        }
+                    } else if result.is_null() {
                         json!({ "id": req["id"], "error": { "code": "unknown_method", "message": format!("unknown method `{method}`") } })
                     } else {
                         json!({ "id": req["id"], "result": result })
@@ -1847,5 +1966,27 @@ async fn an_older_host_is_named_as_such() {
     assert!(answer.contains("sends no reports to other hosts. Call coocoo_wait"), "{answer}");
     let me = ui.ok(None, "agents.get", json!({ "id": x })).await;
     assert!(me["summary"].get("awaiting").is_none(), "nothing is owed that never comes: {me}");
+    a.shutdown().await;
+}
+
+/// One of 0.22.0: it follows the Fleet Coordinator, but knows only requests in coordinators' chats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_knows_only_coordinators_requests_is_named() {
+    let home = Home::new("older-requests");
+    let a = home.start("127.0.0.1:0").await;
+    let mut ui = Client::connect(&a).await;
+    let url = daemon_with(&[
+        ("fleet.coordinators", || Ok(json!({ "projects": [{ "projectId": "p", "project": "P", "coordinator": null }] }))),
+        ("fleet.answer", || Err(json!({ "code": "forbidden", "message": "that agent is not a coordinator" }))),
+        ("fleet.relay", || Err(json!({ "code": "forbidden", "message": "that agent is not a coordinator" }))),
+    ]);
+    ui.link(&url.await, "token").await;
+    let (hq, x) = ui.project(None, &home, "hq").await;
+    ui.ok(None, "fleet.set", json!({ "projectId": hq, "enabled": true })).await;
+    let ask = |tool: &str| json!({ "tool": tool, "args": { "host": "old", "agentId": "w", "requestId": "r", "response": { "value": "a" } } });
+    let steps = json!([{ "tool": "coocoo_coordinators", "args": { "host": "old" } }, ask("coocoo_request_answer"), ask("coocoo_request_relay")]);
+    let answer = ui.result(None, &x, steps).await;
+    assert!(answer.contains("open requests of agents in projects without a coordinator are not listed here"), "{answer}");
+    assert_eq!(answer.matches("only requests in coordinators' chats can be answered or passed on; nothing was done").count(), 2, "{answer}");
     a.shutdown().await;
 }

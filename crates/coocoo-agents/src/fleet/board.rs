@@ -301,13 +301,13 @@ impl Agents {
         }));
         set("addedBy", card.added_by.as_ref().map(agent));
         set("lastChange", card.last_change.as_ref().map(|c| json!({ "by": c.by.title, "what": c.what, "at": c.at })));
-        set("refining", card.refining.then(|| json!(true)));
+        set("refining", card.refining.then_some(json!(true)));
         set("refinementChars", card.refinement.as_ref().map(|r| json!(r.text.chars().count())));
         set("noteChars", card.note.as_ref().map(|n| json!(n.chars().count())));
         set("images", (!card.images.is_empty()).then(|| json!(card.images.len())));
         set("commit", card.commit.as_ref().map(|c| json!(c.sha)));
         set("pullRequest", card.pull_request.as_ref().map(|p| json!(p.url)));
-        set("failed", (card.git_error.is_some() || card.hook_error.is_some()).then(|| json!(true)));
+        set("failed", (card.git_error.is_some() || card.hook_error.is_some()).then_some(json!(true)));
         view
     }
 
