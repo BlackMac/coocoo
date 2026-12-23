@@ -547,6 +547,7 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 | `fleet.rules` | Fleet Coordinator | `{ projectId }` | as `coordinators.rules`, plus `revision` |
 | `fleet.rulesSave` | Fleet Coordinator | `{ projectId, revision, text }` | `{ project, revision, text (changed lines) }`; `conflict`, nothing written, when the file is no longer the one with `revision` |
 | `fleet.round` | Fleet Coordinator | `{ projectId }` | as `coordinators.run` |
+| `fleet.projectAdd` | Fleet Coordinator | `{ path, name?, create?: bool, gitInit?: bool, cloneUrl? }`, other fields are refused | `{ projectId, host, hostName, name, path, new: bool, folderCreated: bool, git: "none" \| "present" \| "initialized" \| "cloned", coordinator \| null, note? }` — see “Adding projects” |
 | `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator, `requestId` a request in its chat; a copy it passed on stands for the original. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
 
 - **One at most.** Every host stores the one it follows in `<data_dir>/fleet.json`, and the first one
@@ -565,7 +566,17 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   away works at once, also while a linked host cannot be told. Everything else is `forbidden`;
   agents, the Fleet Coordinator included, get `forbidden` for every `coordinators.*` method but
   `list`, and for `fleet.set`/`fleet.release`.
-- **Tools.** `coocoo_coordinators`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
+- **Adding projects** (`fleet.projectAdd`, handled in `coocoo-core`) makes a folder of the called host
+  a project like `projects.add`, coordinator included, but can be repeated: a folder that is a project
+  (links resolved) comes back as it is with `new: false`, whatever else was asked for. `path` is
+  absolute or starts with `~/`, without `..`. A missing folder needs `create` (made with missing
+  parents; an existing one is taken as it is) or `cloneUrl` (into a missing or empty folder, up to
+  600 s; not together with `gitInit`). `gitInit` runs `git init` unless the folder is in a repository
+  (`git: "present"` and a `note` naming it); when git is missing or cannot read a `.git` that is there,
+  nothing is changed. Errors say why (`invalid_params`, `not_found`, `forbidden` for file permissions,
+  `conflict`, `unavailable` without git); directories a failed call made are removed again while empty,
+  nothing older is touched. It is a method of its own because older daemons ignore unknown fields.
+- **Tools.** `coocoo_coordinators`, `coocoo_project_add`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
   `coocoo_coordinator_rules_save` and `coocoo_coordinator_round`, and `host` for
   `coocoo_request_answer`/`coocoo_request_relay`, which then act on requests in other coordinators'
   chats with the limits described above (secrets, permissions and Coocoo's own confirmations stay
@@ -578,12 +589,13 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   agents wrote is quoted line by line (`> `). No other agent may set up or change a scheduled run
   that prompts it.
 - **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. The
-  tools that change or start other coordinators refuse during it unless `rule` quotes a line of its own
-  rules file. It
+  tools that add projects and change or start other coordinators refuse during it unless `rule` quotes a
+  line of its own rules file. It
   is skipped only when nothing happened in its project and no other coordinator was active on a
   reachable host.
 - **Older hosts** answer `unknown_method`: they are `outdated`, the tools say so, and nothing is sent
-  to them that they would ignore silently.
+  to them that they would ignore silently. One that knows the role but not `fleet.projectAdd` (0.20.1
+  and before) is `joined`; `coocoo_project_add` says that it is too old.
 - **Trust between linked hosts.** A link holds the other daemon's token, and with it everything a
   client of that daemon can do: start agents, read and write files, answer dialogs. A daemon that
   was taken over could name any of its agents the Fleet Coordinator of the hosts it is linked to, or
@@ -707,7 +719,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   (`agents.prompt` with `meta.context` when given),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
-  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/answer/relay`, `insights.analyze`.
+  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/answer/relay`, `insights.analyze`.
   `actor` is `user` for a client's request (with `device`, `clientId` from `system.hello`), `agent`
   for a host tool's call (`meta.by` = the agent), and comes with the request when a peer link
   forwards it (`Request.origin`). The daemon's own calls (diff stats, refreshes) are not recorded.

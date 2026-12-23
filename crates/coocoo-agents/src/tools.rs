@@ -55,6 +55,18 @@ fn err(message: impl Into<String>) -> HostToolError {
     Box::new(ApiError::invalid(message.into()))
 }
 
+/// `url` without the user name, password or token in it.
+fn without_login(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let end = rest.find('/').unwrap_or(rest.len());
+            let host = rest[..end].rfind('@').map_or(0, |at| at + 1);
+            format!("{scheme}://{}", &rest[host..])
+        }
+        None => url.to_owned(),
+    }
+}
+
 fn schema(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
@@ -528,7 +540,7 @@ impl ToolEnv {
 
     fn fleet_call(&self, host: Option<String>, method: &str, params: Value) -> Result<Value, HostToolError> {
         self.call(host.clone(), method, params).map_err(|e| match (e.downcast::<ApiError>(), host) {
-            (Ok(e), Some(host)) => Box::new(crate::fleet::explain(*e, &host)) as HostToolError,
+            (Ok(e), Some(host)) => Box::new(crate::fleet::explain(*e, method, &host)) as HostToolError,
             (Ok(e), None) => e,
             (Err(e), _) => e,
         })
@@ -599,6 +611,33 @@ impl ToolEnv {
             }
             None => format!("“{project}”"),
         }
+    }
+
+    /// `coocoo_project_add`: make a folder on any host a project.
+    fn project_add(&self, args: Map<String, Value>) -> ToolResult {
+        self.allowed_now(&args)?;
+        let host = self.host(&args);
+        let mut params = json!({ "path": required(&args, "path")? });
+        for key in ["name", "create", "gitInit", "cloneUrl"] {
+            if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                params[key] = value.clone();
+            }
+        }
+        let result = self.fleet_call(host.clone(), "fleet.projectAdd", params)?;
+        if result["new"] == true {
+            let mut how = Vec::new();
+            if result["folderCreated"] == true {
+                how.push("new folder".to_owned());
+            }
+            match result["git"].as_str() {
+                Some("initialized") => how.push("git init".to_owned()),
+                Some("cloned") => how.push(format!("cloned from {}", without_login(&str_arg(&args, "cloneUrl").unwrap_or_default()))),
+                _ => {}
+            }
+            let how = if how.is_empty() { String::new() } else { format!(" ({})", how.join(", ")) };
+            self.tell(&format!("Project {} added: {}{how}", self.place(host.as_deref(), &result["name"]), result["path"].as_str().unwrap_or_default()));
+        }
+        Ok(text(&result))
     }
 
     fn coordinator_set(&self, args: Map<String, Value>) -> ToolResult {
@@ -1833,6 +1872,26 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 |env, args, _| env.coordinators(args),
             ),
             tool(
+                "coocoo_project_add",
+                "Add project",
+                "As the Fleet Coordinator: make a folder on this or another host a project, as the user does with *Add project*: an existing folder, a new one (`create`), optionally with `git init` (`gitInit`), or a clone (`cloneUrl`). Do it only when the user asked for it or your rules say so. A new project gets its coordinator by itself. Returns `projectId`, `host`, `name`, `path`, `new` (false: the folder was a project already and nothing about it was changed), `folderCreated`, `git` (none, present, initialized, cloned), `coordinator` as in coocoo_coordinators (its `agentId` is for coocoo_send; null: none) and a `note` on what was left out. Existing files are never changed, and calling it again with the same path is safe, also after a call that was cut off.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Folder on the target host: absolute, or starting with `~/` for the home directory there." },
+                        "host": { "type": "string", "description": HOST_PROP },
+                        "name": { "type": "string", "description": "Name of the new project; default: the folder's name." },
+                        "create": { "type": "boolean", "description": "Make the folder, with missing parents, if it does not exist; without it a missing folder is an error." },
+                        "gitInit": { "type": "boolean", "description": "Run `git init` in it. Left out, with a note, when the folder is in a repository already." },
+                        "cloneUrl": { "type": "string", "description": "Clone this repository into the folder, which must be missing or empty. Credentials come from git's helpers and SSH keys on that host; never put any into the URL. Up to 10 minutes." },
+                        "rule": rule_prop.clone()
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+                |env, args, _| env.project_add(args),
+            ),
+            tool(
                 "coocoo_coordinator_set",
                 "Configure coordinator",
                 "As the Fleet Coordinator: change settings of a project's coordinator, switch it on or off, or set one up for a project that has none (`enabled: true`). Only the given settings change. Do it only when the user asked for it or your rules say so. Returns the old and new values, which both chats show too.",
@@ -1955,6 +2014,13 @@ Scope `project` runs in the project directory, `agent` in the agent's directory 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_login_in_notices() {
+        assert_eq!(without_login("https://me:t0ken@example.org/a@b.git"), "https://example.org/a@b.git");
+        assert_eq!(without_login("https://example.org/x.git"), "https://example.org/x.git");
+        assert_eq!(without_login("git@example.org:x.git"), "git@example.org:x.git");
+    }
 
     #[test]
     fn insight_periods_are_utc_days() {

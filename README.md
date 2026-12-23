@@ -329,6 +329,11 @@ this. It stays that project's coordinator, comes first in the sidebar's *Coordin
   switch one on or off, to set one up where there is none, or to add a rule. It does so only when you
   ask or its rules say so, and both chats show the old and new values. A rules file that changed
   since it was read is not overwritten.
+- **Adding projects.** Ask it to add a project on any linked host: an existing folder, a new one
+  (with `git init` if you like) or a clone. The new project gets its coordinator, which it can configure
+  and hand work to right away. A folder that is a project already stays as it is, existing files are
+  never touched, and its chat shows what it added. The host the project goes to must run a Coocoo that
+  knows this too; an older one is named as such.
 - **Questions.** It answers questions waiting in the other coordinators' chats or passes them on to
   you in its own chat, also ones that come from their agents. The first answer counts everywhere.
   Secrets, permissions and Coocoo's own confirmations stay yours, and a secret is kept only on the

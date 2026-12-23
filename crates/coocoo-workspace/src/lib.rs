@@ -13,10 +13,12 @@ mod icon;
 mod persona;
 mod projects;
 mod publish;
+mod register;
 mod stats;
 mod terminal;
 mod watch;
 
+pub use register::{Register, Registered, Repository};
 pub use terminal::Terminals;
 
 use std::collections::HashMap;

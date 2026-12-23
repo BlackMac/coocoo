@@ -392,6 +392,156 @@ async fn it_configures_a_coordinator_on_another_host() {
     f.stop().await;
 }
 
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let done = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+    assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_adds_projects_on_every_host() {
+    let mut f = Fleet::new("add").await;
+    let x = f.x.clone();
+    let add = |args: Value| json!([{ "tool": "coocoo_project_add", "args": args }]);
+    for (host, home) in [(None, f.home_a.0.clone()), (Some(f.b_id.clone()), f.home_b.0.clone())] {
+        let (host_id, h) = (host.clone().unwrap_or_else(|| f.a.host_id.clone()), host.as_deref());
+        let mut watching = Client::connect(&f.a).await;
+        watching.ok(None, "system.subscribe", json!({ "scope": "all" })).await;
+
+        // An existing folder: registered as it is, with its coordinator, and shown without a reload.
+        let there = home.join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::write(there.join("kept.txt"), "kept").unwrap();
+        let answer = f.ui.result(None, &x, add(json!({ "host": h, "path": there, "name": "Named", "create": true }))).await;
+        let first: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+        assert_eq!((&first["host"], &first["name"], &first["new"], &first["folderCreated"], &first["git"]), (&json!(host_id), &json!("Named"), &json!(true), &json!(false), &json!("none")), "{first}");
+        let (id, agent) = (first["projectId"].clone(), first["coordinator"]["agentId"].as_str().expect("its coordinator").to_owned());
+        assert_eq!(first["coordinator"]["enabled"], json!(true));
+        let seen = async {
+            loop {
+                let Message::Text(text) = watching.ws.next().await.unwrap().unwrap() else { continue };
+                let event: Value = serde_json::from_str(text.as_str()).unwrap();
+                if event["event"] == "project.updated" && event["data"]["id"] == id {
+                    return event["host"].clone();
+                }
+            }
+        };
+        assert_eq!(tokio::time::timeout(STEP, seen).await.expect("project.updated"), json!(host_id));
+        let mine = f.ui.chat(None, &x, "notice").await.join("\n");
+        assert!(mine.contains("Project “Named”") && mine.contains(there.to_str().unwrap()), "{mine}");
+        assert!(f.ui.chat(h, &agent, "notice").await.join("\n").contains("Project added by the Fleet Coordinator (“hq”"));
+
+        // What it returned works with the other tools.
+        let next = json!([
+            { "tool": "coocoo_coordinator_set", "args": { "host": h, "projectId": id, "time": "09:15" } },
+            { "tool": "coocoo_send", "args": { "host": h, "agentId": agent, "message": "hello" } },
+        ]);
+        let answer = f.ui.result(None, &x, next).await;
+        assert!(answer.contains("\"new\": \"09:15\"") && !answer.contains("ERROR"), "{answer}");
+        f.ui.idle(h, &agent).await;
+
+        // The same folder again, by another path and with everything asked for: unchanged.
+        std::os::unix::fs::symlink(&there, home.join("link")).unwrap();
+        for path in [there.clone(), home.join("link")] {
+            let again = add(json!({ "host": h, "path": format!("{}/", path.display()), "name": "Other", "create": true, "gitInit": true }));
+            let again: Value = serde_json::from_str(&f.ui.result(None, &x, again).await).unwrap();
+            assert_eq!((&again["projectId"], &again["name"], &again["new"], &again["git"]), (&id, &json!("Named"), &json!(false), &json!("none")), "{again}");
+            assert_eq!(again["coordinator"]["agentId"], json!(agent));
+            assert!(again["note"].as_str().unwrap().contains("was a project already"), "{again}");
+        }
+        assert_eq!(f.ui.ok(h, "coordinators.list", json!({ "projectId": id })).await.as_array().unwrap().len(), 1);
+        assert_eq!(std::fs::read_dir(&there).unwrap().count(), 1);
+        let told = f.ui.chat(None, &x, "notice").await;
+        assert_eq!(told.iter().filter(|n| n.contains(&format!(" added: {}", there.display()))).count(), 1, "{told:?}");
+
+        // New folders with missing parents, without and with `git init`.
+        let answer = f.ui.result(None, &x, add(json!({ "host": h, "path": home.join("new/plain"), "create": true }))).await;
+        let plain: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+        assert_eq!((&plain["name"], &plain["folderCreated"], &plain["git"]), (&json!("plain"), &json!(true), &json!("none")), "{plain}");
+        let repo = home.join("new/repo");
+        let answer = f.ui.result(None, &x, add(json!({ "host": h, "path": repo, "create": true, "gitInit": true }))).await;
+        let made: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+        assert_eq!((&made["folderCreated"], &made["git"]), (&json!(true), &json!("initialized")), "{made}");
+        assert!(repo.join(".git/HEAD").is_file());
+        assert!(f.ui.ok(h, "projects.get", json!({ "id": made["projectId"] })).await["git"].is_object());
+        // Inside a repository none is made.
+        std::fs::create_dir(repo.join("part")).unwrap();
+        let part: Value = serde_json::from_str(&f.ui.result(None, &x, add(json!({ "host": h, "path": repo.join("part"), "gitInit": true }))).await).unwrap();
+        assert_eq!((&part["new"], &part["git"]), (&json!(true), &json!("present")), "{part}");
+        assert!(part["note"].as_str().unwrap().contains("git init was not run") && !repo.join("part/.git").exists(), "{part}");
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let clone: Value = serde_json::from_str(&f.ui.result(None, &x, add(json!({ "host": h, "path": home.join("copies/c"), "cloneUrl": repo }))).await).unwrap();
+        assert_eq!((&clone["git"], &clone["folderCreated"]), (&json!("cloned"), &json!(true)), "{clone}");
+    }
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adding_a_project_fails_with_a_reason_and_leaves_no_trace() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fleet::new("addfail").await;
+    let (x, home) = (f.x.clone(), f.home_b.0.clone());
+    let locked = home.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o555)).unwrap();
+    std::fs::write(home.join("file"), "text").unwrap();
+    std::os::unix::fs::symlink(home.join("nowhere"), home.join("dangling")).unwrap();
+    std::fs::create_dir_all(home.join("broken/.git")).unwrap();
+    std::fs::create_dir(home.join("full")).unwrap();
+    std::fs::write(home.join("full/a"), "a").unwrap();
+    let before = f.ui.ok(Some(&f.b_id), "projects.list", json!({})).await.as_array().unwrap().len();
+    let root = std::fs::write(locked.join("probe"), "").is_ok();
+    let mut cases = vec![
+        (json!({ "path": "relative/dir", "create": true }), "not an absolute path"),
+        (json!({ "path": "~other/dir", "create": true }), "not an absolute path"),
+        (json!({ "path": home.join("x/../y"), "create": true }), "without `..`"),
+        (json!({ "path": home.join("absent") }), "does not exist on this host; `create: true`"),
+        (json!({ "path": home.join("file") }), "is a file, not a folder"),
+        (json!({ "path": home.join("file/below"), "create": true }), "is a file, not a folder"),
+        (json!({ "path": home.join("dangling"), "create": true }), "no folder is at"),
+        (json!({ "path": home.join("broken"), "gitInit": true }), "nothing was changed"),
+        (json!({ "path": home.join("full"), "cloneUrl": home.join("absent") }), "is not empty"),
+        (json!({ "path": home.join("p1/p2/clone"), "cloneUrl": home.join("absent") }), "git clone failed"),
+        (json!({ "path": home.join("both"), "create": true, "gitInit": true, "cloneUrl": "x" }), "either `cloneUrl` or `gitInit`"),
+    ];
+    if !root {
+        cases.push((json!({ "path": locked.join("new"), "create": true }), "no permission for"));
+        cases.push((json!({ "path": locked, "gitInit": true }), "git init failed"));
+    }
+    for (mut args, why) in cases {
+        args["host"] = json!(f.b_id);
+        let answer = f.ui.result(None, &x, json!([{ "tool": "coocoo_project_add", "args": args }])).await;
+        assert!(answer.starts_with("ERROR") && answer.contains(why), "{args}: {answer}");
+    }
+    assert_eq!(f.ui.ok(Some(&f.b_id), "projects.list", json!({})).await.as_array().unwrap().len(), before);
+    for name in ["absent", "nowhere", "p1", "both", "x", "y", "locked/.git"] {
+        assert!(!home.join(name).exists(), "{name} was left behind");
+    }
+    assert_eq!(std::fs::read_to_string(home.join("file")).unwrap(), "text");
+    assert_eq!((std::fs::read_dir(home.join("broken/.git")).unwrap().count(), std::fs::read_dir(home.join("full")).unwrap().count()), (0, 1));
+
+    // Fields a later version may send are refused, not ignored.
+    let origin = json!({ "actor": "agent", "agentId": x, "fleet": true });
+    let mut a = Client::peer(&f.b, &f.a.host_id).await;
+    let later = json!({ "path": home.join("full"), "setUpEverything": true });
+    let err = a.request(json!({ "method": "fleet.projectAdd", "params": later, "origin": origin })).await.unwrap_err();
+    assert!(err["message"].as_str().unwrap().contains("setUpEverything"), "{err}");
+
+    // On its round only by a rule of its own.
+    let hq = f.home_a.0.join("hq");
+    f.ui.ok(None, "coordinators.rulesSave", json!({ "projectId": f.hq, "text": "## Fleet\n- Every folder in ~/work is a project\n" })).await;
+    for (rule, allowed) in [(None, false), (Some("The user asked for it"), false), (Some("Every folder in ~/work is a project"), true)] {
+        let steps = json!([{ "tool": "coocoo_project_add", "args": { "host": f.b_id, "path": home.join("full"), "rule": rule } }]);
+        std::fs::write(hq.join(".round"), format!("RUN {steps}")).unwrap();
+        f.ui.ok(None, "coordinators.run", json!({ "projectId": f.hq })).await;
+        let said = f.ui.idle(None, &x).await;
+        assert_eq!(said.contains("not on your daily round"), !allowed, "{said}");
+        let now = f.ui.ok(Some(&f.b_id), "projects.list", json!({})).await.as_array().unwrap().len();
+        assert_eq!(now, before + usize::from(allowed));
+    }
+    std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o755)).unwrap();
+    f.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     let mut f = Fleet::new("role").await;
@@ -407,6 +557,7 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
             ("fleet.coordinators", json!({})),
             ("fleet.rules", json!({ "projectId": f.p })),
             ("fleet.round", json!({ "projectId": f.p })),
+            ("fleet.projectAdd", json!({ "path": f.home_b.0 })),
             ("fleet.answer", json!({ "agentId": f.c, "requestId": "r", "response": {} })),
             ("coordinators.set", set.clone()),
             ("coordinators.rulesSave", json!({ "projectId": f.p, "text": "mine" })),
@@ -421,7 +572,11 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     let mut a = Client::peer(&f.b, &f.a.host_id).await;
     for origin in [agent("somebody", true), agent("somebody", false), agent(&f.x, false)] {
         forbidden(a.request(json!({ "method": "fleet.configure", "params": set, "origin": origin })).await);
+        forbidden(a.request(json!({ "method": "fleet.projectAdd", "params": { "path": f.home_b.0 }, "origin": origin })).await);
     }
+    // Nor a client: the user has `projects.add`.
+    forbidden(f.ui.call(Some(&f.b_id), "fleet.projectAdd", json!({ "path": f.home_b.0 })).await);
+    assert_eq!(f.ui.ok(Some(&f.b_id), "projects.list", json!({})).await.as_array().unwrap().len(), 1);
     // A daemon names only its own, does not replace another one, and reads only its own mail.
     let role = |host: &str| json!({ "role": { "hostId": host, "hostName": "h", "projectId": "q", "projectName": "q", "agentId": "y", "since": 1 } });
     forbidden(evil.request(json!({ "method": "fleet.join", "params": role(&f.a.host_id) })).await);
@@ -435,7 +590,7 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
 
     // An ordinary coordinator: no tools for it, and another project's requests are not its own.
     let (_, other) = f.ui.project(None, &f.home_a, "other").await;
-    for tool in ["coocoo_coordinators", "coocoo_coordinator_set"] {
+    for tool in ["coocoo_coordinators", "coocoo_coordinator_set", "coocoo_project_add"] {
         assert!(f.ui.result(None, &other, json!([{ "tool": tool }])).await.contains("not registered"));
     }
     let answer = json!([{ "tool": "coocoo_request_answer", "args": { "host": f.b_id, "agentId": f.c, "requestId": "r", "response": {} } }]);
@@ -753,8 +908,10 @@ async fn an_older_host_is_named_as_such() {
             { "tool": "coocoo_coordinator_set", "args": { "host": "old", "projectId": "p", "time": "05:00" } },
             { "tool": "coocoo_coordinators" },
             { "tool": "coocoo_send", "args": { "host": "old", "agentId": "c", "message": "hi" } },
+            { "tool": "coocoo_project_add", "args": { "host": "old", "path": "/tmp/p", "create": true, "gitInit": true } },
         ]))
         .await;
+    assert!(answer.contains("too old to add projects for the Fleet Coordinator; nothing was changed there"), "{answer}");
     assert_eq!(answer.matches("runs an older Coocoo that does not know the Fleet Coordinator").count(), 2, "{answer}");
     assert!(answer.contains("sends no reports to other hosts. Call coocoo_wait"), "{answer}");
     let me = ui.ok(None, "agents.get", json!({ "id": x })).await;

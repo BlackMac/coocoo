@@ -58,6 +58,7 @@ const ACTIONS: &[&str] = &[
     "fleet.configure",
     "fleet.rulesSave",
     "fleet.round",
+    "fleet.projectAdd",
     "fleet.answer",
     "fleet.relay",
     // Only ids are recorded (never `value`, never the name): see `Action::begin`.
@@ -211,6 +212,7 @@ impl Action {
                     self.event.meta.insert("commit".into(), committed.into());
                 }
                 "projects.add" => self.event.project_id = s("id"),
+                "fleet.projectAdd" => self.event.project_id = s("projectId"),
                 "boards.cardAdd" => self.event.card_id = s("id"),
                 "insights.analyze" | "boards.triage" => self.event.agent_id = s("id"),
                 _ => {}

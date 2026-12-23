@@ -313,7 +313,7 @@ impl Workspace {
     }
 
     /// Start the debounced refresh task and the initial git scan (once, inside a runtime).
-    fn ensure_started(self: &Arc<Self>) {
+    pub(crate) fn ensure_started(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -384,16 +384,17 @@ impl Workspace {
     async fn add(self: &Arc<Self>, raw: &Path, name: Option<String>) -> ApiResult<Project> {
         let path = project_dir(raw).await?;
         let name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
-
-        let existing = self.state.lock().projects.iter().find(|p| p.path == path).map(|p| p.id.clone());
-        if let Some(id) = existing {
-            if let Some(name) = name {
-                self.update(UpdateParams { id: id.clone(), name: Some(name), dev_urls: None })?;
-            }
-            return self.refresh(&id, Emit::IfChanged).await;
+        let (id, new) = self.insert(path, name.clone())?;
+        if !new && let Some(name) = name {
+            self.update(UpdateParams { id: id.clone(), name: Some(name), dev_urls: None })?;
         }
+        self.refresh(&id, if new { Emit::Always } else { Emit::IfChanged }).await
+    }
 
-        let name = name.unwrap_or_else(|| {
+    /// The id of the project in the folder `path` (canonical), added with `name` (default: the
+    /// folder's) unless there is one: then `false`, and it stays as it is.
+    pub(crate) fn insert(&self, path: String, name: Option<String>) -> ApiResult<(String, bool)> {
+        let name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
             Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned())
         });
         let project = Project {
@@ -410,12 +411,17 @@ impl Workspace {
             persona: None,
             persona_errors: Vec::new(),
         };
-        {
-            let mut state = self.state.lock();
-            state.projects.push(project.clone());
-            self.save(&state.projects)?;
+        let mut state = self.state.lock();
+        if let Some(existing) = state.projects.iter().find(|p| p.path == project.path) {
+            return Ok((existing.id.clone(), false));
         }
-        self.refresh(&project.id, Emit::Always).await
+        let id = project.id.clone();
+        state.projects.push(project);
+        if let Err(err) = self.save(&state.projects) {
+            state.projects.pop();
+            return Err(err);
+        }
+        Ok((id, true))
     }
 
     fn update(&self, p: UpdateParams) -> ApiResult<Project> {
@@ -845,7 +851,7 @@ async fn create_dir(dir: &Path) -> ApiResult<()> {
 
 /// `git clone url dir`; `dir` must not exist or be an empty directory, missing parents are
 /// created. On failure `dir` is left as it was before.
-async fn clone_into(url: &str, dir: &Path) -> ApiResult<()> {
+pub(crate) async fn clone_into(url: &str, dir: &Path) -> ApiResult<()> {
     let existed = match tokio::fs::read_dir(dir).await {
         Ok(mut entries) => {
             if entries.next_entry().await?.is_some() {

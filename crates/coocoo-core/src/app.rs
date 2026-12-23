@@ -16,7 +16,7 @@ use coocoo_proto::{
     ApiError, ApiResult, ConnSink, Emitter, FolderChange, HostInfo, HostKind, Orchestrator, PROTOCOL_VERSION, Paths, Project, Response, RulesMove,
     events,
 };
-use coocoo_workspace::{Stats, Terminals, Workspace};
+use coocoo_workspace::{Registered, Repository, Stats, Terminals, Workspace};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde::Serialize;
@@ -288,6 +288,7 @@ impl App {
             "terminal" => self.terminals.dispatch(method, params, &caller.sink).await,
             "projects" if method == "projects.add" => self.add_project(params).await,
             "projects" if method == "projects.setPath" => self.set_project_path(params).await,
+            "fleet" if method == "fleet.projectAdd" => self.fleet_project_add(params).await,
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
             "agents" | "boards" | "schedules" | "secrets" | "coordinators" | "fleet" => self.agents.dispatch(method, params).await,
@@ -309,6 +310,50 @@ impl App {
             self.agents.project_added(&project).await;
         }
         Ok(added)
+    }
+
+    /// `fleet.projectAdd`: the Fleet Coordinator makes a folder of this host a project. A method
+    /// of its own, not fields of `projects.add`: older daemons ignore unknown fields but refuse
+    /// unknown methods.
+    async fn fleet_project_add(self: &Arc<Self>, p: Value) -> ApiResult<Value> {
+        let caller = self.agents.require_fleet_coordinator()?;
+        let Registered { project, new, folder_created, repository, inside } = self.workspace.register(params(p)?).await?;
+        let coordinator = self.agents.fleet_project_added(&caller, &project, new).await;
+        let mut notes = Vec::new();
+        if !new {
+            notes.push("It was a project already and was left as it is: `name`, `create`, `gitInit` and `cloneUrl` had no effect.".to_owned());
+            if !std::path::Path::new(&project.path).is_dir() {
+                notes.push("Its folder does not exist at the moment.".to_owned());
+            }
+        }
+        if let Some(root) = inside {
+            notes.push(format!("git init was not run: the folder is in the repository {} already.", root.display()));
+        }
+        if repository == Repository::Initialized {
+            notes.push("The new repository has no commit yet; agents can get a worktree of their own only after the first one.".to_owned());
+        }
+        if coordinator.is_null() {
+            notes.push(if project.persona.is_some() {
+                "It has no coordinator: its persona's assistant manages the agents.".to_owned()
+            } else {
+                "It has no coordinator: the user switched off the one this folder had, or none was set up.".to_owned()
+            });
+        }
+        let mut result = json!({
+            "projectId": project.id,
+            "host": self.host_id,
+            "hostName": self.config.lock().name.clone(),
+            "name": project.name,
+            "path": project.path,
+            "new": new,
+            "folderCreated": folder_created,
+            "git": repository,
+            "coordinator": coordinator,
+        });
+        if !notes.is_empty() {
+            result["note"] = json!(notes.join(" "));
+        }
+        Ok(result)
     }
 
     /// `projects.setPath`: the project gets another folder, its coordinator moves along

@@ -838,7 +838,7 @@ fn request_timeout(method: &str) -> Duration {
         "insights.workflows",
         "insights.analyze",
     ];
-    if method == "projects.add" {
+    if matches!(method, "projects.add" | "fleet.projectAdd") {
         // May clone a repository first (up to 600 s).
         Duration::from_secs(630)
     } else if LONG.contains(&method) {
