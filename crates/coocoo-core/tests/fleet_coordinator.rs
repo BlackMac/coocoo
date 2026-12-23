@@ -408,14 +408,16 @@ async fn it_adds_projects_on_every_host() {
         watching.ok(None, "system.subscribe", json!({ "scope": "all" })).await;
 
         // An existing folder: registered as it is, with its coordinator, and shown without a reload.
+        std::fs::create_dir_all(home.join("there")).unwrap();
+        // On macOS the temporary directory itself is behind a link; projects have the real path.
+        let (given, home) = (home.join("there"), std::fs::canonicalize(&home).unwrap());
         let there = home.join("there");
-        std::fs::create_dir_all(&there).unwrap();
         std::fs::write(there.join("kept.txt"), "kept").unwrap();
-        let answer = f.ui.result(None, &x, add(json!({ "host": h, "path": there, "name": "Named", "create": true }))).await;
+        let answer = f.ui.result(None, &x, add(json!({ "host": h, "path": given, "name": "Named", "create": true }))).await;
         let first: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
         assert_eq!((&first["host"], &first["name"], &first["new"], &first["folderCreated"], &first["git"]), (&json!(host_id), &json!("Named"), &json!(true), &json!(false), &json!("none")), "{first}");
         let (id, agent) = (first["projectId"].clone(), first["coordinator"]["agentId"].as_str().expect("its coordinator").to_owned());
-        assert_eq!(first["coordinator"]["enabled"], json!(true));
+        assert_eq!((&first["path"], &first["coordinator"]["enabled"]), (&json!(there), &json!(true)));
         let seen = async {
             loop {
                 let Message::Text(text) = watching.ws.next().await.unwrap().unwrap() else { continue };
@@ -441,7 +443,10 @@ async fn it_adds_projects_on_every_host() {
 
         // The same folder again, by another path and with everything asked for: unchanged.
         std::os::unix::fs::symlink(&there, home.join("link")).unwrap();
-        for path in [there.clone(), home.join("link")] {
+        let mut paths = vec![there.clone(), given, home.join("link")];
+        // Where file names ignore case (macOS), another spelling is the same folder.
+        paths.extend(Some(home.join("THERE")).filter(|p| p.exists()));
+        for path in paths {
             let again = add(json!({ "host": h, "path": format!("{}/", path.display()), "name": "Other", "create": true, "gitInit": true }));
             let again: Value = serde_json::from_str(&f.ui.result(None, &x, again).await).unwrap();
             assert_eq!((&again["projectId"], &again["name"], &again["new"], &again["git"]), (&id, &json!("Named"), &json!(false), &json!("none")), "{again}");
