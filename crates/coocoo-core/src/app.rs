@@ -287,6 +287,7 @@ impl App {
             "stats" => self.stats.dispatch(method, params, &caller.sink).await,
             "terminal" => self.terminals.dispatch(method, params, &caller.sink).await,
             "projects" if method == "projects.add" => self.add_project(params).await,
+            "projects" if method == "projects.update" => ok(self.update_project(params).await?),
             "projects" if method == "projects.setPath" => self.set_project_path(params).await,
             "fleet" if method == "fleet.projectAdd" => self.fleet_project_add(params).await,
             "fleet" if method == "fleet.projectSet" => self.fleet_project_set(params).await,
@@ -311,6 +312,15 @@ impl App {
             self.agents.project_added(&project).await;
         }
         Ok(added)
+    }
+
+    /// `projects.update`; the Fleet Coordinator's role names its project.
+    async fn update_project(&self, params: Value) -> ApiResult<Project> {
+        let project: Project = serde_json::from_value(self.workspace.dispatch("projects.update", params).await?)?;
+        if let Err(err) = self.agents.fleet_project_renamed(&project.id, &project.name) {
+            tracing::warn!(project = %project.id, %err, "could not save the Fleet Coordinator's new project name");
+        }
+        Ok(project)
     }
 
     /// `fleet.projectAdd`: the Fleet Coordinator makes a folder of this host a project. A method
@@ -393,7 +403,7 @@ impl App {
         }
         if name.is_some() || dev_urls.is_some() {
             let update = json!({ "id": project_id, "name": name, "devUrls": dev_urls });
-            after = serde_json::from_value(self.workspace.dispatch("projects.update", update).await?)?;
+            after = self.update_project(update).await?;
         }
 
         let urls = |p: &Project| if p.dev_urls.is_empty() { "none".to_owned() } else { p.dev_urls.join(", ") };

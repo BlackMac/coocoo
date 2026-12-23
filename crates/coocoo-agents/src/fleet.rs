@@ -550,6 +550,25 @@ impl Agents {
         Ok((me.pop(), linked))
     }
 
+    /// The project got the name `name`: if its coordinator is the Fleet Coordinator, its role says
+    /// so here at once and on the linked hosts as soon as they can be told (offline ones when they
+    /// join again).
+    pub fn fleet_project_renamed(self: &Arc<Self>, project_id: &str, name: &str) -> ApiResult<()> {
+        {
+            let mut fleet = self.fleet.lock();
+            let Some(role) = fleet.role.as_ref().filter(|r| r.host_id == self.host_id() && r.project_id == project_id && r.project_name != name) else {
+                return Ok(());
+            };
+            let role = FleetRole { project_name: name.to_owned(), ..role.clone() };
+            write_json_atomic(&self.fleet_file, &Stored { role: Some(role.clone()) })?;
+            fleet.role = Some(role);
+        }
+        self.announce_fleet();
+        let me = self.clone();
+        self.handle().spawn(async move { me.sync_hosts().await });
+        Ok(())
+    }
+
     async fn sync_hosts(self: &Arc<Self>) {
         let Ok((_, hosts)) = self.linked_hosts().await else { return };
         {
@@ -564,10 +583,16 @@ impl Agents {
     /// Tell `host` who this host's Fleet Coordinator is (or that it has none), and note how it
     /// took it.
     async fn sync_host(self: &Arc<Self>, host: &HostInfo) {
+        // Again when the role changed meanwhile, so that the last word is the current one.
+        while !self.tell_host(host).await {}
+    }
+
+    /// One attempt of [`Self::sync_host`]; `false` when the role is another by now.
+    async fn tell_host(&self, host: &HostInfo) -> bool {
         let role = self.fleet.lock().role.clone().filter(|r| r.host_id == self.host_id());
         let (mut state, mut other, mut error) = (FleetReach::Offline, None, None);
         if host.online {
-            let Ok(orch) = self.orch() else { return };
+            let Ok(orch) = self.orch() else { return true };
             let answer = match &role {
                 Some(role) => orch.call(Some(host.id.clone()), "fleet.join".to_owned(), json!({ "role": role })).await,
                 None => orch.call(Some(host.id.clone()), "fleet.leave".to_owned(), json!({})).await,
@@ -582,9 +607,12 @@ impl Agents {
         }
         let changed = {
             let mut fleet = self.fleet.lock();
-            // Only its own host keeps the list, and only while the role is what was just told.
-            if role.is_none() || fleet.role != role {
-                return;
+            if fleet.role.as_ref().filter(|r| r.host_id == self.host_id()) != role.as_ref() {
+                return false;
+            }
+            // Only its own host keeps the list.
+            if role.is_none() {
+                return true;
             }
             let entry = FleetHost { host_id: host.id.clone(), name: host.name.clone(), state, other, error };
             fleet.hosts.insert(host.id.clone(), entry.clone()) != Some(entry)
@@ -592,6 +620,7 @@ impl Agents {
         if changed {
             self.announce_fleet();
         }
+        true
     }
 
     /// Follow the links: join and fetch when one comes up, fetch when something waits there.

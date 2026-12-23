@@ -975,6 +975,49 @@ async fn it_reads_whole_chats_on_every_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_host_learns_the_new_name_of_its_project() {
+    let mut f = Fleet::new("renamed").await;
+    let (b, x) = (f.b_id.clone(), f.x.clone());
+    let b = Some(b.as_str());
+    let named = |name: &'static str| move |s: &Value| s["role"]["projectName"] == name;
+    let since = f.ui.ok(None, "fleet.get", json!({})).await["role"]["since"].clone();
+
+    // By the user, then by itself: at once here, and still joined there.
+    f.ui.ok(None, "projects.update", json!({ "id": f.hq, "name": "Base" })).await;
+    assert_eq!(f.ui.ok(None, "fleet.get", json!({})).await["role"]["projectName"], json!("Base"));
+    f.ui.until(b, "fleet.get", json!({}), named("Base")).await;
+    f.ui.result(None, &x, json!([{ "tool": "coocoo_project_set", "args": { "projectId": f.hq, "name": "Bridge" } }])).await;
+    f.ui.until(b, "fleet.get", json!({}), named("Bridge")).await;
+    // Other projects and other changes leave it alone.
+    f.ui.ok(b, "projects.update", json!({ "id": f.p, "name": "Shop" })).await;
+    f.ui.ok(None, "projects.update", json!({ "id": f.hq, "devUrls": ["http://a"] })).await;
+
+    // A host that is away learns it when it is back, also after a restart in between.
+    f.link.send_replace(false);
+    f.ui.until(None, "hosts.list", Value::Null, |h| h[1]["online"] == false).await;
+    f.ui.ok(None, "projects.update", json!({ "id": f.hq, "name": "Tower" })).await;
+    let mut there = Client::connect(&f.b).await;
+    assert_eq!(there.ok(None, "fleet.get", json!({})).await["role"]["projectName"], json!("Bridge"));
+    f.a.shutdown().await;
+    f.a = f.home_a.start("127.0.0.1:0").await;
+    f.ui = Client::connect(&f.a).await;
+    assert_eq!(f.ui.ok(None, "fleet.get", json!({})).await["role"]["projectName"], json!("Tower"));
+    f.link.send_replace(true);
+    let role = there.until(None, "fleet.get", json!({}), named("Tower")).await["role"].clone();
+    assert_eq!((&role["agentId"], &role["since"]), (&json!(x), &since), "the same role");
+    let state = f.ui.until(None, "fleet.get", json!({}), |s| s["hosts"][0]["state"] == "joined").await;
+    assert_eq!(state["role"], role);
+
+    // It still leads there, under its new name.
+    let set = json!([{ "tool": "coocoo_agent_set", "args": { "host": f.b_id, "agentId": f.c, "title": "Pat" } }]);
+    let answer = f.ui.result(None, &x, set).await;
+    assert!(answer.contains("Pat") && !answer.contains("ERROR"), "{answer}");
+    let theirs = f.ui.chat(b, &f.c, "notice").await.join("\n");
+    assert!(theirs.contains("Changed by the Fleet Coordinator (“Tower” on renamed-a)"), "{theirs}");
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     let mut f = Fleet::new("role").await;
     let agent = |id: &str, fleet: bool| json!({ "actor": "agent", "agentId": id, "fleet": fleet });

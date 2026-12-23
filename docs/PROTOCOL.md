@@ -560,7 +560,8 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   `fleet.leave` instead, which clears what an earlier link left. When hosts are linked that have one
   each, neither is replaced: each leads the hosts that follow it, the other host is `conflict`, and
   clients show both until the user switches one off; then the remaining one joins by itself.
-  Unlinking a host (`hosts.remove`) sends `fleet.leave` first. The role ends when its coordinator is
+  When its project is renamed, the new `projectName` goes to the linked hosts the same way, with
+  `fleet.join`. Unlinking a host (`hosts.remove`) sends `fleet.leave` first. The role ends when its coordinator is
   switched off, or its agent is archived or deleted.
 - **Who may call.** Checked by the daemon that owns the target. *User*: an origin with actor `user`.
   *Linked daemon*: a call over a peer link without origin; it acts for its own host only (the id the
