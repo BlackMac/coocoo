@@ -53,7 +53,7 @@ pub struct Registered {
 }
 
 /// `path` as an absolute one of this host.
-fn absolute(path: &str) -> ApiResult<PathBuf> {
+pub fn absolute(path: &str) -> ApiResult<PathBuf> {
     let path = path.trim();
     if !(path.starts_with('/') || path == "~" || path.starts_with("~/")) {
         return Err(ApiError::invalid(format!("`{path}` is not an absolute path: give the full path on that host, or start with `~/`")));

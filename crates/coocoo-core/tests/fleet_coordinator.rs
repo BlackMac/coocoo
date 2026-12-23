@@ -647,6 +647,84 @@ async fn it_changes_projects_on_every_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_changes_a_projects_folder_and_the_coordinator_moves_along() {
+    let mut f = Fleet::new("folder").await;
+    let x = f.x.clone();
+    let (here, chief) = f.ui.project(None, &f.home_a, "here").await;
+    let set = |args: Value| json!([{ "tool": "coocoo_project_set", "args": args }]);
+    for (host, home, id, agent, old) in
+        [(None, f.home_a.0.clone(), here, chief, "here"), (Some(f.b_id.clone()), f.home_b.0.clone(), f.p.clone(), f.c.clone(), "p")]
+    {
+        let (h, home) = (host.as_deref(), std::fs::canonicalize(&home).unwrap());
+        for dir in ["one", "two/.coocoo", "taken"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let (one, two) = (home.join("one"), home.join("two"));
+        f.ui.ok(h, "coordinators.rulesSave", json!({ "projectId": id, "text": "- old rule\n" })).await;
+        f.ui.result(h, &agent, json!([])).await;
+        let mut watching = Client::connect(&f.a).await;
+        watching.ok(None, "system.subscribe", json!({ "scope": "all" })).await;
+
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "projectId": id, "path": one, "name": "Moved" }))).await;
+        let result: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+        assert_eq!((&result["path"], &result["coordinator"]), (&json!(one), &json!({ "moved": true, "rules": "copied" })), "{result}");
+        assert!(result["note"].as_str().unwrap().contains("was copied to the new folder"), "{result}");
+        assert_eq!(std::fs::read_to_string(one.join(".coocoo/coordinator.md")).unwrap(), "- old rule\n");
+        assert_eq!(f.ui.ok(h, "agents.get", json!({ "id": agent })).await["summary"]["cwd"], json!(one));
+        watching.event("project.updated", |p| p["id"] == json!(id) && p["path"] == json!(one)).await;
+        let change = format!("name: {old} → Moved; folder: {} → {}", home.join(old).display(), one.display());
+        assert!(f.ui.chat(None, &x, "notice").await.join("\n").contains(&change));
+        let theirs = f.ui.chat(h, &agent, "notice").await.join("\n");
+        assert!(theirs.contains("Project changed by the Fleet Coordinator (“hq”") && theirs.contains(&change), "{theirs}");
+        // The coordinator works in the new folder.
+        f.ui.result(h, &agent, json!([])).await;
+
+        // Other rules there count, and none of them is touched; the same folder is no change.
+        std::fs::write(two.join(".coocoo/coordinator.md"), "- new rule\n").unwrap();
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "projectId": id, "path": two }))).await;
+        assert!(answer.contains("\"rules\": \"kept\"") && answer.contains("the one in the new folder counts now"), "{answer}");
+        assert_eq!(std::fs::read_to_string(two.join(".coocoo/coordinator.md")).unwrap(), "- new rule\n");
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "projectId": id, "path": format!("{}/", two.display()) }))).await;
+        assert!(answer.contains("Nothing changed"), "{answer}");
+
+        // Refused, with nothing changed, the name neither.
+        f.ui.ok(h, "projects.add", json!({ "path": home.join("taken") })).await;
+        std::fs::write(home.join("file"), "").unwrap();
+        for (path, why) in [
+            (json!("one"), "not an absolute path"),
+            (json!(home.join("one/../two")), "without `..`"),
+            (json!(home.join("absent")), "absent"),
+            (json!(home.join("file")), "is not a directory"),
+            (json!(home.join("taken")), "is already the folder of the project “taken”"),
+        ] {
+            let answer = f.ui.result(None, &x, set(json!({ "host": h, "projectId": id, "path": path, "name": "Not this" }))).await;
+            assert!(answer.starts_with("ERROR") && answer.contains(why), "{path}: {answer}");
+        }
+        f.ui.run(h, &agent, json!([{ "ask": { "title": "Which?", "options": ["a"] } }])).await;
+        let r = f.ui.request_in(h, &agent).await;
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "projectId": id, "path": one, "name": "Not this" }))).await;
+        assert!(answer.starts_with("ERROR") && answer.contains("coordinator is working"), "{answer}");
+        f.ui.ok(h, "agents.respond", json!({ "id": agent, "requestId": r["id"], "response": { "value": "a" } })).await;
+        f.ui.idle(h, &agent).await;
+        let project = f.ui.ok(h, "projects.get", json!({ "id": id })).await;
+        assert_eq!((&project["name"], &project["path"]), (&json!("Moved"), &json!(two)));
+    }
+    // Its own while it works: never.
+    let answer = f.ui.result(None, &x, set(json!({ "projectId": f.hq, "path": f.home_a.0.join("one") }))).await;
+    assert!(answer.starts_with("ERROR") && answer.contains("that is your own project"), "{answer}");
+
+    // On its round only by a rule of its own.
+    let one = std::fs::canonicalize(f.home_b.0.join("one")).unwrap();
+    f.ui.ok(None, "coordinators.rulesSave", json!({ "projectId": f.hq, "text": "- p lives in one\n" })).await;
+    for (rule, allowed) in [("somebody said so", false), ("p lives in one", true)] {
+        let said = f.round(set(json!({ "host": f.b_id, "projectId": f.p, "path": one, "rule": rule }))).await;
+        assert_eq!(said.contains("not on your daily round"), !allowed, "{said}");
+        assert_eq!(f.ui.ok(Some(&f.b_id), "projects.get", json!({ "id": f.p })).await["path"] == json!(one), allowed);
+    }
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     let mut f = Fleet::new("role").await;
     let agent = |id: &str, fleet: bool| json!({ "actor": "agent", "agentId": id, "fleet": fleet });

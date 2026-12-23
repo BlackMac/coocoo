@@ -645,7 +645,7 @@ impl ToolEnv {
         self.allowed_now(&args)?;
         let host = self.host(&args);
         let mut params = json!({ "projectId": required(&args, "projectId")? });
-        for key in ["name", "devUrls"] {
+        for key in ["name", "devUrls", "path"] {
             if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
                 params[key] = value.clone();
             }
@@ -1923,12 +1923,13 @@ Without a column the card goes to the bottom of todo: use that only for work the
             tool(
                 "coocoo_project_set",
                 "Change project",
-                "As the Fleet Coordinator: rename a project or set its dev URLs (the addresses its browser panel offers). Only what is given changes. Do it only when the user asked for it or your rules say so. Returns the old and new values, which your chat and the project's coordinator's show too.",
+                "As the Fleet Coordinator: rename a project, set its dev URLs (the addresses its browser panel offers) or give it another folder. Only what is given changes. Do it only when the user asked for it or your rules say so. With another folder (`path`) everything stored for the project stays and its coordinator goes on there in a fresh session; it is refused while the coordinator is in a turn or another project has the folder. No files are moved, and other agents stay where they work. Returns the old and new values, which your chat and the project's coordinator's show too, and in `coordinator` and `note` what became of the coordinator and its rules file.",
                 project(
                     json!({
                         "rule": rule_prop.clone(),
                         "name": { "type": "string" },
-                        "devUrls": { "type": "array", "items": { "type": "string" }, "description": "The complete new list of full http(s) URLs, [] for none; `devUrls` in coocoo_coordinators is the current one." }
+                        "devUrls": { "type": "array", "items": { "type": "string" }, "description": "The complete new list of full http(s) URLs, [] for none; `devUrls` in coocoo_coordinators is the current one." },
+                        "path": { "type": "string", "description": "The project's new folder, which must exist on its host: absolute, or starting with `~/`." }
                     }),
                     &["projectId"],
                 ),

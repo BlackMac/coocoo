@@ -18,7 +18,7 @@ mod stats;
 mod terminal;
 mod watch;
 
-pub use register::{Register, Registered, Repository};
+pub use register::{Register, Registered, Repository, absolute};
 pub use terminal::Terminals;
 
 use std::collections::HashMap;

@@ -548,7 +548,7 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 | `fleet.rulesSave` | Fleet Coordinator | `{ projectId, revision, text }` | `{ project, revision, text (changed lines) }`; `conflict`, nothing written, when the file is no longer the one with `revision` |
 | `fleet.round` | Fleet Coordinator | `{ projectId }` | as `coordinators.run` |
 | `fleet.projectAdd` | Fleet Coordinator | `{ path, name?, create?: bool, gitInit?: bool, cloneUrl? }`, other fields are refused | `{ projectId, host, hostName, name, path, new: bool, folderCreated: bool, git: "none" \| "present" \| "initialized" \| "cloned", coordinator \| null, note? }` — see “Adding projects” |
-| `fleet.projectSet` | Fleet Coordinator | `{ projectId, name?, devUrls? }`, other fields are refused | `{ projectId, host, was (its name before), name, path, devUrls, changes: { setting, old, new }[], text }` — see “Changing projects” |
+| `fleet.projectSet` | Fleet Coordinator | `{ projectId, name?, devUrls?, path? }`, other fields are refused | `{ projectId, host, was (its name before), name, path, devUrls, changes: { setting, old, new }[], text, coordinator?: { moved: bool, rules: "none" \| "copied" \| "kept" }, note? }` — see “Changing projects” |
 | `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator, `requestId` a request in its chat; a copy it passed on stands for the original. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
 
 - **One at most.** Every host stores the one it follows in `<data_dir>/fleet.json`, and the first one
@@ -577,8 +577,12 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   nothing is changed. Errors say why (`invalid_params`, `not_found`, `forbidden` for file permissions,
   `conflict`, `unavailable` without git); directories a failed call made are removed again while empty,
   nothing older is touched. It is a method of its own because older daemons ignore unknown fields.
-- **Changing projects** (`fleet.projectSet`, handled in `coocoo-core`) does what `projects.update` does
-  for a client; `devUrls` replaces the list. Everything is checked before anything changes:
+- **Changing projects** (`fleet.projectSet`, handled in `coocoo-core`) does what `projects.update` and
+  `projects.setPath` do for a client; `devUrls` replaces the list. `path` is absolute or starts with
+  `~/`, without `..`, and goes by the same checks (`not_found`, `conflict` for a folder another project
+  has and while the coordinator is in a turn, so always for the Fleet Coordinator's own project);
+  `coordinator` and `note` say what became of the coordinator and its rules. Everything is checked
+  before anything changes:
   `invalid_params` for an empty name or one with line breaks, for a dev URL that is no full http(s)
   URL or given twice, and when there is nothing to change. `project.updated` goes out as usual.
 - **Tools.** `coocoo_coordinators`, `coocoo_project_add`, `coocoo_project_set`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,

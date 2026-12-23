@@ -16,7 +16,7 @@ use coocoo_proto::{
     ApiError, ApiResult, ConnSink, Emitter, FolderChange, HostInfo, HostKind, Orchestrator, PROTOCOL_VERSION, Paths, Project, Response, RulesMove,
     events,
 };
-use coocoo_workspace::{Registered, Repository, Stats, Terminals, Workspace};
+use coocoo_workspace::{Registered, Repository, Stats, Terminals, Workspace, absolute};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde::Serialize;
@@ -366,11 +366,12 @@ impl App {
             project_id: String,
             name: Option<String>,
             dev_urls: Option<Vec<String>>,
+            path: Option<String>,
         }
         let caller = self.agents.require_fleet_coordinator()?;
-        let P { project_id, name, dev_urls } = params(p)?;
-        if name.is_none() && dev_urls.is_none() {
-            return Err(ApiError::invalid("nothing to change: give `name` or `devUrls`"));
+        let P { project_id, name, dev_urls, path } = params(p)?;
+        if name.is_none() && dev_urls.is_none() && path.is_none() {
+            return Err(ApiError::invalid("nothing to change: give `name`, `devUrls` or `path`"));
         }
         // Everything is checked before anything changes.
         if name.as_deref().is_some_and(|name| name.trim().is_empty() || name.contains(char::is_control)) {
@@ -380,7 +381,16 @@ impl App {
             check_dev_urls(urls)?;
         }
         let before: Project = serde_json::from_value(self.workspace.dispatch("projects.get", json!({ "id": project_id })).await?)?;
+        let path = path.as_deref().map(absolute).transpose()?;
         let mut after = before.clone();
+        let mut folder = None;
+        // First, as this is what may still be refused.
+        if let Some(path) = path {
+            let own = self.agents.coordinator_agent(&project_id).as_deref() == Some(caller.as_str());
+            let change = self.change_folder(&project_id, &path.to_string_lossy(), own).await?;
+            after = change.project.clone();
+            folder = (before.path != after.path).then_some(change);
+        }
         if name.is_some() || dev_urls.is_some() {
             let update = json!({ "id": project_id, "name": name, "devUrls": dev_urls });
             after = serde_json::from_value(self.workspace.dispatch("projects.update", update).await?)?;
@@ -388,12 +398,15 @@ impl App {
 
         let urls = |p: &Project| if p.dev_urls.is_empty() { "none".to_owned() } else { p.dev_urls.join(", ") };
         let changes: Vec<(&str, String, String)> =
-            [("name", before.name.clone(), after.name.clone()), ("dev URLs", urls(&before), urls(&after))].into_iter().filter(|(_, old, new)| old != new).collect();
+            [("name", before.name.clone(), after.name.clone()), ("dev URLs", urls(&before), urls(&after)), ("folder", before.path.clone(), after.path.clone())]
+                .into_iter()
+                .filter(|(_, old, new)| old != new)
+                .collect();
         let text = changes.iter().map(|(what, old, new)| format!("{what}: {old} → {new}")).collect::<Vec<_>>().join("; ");
         if !text.is_empty() {
             self.agents.fleet_project_changed(&caller, &project_id, &text).await;
         }
-        Ok(json!({
+        let mut result = json!({
             "projectId": project_id,
             "host": self.host_id,
             "was": before.name,
@@ -402,7 +415,22 @@ impl App {
             "devUrls": after.dev_urls,
             "changes": changes.iter().map(|(what, old, new)| json!({ "setting": what, "old": old, "new": new })).collect::<Vec<_>>(),
             "text": text,
-        }))
+        });
+        if let Some(FolderChange { coordinator_moved, rules, .. }) = folder {
+            result["coordinator"] = json!({ "moved": coordinator_moved, "rules": rules });
+            let moved = if coordinator_moved {
+                "The coordinator goes on in the new folder with its next message, in a fresh session with a note about its chat so far."
+            } else {
+                "There was no coordinator to move along."
+            };
+            let rules = match rules {
+                RulesMove::None => "No rules file was copied: the old folder has none, or the new one has the same.",
+                RulesMove::Copied => "Its rules file .coocoo/coordinator.md was copied to the new folder; the original stays.",
+                RulesMove::Kept => "Both folders have a .coocoo/coordinator.md with different rules: the one in the new folder counts now, the old one was left as it is.",
+            };
+            result["note"] = json!(format!("{moved} {rules} Nothing else was copied or moved, and other agents stay where they work."));
+        }
+        Ok(result)
     }
 
     /// `projects.setPath`: the project gets another folder, its coordinator moves along
@@ -415,11 +443,19 @@ impl App {
             path: String,
         }
         let P { id, path } = params(p)?;
-        let (project, path) = self.workspace.check_folder(&id, &path).await?;
+        ok(self.change_folder(&id, &path, false).await?)
+    }
+
+    /// `own`: the project's coordinator itself asks for it, in the middle of a turn.
+    async fn change_folder(&self, id: &str, path: &str, own: bool) -> ApiResult<FolderChange> {
+        let (project, path) = self.workspace.check_folder(id, path).await?;
         if project.path == path {
-            return ok(FolderChange { project, coordinator_moved: false, rules: RulesMove::None });
+            return Ok(FolderChange { project, coordinator_moved: false, rules: RulesMove::None });
         }
-        ok(self.agents.change_project_folder(&project, &path, self.workspace.set_folder(&id, &path)).await?)
+        if own {
+            return Err(ApiError::conflict("that is your own project: its folder cannot change while you are in a turn; the user can do it afterwards (Change folder… in the project's menu)"));
+        }
+        self.agents.change_project_folder(&project, &path, self.workspace.set_folder(id, &path)).await
     }
 
     async fn system(self: &Arc<Self>, caller: &Caller, method: &str, p: Value) -> ApiResult<Value> {
