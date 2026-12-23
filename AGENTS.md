@@ -13,5 +13,11 @@
   and `COOCOO_HOME=… target/debug/coocoo serve --listen 127.0.0.1:7499`. Drive it over
   `ws://127.0.0.1:7499/ws?token=…` (`{id, method, params}`) or open `http://127.0.0.1:7499/#token=…`.
   Remove the test home and the `~/.omp/agent/sessions/*` directories of the test paths afterwards.
+- **Release**: after green checks, a commit `Version X.Y.Z` (`Cargo.toml`, `Cargo.lock`, `ui/package.json`,
+  `ui/package-lock.json`) on `master`, tag `vX.Y.Z`, push both; `desktop-release.yml` builds and publishes
+  (check all files and `latest.json`). No test CI: for macOS push a temporary branch with a throwaway workflow.
+- **Rollout on homebase** (this host): put the binary from the release's `coocoo-linux-x86_64.tar.gz` at
+  `~/.local/bin/coocoo` (`mv`, old one as `coocoo.prev`), then `systemctl --user restart coocoo`, only when no
+  other agent is starting, running or waiting: a restart interrupts all of them, you included.
 - **Shared checkout**: other agents may work here at the same time. Commit only your own changes.
 - **Style**: the user writes German; UI texts, code comments and docs are English.
