@@ -654,6 +654,34 @@ impl ToolEnv {
         Ok(self.changed(result, |env, was, text| env.tell(&format!("Project {} changed: {text}", env.place(host.as_deref(), was)))))
     }
 
+    /// `coocoo_agent_set`: change an agent on any host.
+    fn agent_set(&self, args: Map<String, Value>) -> ToolResult {
+        self.allowed_now(&args)?;
+        let host = self.host(&args);
+        let mut params = json!({ "agentId": required(&args, "agentId")? });
+        for key in ["title", "pinned", "model", "thinking", "hibernate"] {
+            if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                params[key] = value.clone();
+            }
+        }
+        let result = self.fleet_call(host.clone(), "fleet.agentSet", params)?;
+        let project = result["project"].clone();
+        Ok(self.changed(result, |env, was, text| {
+            env.tell(&format!("Agent “{}” of {} changed: {text}", was.as_str().unwrap_or("?"), env.place(host.as_deref(), &project)));
+        }))
+    }
+
+    /// `coocoo_agent_stop`: end the turn of an agent on any host.
+    fn agent_stop(&self, args: Map<String, Value>) -> ToolResult {
+        self.allowed_now(&args)?;
+        let host = self.host(&args);
+        let result = self.fleet_call(host.clone(), "fleet.agentStop", json!({ "agentId": required(&args, "agentId")? }))?;
+        if result["wasInTurn"] == true {
+            self.tell(&format!("Agent “{}” of {} stopped", result["title"].as_str().unwrap_or("?"), self.place(host.as_deref(), &result["project"])));
+        }
+        Ok(text(&result))
+    }
+
     /// The result of a call that changed something, without the `text` and the old name `was`
     /// meant for `tell`, which gets them when anything did change.
     fn changed(&self, mut result: Value, tell: impl FnOnce(&Self, &Value, &str)) -> HostToolOutput {
@@ -1885,6 +1913,14 @@ Without a column the card goes to the bottom of todo: use that only for work the
             properties.extend(schema(extra));
             json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
         };
+        let agent_schema = |extra: Value| {
+            let mut properties = schema(json!({
+                "agentId": { "type": "string", "description": "From coocoo_agents or coocoo_coordinators." },
+                "host": { "type": "string", "description": HOST_PROP }
+            }));
+            properties.extend(schema(extra));
+            json!({ "type": "object", "properties": properties, "required": ["agentId"], "additionalProperties": false })
+        };
         tools.extend([
             tool(
                 "coocoo_coordinators",
@@ -1934,6 +1970,27 @@ Without a column the card goes to the bottom of todo: use that only for work the
                     &["projectId"],
                 ),
                 |env, args, _| env.project_set(args),
+            ),
+            tool(
+                "coocoo_agent_set",
+                "Change agent",
+                "As the Fleet Coordinator: change an agent of any project, coordinators included: title, pin, model, thinking level, or hibernate it (its process ends, the next message resumes it; refused while it works or waits for an answer, and for yourself). Only what is given changes. Do it only when the user asked for it or your rules say so. Returns the old and new values, which your chat and the agent's show too; `thinking` is the level that really applies, and `note` says when that is not the wanted one.",
+                agent_schema(json!({
+                    "rule": rule_prop.clone(),
+                    "title": { "type": "string" },
+                    "pinned": { "type": "boolean", "description": "At the top of the sidebar; not for coordinators." },
+                    "model": { "type": "string", "description": "provider/modelId (coocoo_models with its `host`); another one is refused." },
+                    "thinking": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+                    "hibernate": { "type": "boolean" }
+                })),
+                |env, args, _| env.agent_set(args),
+            ),
+            tool(
+                "coocoo_agent_stop",
+                "Stop agent",
+                "As the Fleet Coordinator: stop the current turn of an agent of any project, as the user's Stop button does. What it did so far stays, its open questions are dropped, and it goes on with the next message. Do it only when the user asked for it or your rules say so. Returns `wasInTurn`, `stopped` and the `status` afterwards; both chats show it.",
+                agent_schema(json!({ "rule": rule_prop.clone() })),
+                |env, args, _| env.agent_stop(args),
             ),
             tool(
                 "coocoo_coordinator_set",

@@ -226,7 +226,7 @@ fails, nothing hibernates in that round.
 | `agents.rename` | `{ id, title }` | `AgentSummary` |
 | `agents.pin` | `{ id, pinned: bool }` | `AgentSummary` — `pinnedAt` (Unix ms) set when pinned, cleared when unpinned; pinning a pinned agent keeps its `pinnedAt`. Clients list pinned agents first, oldest pin on top |
 | `agents.setModel` | `{ id, model: "provider/id" }` | `AgentSummary` |
-| `agents.setThinking` | `{ id, level }` | `AgentSummary` |
+| `agents.setThinking` | `{ id, level }` | `AgentSummary` — `thinking` is the level omp really uses: one the model lacks becomes another (also after `agents.setModel`). Without a process it is taken as given until the next start |
 | `agents.models` | – | `ModelInfo[]` — omp's model catalog, cached 10 min per host; after the omp binary changed (resolved path, mtime, size) the cache is dropped and only processes started from the new binary are asked. Clients fetch it again when a picker opens and when the host (re)connects |
 | `agents.commands` | `{ id }` | `SlashCommand[]` — the agent's slash-command catalog from omp (`name`, `source` builtin/skill/extension/custom/mcp_prompt/file, `aliases`, `description`, `hint`, `subcommands`), as reported by its process; an agent that never ran one gets it from a throwaway omp in its directory. Builtins that make no sense through Coocoo are left out (`/move` alias `/cd`, `/wt`, `/pin`, `/unpin`, `/trace`, `/stats`, `/browser`, `/export`, `/dump`, `/share`) along with the subcommands `/session delete`, `/todo edit|copy|expand|collapse` and `/advisor configure|dump`; a list-style hint is rebuilt from the remaining subcommands. Sending `/name args` with `agents.prompt` runs the command (one of the left-out builtins is not sent to omp: the agent stays as it is and the timeline gets the `user` item plus an `error` item saying why; `/rename` also sets the agent's title): omp-local ones answer with a `command` timeline item (plain text) after an echoed `user` item; skills and custom commands start a turn |
 | `agents.usage` | `{ provider, model? }` | `ProviderUsage` — the provider's subscription quota on this host from `omp usage --json --provider <provider>`: `windows` (one per window and quota pool, summed over all logged-in accounts: `used` in accounts' worth, earliest `resetsAt`; `name` labels a pool only some models draw from, such as an Anthropic tier, Codex Spark or an Antigravity counter like `Gemini`; `gating` marks the windows `model`, the model id within the provider, draws from) and per-account `limits` (`unit` percent/usd/tokens/…, `usedFraction`, `status`, `resetsAt`; a quota omp reports once per routing family is listed once). Empty for pay-per-token providers. Cached 60 s per provider; `unavailable` if omp fails or takes over 20 s |
@@ -549,6 +549,8 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 | `fleet.round` | Fleet Coordinator | `{ projectId }` | as `coordinators.run` |
 | `fleet.projectAdd` | Fleet Coordinator | `{ path, name?, create?: bool, gitInit?: bool, cloneUrl? }`, other fields are refused | `{ projectId, host, hostName, name, path, new: bool, folderCreated: bool, git: "none" \| "present" \| "initialized" \| "cloned", coordinator \| null, note? }` — see “Adding projects” |
 | `fleet.projectSet` | Fleet Coordinator | `{ projectId, name?, devUrls?, path? }`, other fields are refused | `{ projectId, host, was (its name before), name, path, devUrls, changes: { setting, old, new }[], text, coordinator?: { moved: bool, rules: "none" \| "copied" \| "kept" }, note? }` — see “Changing projects” |
+| `fleet.agentSet` | Fleet Coordinator | `{ agentId, title?, pinned?, model?, thinking?, hibernate?: true }`, other fields are refused | `{ agentId, host, project, was (its title before), title, status, model, thinking, changes: { setting, old, new }[], text, note? }` — see “Agents” |
+| `fleet.agentStop` | Fleet Coordinator | `{ agentId }` | `{ agentId, host, project, title, status, model, thinking, wasInTurn: bool, stopped: bool, note? }` |
 | `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator, `requestId` a request in its chat; a copy it passed on stands for the original. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
 
 - **One at most.** Every host stores the one it follows in `<data_dir>/fleet.json`, and the first one
@@ -585,7 +587,17 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   before anything changes:
   `invalid_params` for an empty name or one with line breaks, for a dev URL that is no full http(s)
   URL or given twice, and when there is nothing to change. `project.updated` goes out as usual.
-- **Tools.** `coocoo_coordinators`, `coocoo_project_add`, `coocoo_project_set`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
+- **Agents.** `fleet.agentSet` changes any agent of the called host as `agents.rename`, `agents.pin`,
+  `agents.setModel`, `agents.setThinking` and `agents.hibernate` do for a client, `fleet.agentStop` is
+  `agents.abort`, waits up to 15 s for the turn to end (`stopped`) and says in `note` what may still
+  run. Everything is checked before anything changes: `invalid_params` for an empty title, a model the
+  host does not have, an unknown level (or `auto`), a pin for a coordinator, hibernating or stopping
+  itself; `conflict` for hibernating an agent that works or waits for an answer (a client may) and for
+  anything but title and pin of an archived one. `thinking` is the level omp reports afterwards; `note`
+  says when that is not the wanted one, or that an agent without a process gets it checked only at its
+  next start.
+- **Tools.** `coocoo_coordinators`, `coocoo_project_add`, `coocoo_project_set`, `coocoo_agent_set`,
+  `coocoo_agent_stop`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
   `coocoo_coordinator_rules_save` and `coocoo_coordinator_round`, and `host` for
   `coocoo_request_answer`/`coocoo_request_relay`, which then act on requests in other coordinators'
   chats with the limits described above (secrets, permissions and Coocoo's own confirmations stay
@@ -598,13 +610,13 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   agents wrote is quoted line by line (`> `). No other agent may set up or change a scheduled run
   that prompts it.
 - **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. The
-  tools that add or change projects and change or start other coordinators refuse during it unless `rule` quotes a
+  tools that add or change projects, change or stop agents and change or start other coordinators refuse during it unless `rule` quotes a
   line of its own rules file. It
   is skipped only when nothing happened in its project and no other coordinator was active on a
   reachable host.
 - **Older hosts** answer `unknown_method`: they are `outdated`, the tools say so, and nothing is sent
   to them that they would ignore silently. One that knows the role but not `fleet.projectAdd` (0.20.1
-  and before) or `fleet.projectSet` (0.21.0 and before) is `joined`; the tool that needs the method
+  and before) or `fleet.projectSet`, `fleet.agentSet` and `fleet.agentStop` (0.21.0 and before) is `joined`; the tool that needs the method
   says that the host is too old.
 - **Trust between linked hosts.** A link holds the other daemon's token, and with it everything a
   client of that daemon can do: start agents, read and write files, answer dialogs. A daemon that
@@ -729,7 +741,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   (`agents.prompt` with `meta.context` when given),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
-  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/answer/relay`, `insights.analyze`.
+  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/agentSet/agentStop/answer/relay`, `insights.analyze`.
   `actor` is `user` for a client's request (with `device`, `clientId` from `system.hello`), `agent`
   for a host tool's call (`meta.by` = the agent), and comes with the request when a peer link
   forwards it (`Request.origin`). The daemon's own calls (diff stats, refreshes) are not recorded.

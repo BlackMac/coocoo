@@ -338,6 +338,10 @@ this. It stays that project's coordinator, comes first in the sidebar's *Coordin
   linked host. Its chat and the chat of the project's coordinator show the old and new values. The
   folder changes as with *Change folder…* above: not while the coordinator works, and nothing is moved.
   Its own project's folder only you can change.
+- **Agents.** Ask it to stop an agent of any project on any linked host, to rename, pin or hibernate it,
+  or to change its model or thinking level. It tells you the thinking level that really applies when the
+  model does not have the one you asked for, puts no agent to sleep that is at work, and never stops
+  itself. Both chats show what it did.
 - **Questions.** It answers questions waiting in the other coordinators' chats or passes them on to
   you in its own chat, also ones that come from their agents. The first answer counts everywhere.
   Secrets, permissions and Coocoo's own confirmations stay yours, and a secret is kept only on the

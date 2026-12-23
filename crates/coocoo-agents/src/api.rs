@@ -12,7 +12,7 @@ use coocoo_proto::{
     TimelineItem, WorktreeRef, events,
 };
 use omp_rpc::{
-    AbortCommand, Client, ClientOptions, ConfiguredThinkingLevel, ExtensionUiResponse, GetAvailableCommandsCommand,
+    AbortCommand, Client, ClientOptions, ConfiguredThinkingLevel, ExtensionUiResponse, GetAvailableCommandsCommand, GetStateCommand,
     ImageContent, LitImage, QueuedMessageQueue, RemoveQueuedMessageCommand, RpcInbound, SetModelCommand, SetThinkingLevelCommand,
 };
 use serde::{Deserialize, Serialize};
@@ -910,6 +910,8 @@ impl Agents {
             self.record_model_change(&agent, previous.as_deref(), &model, "user");
         }
         self.push_item(&agent, ItemKind::Notice, format!("Model: {model}")).await;
+        // The new model may lack the level of the old one.
+        self.read_thinking(&agent).await;
         self.changed(&agent);
         ok(agent.summary())
     }
@@ -923,8 +925,21 @@ impl Agents {
             call(client, SetThinkingLevelCommand { level: parsed }).await.map_err(|e| ApiError::invalid(e.message))?;
         }
         agent.state.lock().summary.thinking = Some(level.to_owned());
+        self.read_thinking(&agent).await;
         self.changed(&agent);
         ok(agent.summary())
+    }
+
+    /// Take over the thinking level omp really uses: it accepts one the model lacks and goes on
+    /// with another. That level, and the ones the model takes; `None` when omp cannot be asked.
+    pub(crate) async fn read_thinking(&self, agent: &Agent) -> Option<(Option<String>, Vec<&'static str>)> {
+        let state = call(agent.client()?, GetStateCommand {}).await.inspect_err(|err| tracing::debug!(agent = %agent.id, %err, "get_state failed")).ok()?;
+        let level = state.thinking_level.map(|level| level.as_str().to_owned());
+        if let Some(level) = &level {
+            agent.state.lock().summary.thinking = Some(level.clone());
+        }
+        let accepted = state.thinking_levels.unwrap_or_default().into_iter().map(ConfiguredThinkingLevel::as_str).filter(|level| *level != "auto").collect();
+        Some((level, accepted))
     }
 
     /// Run one RPC command on a throwaway `omp --mode rpc` process in `cwd` (for data only a

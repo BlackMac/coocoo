@@ -19,20 +19,36 @@ const STEP: Duration = Duration::from_secs(20);
 /// An omp whose “model” does what a line `RUN [steps]` of the prompt says, in order:
 /// `{"tool", "args"}` calls a host tool, `{"ask": {select payload}}` opens a dialog, `{"sleep"}`
 /// waits. Its answer is what the steps returned, one per line, or `ok`. Told that a restart cut it
-/// off, it does the steps again.
+/// off, it does the steps again. Its models think at low or high only; `medium` becomes `low`.
 const SCRIPTED_OMP: &str = r#"#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, queue as lines_queue, sys, threading, time
+class Aborted(Exception):
+    pass
+lines, later = lines_queue.Queue(), []
+def pump():
+    for line in sys.stdin:
+        lines.put(json.loads(line))
+    lines.put(None)
+threading.Thread(target=pump, daemon=True).start()
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
+def real(level):
+    return {"minimal": "low", "medium": "low", "xhigh": "high", "max": "high"}.get(level, level)
+level, in_turn, dialog = real(arg("--thinking")), False, None
 def send(frame):
     sys.stdout.write(json.dumps(frame) + "\n")
     sys.stdout.flush()
 send({"type": "ready"})
 queue, n = [], 0
-def read():
-    line = sys.stdin.readline()
-    if not line:
+def read(timeout=None):
+    if later and timeout is None:
+        return later.pop(0)
+    msg = lines.get(timeout=timeout)
+    if msg is None:
         sys.exit(0)
-    return json.loads(line)
+    return msg
 def handle(msg):
+    global level, dialog
     kind, rid = msg.get("type"), msg.get("id")
     if kind in ("host_tool_result", "extension_ui_response"):
         return msg
@@ -42,26 +58,46 @@ def handle(msg):
     if kind == "get_available_models":
         data = {"models": [{"provider": "p", "id": "small"}, {"provider": "p", "id": "big"}]}
     if kind == "set_model":
-        data = {"provider": msg["provider"], "id": msg["modelId"]}
+        data = {"provider": msg["provider"], "id": msg["modelId"], "name": "m", "api": "x", "baseUrl": "", "reasoning": True, "input": [],
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}, "contextWindow": None, "maxTokens": None}
+    if kind == "set_thinking_level":
+        level = real(msg["level"])
+    if kind == "get_state" and level:
+        data = {"sessionId": "s", "thinkingLevel": level, "thinkingLevels": ["off", "auto", "low", "high"]}
     if kind == "prompt":
         data = {"agentInvoked": True}
         queue.append(msg)
     send({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
+    if kind == "abort" and in_turn:
+        if dialog:
+            send({"type": "extension_ui_request", "id": "c" + dialog, "method": "cancel", "targetId": dialog})
+        dialog = None
+        raise Aborted()
 def until(kind, rid):
     while True:
         got = handle(read())
         if got and got["type"] == kind and got["id"] == rid:
             return got
 def step(s):
-    global n
+    global n, dialog
     n += 1
     rid = "s%d" % n
     if "sleep" in s:
-        time.sleep(s["sleep"])
+        end = time.time() + s["sleep"]
+        while time.time() < end:
+            try:
+                msg = read(max(end - time.time(), 0.001))
+            except lines_queue.Empty:
+                break
+            if msg["type"] == "abort":
+                handle(msg)
+            later.append(msg)
         return None
     if "ask" in s:
         send(dict({"type": "extension_ui_request", "id": rid, "method": "select"}, **s["ask"]))
+        dialog = rid
         got = until("extension_ui_response", rid)
+        dialog = None
         return "answer: " + str(got.get("value", "cancelled"))
     send({"type": "host_tool_call", "id": rid, "toolCallId": rid, "toolName": s["tool"], "arguments": s.get("args", {})})
     got = until("host_tool_result", rid)
@@ -77,7 +113,7 @@ while True:
     send({"type": "turn_start"})
     send({"type": "message_start", "message": user, "messageId": "u" + mid})
     send({"type": "message_end", "message": user, "messageId": "u" + mid})
-    said = []
+    said, in_turn, status = [], True, "completed"
     for line in msg["message"].splitlines():
         if "The restart cut off your previous turn" in line and os.path.exists(".cut"):
             line = open(".cut").read()
@@ -85,16 +121,22 @@ while True:
             line = open(".round").read()
         if line.startswith("RUN "):
             open(".cut", "w").write(line)
-            said += [r for r in map(step, json.loads(line[4:])) if r]
+            try:
+                said += [r for r in map(step, json.loads(line[4:])) if r]
+            except Aborted:
+                status = "aborted"
             if os.path.exists(".cut"):
                 os.remove(".cut")
+            if status == "aborted":
+                break
+    in_turn = False
     text = "\n".join(said) or "ok"
     final = {"role": "assistant", "content": [{"type": "text", "text": text}]}
     send({"type": "message_start", "message": {"role": "assistant", "content": []}, "messageId": mid})
     send({"type": "message_end", "message": final, "messageId": mid})
     send({"type": "turn_end", "message": final})
     send({"type": "agent_end", "messages": [user, final]})
-    send({"type": "prompt_result", "id": msg["id"], "agentInvoked": True, "status": "completed", "sessionSettled": True})
+    send({"type": "prompt_result", "id": msg["id"], "agentInvoked": True, "status": status, "sessionSettled": True})
     send({"type": "session_settled"})
 "#;
 
@@ -725,6 +767,154 @@ async fn it_changes_a_projects_folder_and_the_coordinator_moves_along() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_sets_agents_on_every_host() {
+    let mut f = Fleet::new("agents").await;
+    let x = f.x.clone();
+    let (here, _) = f.ui.project(None, &f.home_a, "here").await;
+    let set = |args: Value| json!([{ "tool": "coocoo_agent_set", "args": args }]);
+    for (host, project) in [(None, here), (Some(f.b_id.clone()), f.p.clone())] {
+        let h = host.as_deref();
+        let w = f.ui.ok(h, "agents.create", json!({ "projectId": project, "title": "w", "model": "p/small", "thinking": "low" })).await["id"].as_str().unwrap().to_owned();
+        f.ui.idle(h, &w).await;
+        let mut watching = Client::connect(&f.a).await;
+        watching.ok(None, "system.subscribe", json!({ "scope": "all" })).await;
+
+        let all = json!({ "host": h, "agentId": w, "title": " Worker ", "pinned": true, "model": "p/big", "thinking": "high" });
+        let answer = f.ui.result(None, &x, set(all)).await;
+        let result: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+        assert_eq!(result["changes"], json!([
+            { "setting": "title", "old": "w", "new": "Worker" },
+            { "setting": "pinned", "old": "no", "new": "yes" },
+            { "setting": "model", "old": "p/small", "new": "p/big" },
+            { "setting": "thinking", "old": "low", "new": "high" },
+        ]));
+        assert!(result.get("note").is_none(), "{result}");
+        let s = f.ui.ok(h, "agents.get", json!({ "id": w })).await["summary"].clone();
+        assert_eq!((&s["title"], &s["model"], &s["thinking"], s["pinnedAt"].is_i64()), (&json!("Worker"), &json!("p/big"), &json!("high"), true), "{s}");
+        watching.event("agent.updated", |a| a["id"] == json!(w) && a["title"] == "Worker" && a["thinking"] == "high").await;
+        let change = "title: w → Worker; pinned: no → yes; model: p/small → p/big; thinking: low → high";
+        let mine = f.ui.chat(None, &x, "notice").await.join("\n");
+        assert!(mine.contains("Agent “w” of “") && mine.contains(&format!(" changed: {change}")), "{mine}");
+        let theirs = f.ui.chat(h, &w, "notice").await.join("\n");
+        assert!(theirs.contains("Changed by the Fleet Coordinator (“hq”") && theirs.contains(change), "{theirs}");
+
+        // A level the model lacks: what really applies is reported, also in the UI.
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "agentId": w, "thinking": "medium", "pinned": false }))).await;
+        let result: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+        assert_eq!(result["thinking"], json!("low"));
+        assert!(result["note"].as_str().unwrap().contains("`medium` was asked for, `low` applies. The model takes: off, low, high."), "{result}");
+        let s = f.ui.ok(h, "agents.get", json!({ "id": w })).await["summary"].clone();
+        assert_eq!((&s["thinking"], s.get("pinnedAt")), (&json!("low"), None));
+
+        // Not while it works; then asleep, where the level is only a wish, and awake again.
+        f.ui.run(h, &w, json!([{ "ask": { "title": "Which?", "options": ["a"] } }])).await;
+        let r = f.ui.request_in(h, &w).await;
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "agentId": w, "title": "Not this", "hibernate": true }))).await;
+        assert!(answer.starts_with("ERROR") && answer.contains("hibernating would cut that off"), "{answer}");
+        f.ui.ok(h, "agents.respond", json!({ "id": w, "requestId": r["id"], "response": { "value": "a" } })).await;
+        f.ui.idle(h, &w).await;
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "agentId": w, "hibernate": true }))).await;
+        let result: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+        assert_eq!((&result["title"], &result["status"], &result["changes"][0]["new"]), (&json!("Worker"), &json!("hibernated"), &json!("hibernated")), "{result}");
+        assert!(f.ui.chat(h, &w, "notice").await.join("\n").contains("Hibernated by the Fleet Coordinator"));
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "agentId": w, "hibernate": true }))).await;
+        assert!(answer.contains("Nothing changed") && answer.contains("no process that could be hibernated"), "{answer}");
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "agentId": w, "thinking": "max" }))).await;
+        assert!(answer.contains("Only then omp checks the level"), "{answer}");
+        f.ui.result(h, &w, json!([])).await;
+        assert_eq!(f.ui.ok(h, "agents.get", json!({ "id": w })).await["summary"]["thinking"], json!("high"));
+
+        for (args, why) in [
+            (json!({}), "nothing to change"),
+            (json!({ "hibernate": false }), "nothing to change"),
+            (json!({ "title": " " }), "one line and not empty"),
+            (json!({ "title": "x", "model": "p/huge" }), "this host has no model `p/huge`"),
+            (json!({ "title": "x", "model": "big" }), "this host has no model `big`"),
+            (json!({ "title": "x", "thinking": "deep" }), "unknown thinking level"),
+            (json!({ "title": "x", "thinking": "auto" }), "no fixed thinking level"),
+            (json!({ "title": "x", "agentId": "absent" }), "absent"),
+        ] {
+            let mut args = args;
+            args["host"] = json!(h);
+            if args.get("agentId").is_none() {
+                args["agentId"] = json!(w);
+            }
+            let answer = f.ui.result(None, &x, set(args.clone())).await;
+            assert!(answer.starts_with("ERROR") && answer.contains(why), "{args}: {answer}");
+        }
+        f.ui.ok(h, "agents.archive", json!({ "id": w })).await;
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "agentId": w, "title": "x", "model": "p/small" }))).await;
+        assert!(answer.starts_with("ERROR") && answer.contains("archived"), "{answer}");
+        assert_eq!(f.ui.ok(h, "agents.get", json!({ "id": w })).await["summary"]["title"], json!("Worker"));
+    }
+
+    // Itself: a title, but no sleep in the middle of its turn. Coordinators have no pin.
+    let answer = f.ui.result(None, &x, set(json!({ "agentId": x, "title": "Chief" }))).await;
+    assert!(answer.contains("\"new\": \"Chief\""), "{answer}");
+    let told = f.ui.chat(None, &x, "notice").await.iter().filter(|n| n.contains("→ Chief")).count();
+    assert_eq!(told, 1, "its own chat says it once");
+    assert!(f.ui.result(None, &x, set(json!({ "agentId": x, "hibernate": true }))).await.contains("that is yourself"));
+    assert!(f.ui.result(None, &x, set(json!({ "host": f.b_id, "agentId": f.c, "pinned": true }))).await.contains("cannot be pinned"));
+
+    // On its round only by a rule of its own.
+    f.ui.ok(None, "coordinators.rulesSave", json!({ "projectId": f.hq, "text": "- p's coordinator is called Pat\n" })).await;
+    for (rule, allowed) in [("somebody said so", false), ("p's coordinator is called Pat", true)] {
+        let said = f.round(set(json!({ "host": f.b_id, "agentId": f.c, "title": "Pat", "rule": rule }))).await;
+        assert_eq!(said.contains("not on your daily round"), !allowed, "{said}");
+        let title = f.ui.ok(Some(&f.b_id), "agents.get", json!({ "id": f.c })).await["summary"]["title"].clone();
+        assert_eq!(title == "Pat", allowed, "{title}");
+    }
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_stops_agents_on_every_host_but_never_itself() {
+    let mut f = Fleet::new("stop").await;
+    let x = f.x.clone();
+    let (here, _) = f.ui.project(None, &f.home_a, "here").await;
+    let stop = |args: Value| json!([{ "tool": "coocoo_agent_stop", "args": args }]);
+    for (host, project) in [(None, here), (Some(f.b_id.clone()), f.p.clone())] {
+        let h = host.as_deref();
+        let w = f.ui.ok(h, "agents.create", json!({ "projectId": project, "title": "w" })).await["id"].as_str().unwrap().to_owned();
+        f.ui.idle(h, &w).await;
+        // Working, then waiting for an answer: the turn ends, its dialog goes, and it goes on later.
+        for step in [json!({ "sleep": 60 }), json!({ "ask": { "title": "Which?", "options": ["a"] } })] {
+            f.ui.run(h, &w, json!([step])).await;
+            if step["ask"].is_object() {
+                f.ui.request_in(h, &w).await;
+            } else {
+                f.ui.until(h, "agents.output", json!({ "id": w }), |o| o["status"] == "running").await;
+            }
+            let answer = f.ui.result(None, &x, stop(json!({ "host": h, "agentId": w }))).await;
+            let result: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+            assert_eq!((&result["wasInTurn"], &result["stopped"], &result["status"]), (&json!(true), &json!(true), &json!("idle")), "{result}");
+            assert_eq!(f.ui.ok(h, "agents.get", json!({ "id": w })).await["requests"], json!([]));
+        }
+        assert_eq!(f.ui.chat(None, &x, "notice").await.iter().filter(|n| n.starts_with("Agent “w” of “") && n.ends_with(" stopped")).count(), if h.is_none() { 2 } else { 4 });
+        assert_eq!(f.ui.chat(h, &w, "notice").await.iter().filter(|n| n.starts_with("Stopped by the Fleet Coordinator (“hq”")).count(), 2);
+        assert_eq!(f.ui.result(h, &w, json!([])).await, "ok");
+
+        // Nothing to stop: said, and noted nowhere.
+        let answer = f.ui.result(None, &x, stop(json!({ "host": h, "agentId": w }))).await;
+        assert!(answer.contains("nothing to stop") && answer.contains("\"stopped\": false"), "{answer}");
+        assert_eq!(f.ui.chat(h, &w, "notice").await.iter().filter(|n| n.starts_with("Stopped by")).count(), 2);
+        assert!(f.ui.result(None, &x, stop(json!({ "host": h, "agentId": "absent" }))).await.starts_with("ERROR"));
+    }
+    assert!(f.ui.result(None, &x, stop(json!({ "agentId": x }))).await.contains("that is yourself"));
+
+    // On its round only by a rule of its own.
+    f.ui.ok(None, "coordinators.rulesSave", json!({ "projectId": f.hq, "text": "- stop c in the morning\n" })).await;
+    let b = f.b_id.clone();
+    f.ui.run(Some(&b), &f.c, json!([{ "sleep": 60 }])).await;
+    for (rule, allowed) in [("somebody said so", false), ("stop c in the morning", true)] {
+        let said = f.round(stop(json!({ "host": b, "agentId": f.c, "rule": rule }))).await;
+        assert_eq!(said.contains("not on your daily round"), !allowed, "{said}");
+        assert_eq!(f.ui.ok(Some(&b), "agents.output", json!({ "id": f.c })).await["status"] == "idle", allowed);
+    }
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     let mut f = Fleet::new("role").await;
     let agent = |id: &str, fleet: bool| json!({ "actor": "agent", "agentId": id, "fleet": fleet });
@@ -741,6 +931,8 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
             ("fleet.round", json!({ "projectId": f.p })),
             ("fleet.projectAdd", json!({ "path": f.home_b.0 })),
             ("fleet.projectSet", json!({ "projectId": f.p, "name": "mine" })),
+            ("fleet.agentSet", json!({ "agentId": f.c, "title": "mine" })),
+            ("fleet.agentStop", json!({ "agentId": f.c })),
             ("fleet.answer", json!({ "agentId": f.c, "requestId": "r", "response": {} })),
             ("coordinators.set", set.clone()),
             ("coordinators.rulesSave", json!({ "projectId": f.p, "text": "mine" })),
@@ -758,6 +950,8 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
         for (method, params) in [
             ("fleet.projectAdd", json!({ "path": f.home_b.0 })),
             ("fleet.projectSet", json!({ "projectId": f.p, "name": "mine" })),
+            ("fleet.agentSet", json!({ "agentId": f.c, "title": "mine" })),
+            ("fleet.agentStop", json!({ "agentId": f.c })),
         ] {
             forbidden(a.request(json!({ "method": method, "params": params, "origin": origin })).await);
         }
@@ -765,6 +959,9 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     // Nor a client: the user has methods of their own.
     forbidden(f.ui.call(Some(&f.b_id), "fleet.projectAdd", json!({ "path": f.home_b.0 })).await);
     forbidden(f.ui.call(Some(&f.b_id), "fleet.projectSet", json!({ "projectId": f.p, "name": "mine" })).await);
+    forbidden(f.ui.call(Some(&f.b_id), "fleet.agentSet", json!({ "agentId": f.c, "title": "mine" })).await);
+    forbidden(f.ui.call(Some(&f.b_id), "fleet.agentStop", json!({ "agentId": f.c })).await);
+    assert_eq!(f.ui.ok(Some(&f.b_id), "agents.get", json!({ "id": f.c })).await["summary"]["title"], json!("Coordinator"));
     let projects = f.ui.ok(Some(&f.b_id), "projects.list", json!({})).await;
     assert_eq!((projects.as_array().unwrap().len(), &projects[0]["name"]), (1, &json!("p")));
     // A daemon names only its own, does not replace another one, and reads only its own mail.
@@ -780,7 +977,7 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
 
     // An ordinary coordinator: no tools for it, and another project's requests are not its own.
     let (_, other) = f.ui.project(None, &f.home_a, "other").await;
-    for tool in ["coocoo_coordinators", "coocoo_coordinator_set", "coocoo_project_add", "coocoo_project_set"] {
+    for tool in ["coocoo_coordinators", "coocoo_coordinator_set", "coocoo_project_add", "coocoo_project_set", "coocoo_agent_set", "coocoo_agent_stop"] {
         assert!(f.ui.result(None, &other, json!([{ "tool": tool }])).await.contains("not registered"));
     }
     let answer = json!([{ "tool": "coocoo_request_answer", "args": { "host": f.b_id, "agentId": f.c, "requestId": "r", "response": {} } }]);
@@ -1100,8 +1297,13 @@ async fn an_older_host_is_named_as_such() {
             { "tool": "coocoo_send", "args": { "host": "old", "agentId": "c", "message": "hi" } },
             { "tool": "coocoo_project_add", "args": { "host": "old", "path": "/tmp/p", "create": true, "gitInit": true } },
             { "tool": "coocoo_project_set", "args": { "host": "old", "projectId": "p", "name": "q" } },
+            { "tool": "coocoo_agent_set", "args": { "host": "old", "agentId": "c", "title": "q" } },
+            { "tool": "coocoo_agent_stop", "args": { "host": "old", "agentId": "c" } },
         ]))
         .await;
+    for what in ["change agents", "stop agents"] {
+        assert!(answer.contains(&format!("too old to {what} for the Fleet Coordinator; nothing was changed there")), "{answer}");
+    }
     assert!(answer.contains("too old to change projects for the Fleet Coordinator; nothing was changed there"), "{answer}");
     assert!(answer.contains("too old to add projects for the Fleet Coordinator; nothing was changed there"), "{answer}");
     assert_eq!(answer.matches("runs an older Coocoo that does not know the Fleet Coordinator").count(), 2, "{answer}");
