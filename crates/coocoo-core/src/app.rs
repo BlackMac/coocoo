@@ -289,6 +289,7 @@ impl App {
             "projects" if method == "projects.add" => self.add_project(params).await,
             "projects" if method == "projects.setPath" => self.set_project_path(params).await,
             "fleet" if method == "fleet.projectAdd" => self.fleet_project_add(params).await,
+            "fleet" if method == "fleet.projectSet" => self.fleet_project_set(params).await,
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
             "agents" | "boards" | "schedules" | "secrets" | "coordinators" | "fleet" => self.agents.dispatch(method, params).await,
@@ -354,6 +355,54 @@ impl App {
             result["note"] = json!(notes.join(" "));
         }
         Ok(result)
+    }
+
+    /// `fleet.projectSet`: the Fleet Coordinator changes a project of this host. Unknown fields
+    /// are refused: what a newer host asks for must not be dropped silently.
+    async fn fleet_project_set(&self, p: Value) -> ApiResult<Value> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct P {
+            project_id: String,
+            name: Option<String>,
+            dev_urls: Option<Vec<String>>,
+        }
+        let caller = self.agents.require_fleet_coordinator()?;
+        let P { project_id, name, dev_urls } = params(p)?;
+        if name.is_none() && dev_urls.is_none() {
+            return Err(ApiError::invalid("nothing to change: give `name` or `devUrls`"));
+        }
+        // Everything is checked before anything changes.
+        if name.as_deref().is_some_and(|name| name.trim().is_empty() || name.contains(char::is_control)) {
+            return Err(ApiError::invalid("`name` must be one line and not empty"));
+        }
+        if let Some(urls) = &dev_urls {
+            check_dev_urls(urls)?;
+        }
+        let before: Project = serde_json::from_value(self.workspace.dispatch("projects.get", json!({ "id": project_id })).await?)?;
+        let mut after = before.clone();
+        if name.is_some() || dev_urls.is_some() {
+            let update = json!({ "id": project_id, "name": name, "devUrls": dev_urls });
+            after = serde_json::from_value(self.workspace.dispatch("projects.update", update).await?)?;
+        }
+
+        let urls = |p: &Project| if p.dev_urls.is_empty() { "none".to_owned() } else { p.dev_urls.join(", ") };
+        let changes: Vec<(&str, String, String)> =
+            [("name", before.name.clone(), after.name.clone()), ("dev URLs", urls(&before), urls(&after))].into_iter().filter(|(_, old, new)| old != new).collect();
+        let text = changes.iter().map(|(what, old, new)| format!("{what}: {old} → {new}")).collect::<Vec<_>>().join("; ");
+        if !text.is_empty() {
+            self.agents.fleet_project_changed(&caller, &project_id, &text).await;
+        }
+        Ok(json!({
+            "projectId": project_id,
+            "host": self.host_id,
+            "was": before.name,
+            "name": after.name,
+            "path": after.path,
+            "devUrls": after.dev_urls,
+            "changes": changes.iter().map(|(what, old, new)| json!({ "setting": what, "old": old, "new": new })).collect::<Vec<_>>(),
+            "text": text,
+        }))
     }
 
     /// `projects.setPath`: the project gets another folder, its coordinator moves along
@@ -659,4 +708,19 @@ impl Orchestrator for Orch {
     fn local_host_id(&self) -> String {
         self.host_id.clone()
     }
+}
+
+/// Dev URLs as an agent may set them: whole, one per address (clients key their list by them).
+fn check_dev_urls(urls: &[String]) -> ApiResult<()> {
+    for (at, url) in urls.iter().enumerate() {
+        let url = url.trim();
+        let host = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"));
+        if host.is_none_or(str::is_empty) || url.contains(|c: char| c.is_whitespace() || c.is_control()) {
+            return Err(ApiError::invalid(format!("`{url}` is not a full http(s) URL, like http://localhost:5173")));
+        }
+        if urls[..at].iter().any(|other| other.trim() == url) {
+            return Err(ApiError::invalid(format!("`{url}` is in `devUrls` twice")));
+        }
+    }
+    Ok(())
 }

@@ -334,6 +334,8 @@ this. It stays that project's coordinator, comes first in the sidebar's *Coordin
   and hand work to right away. A folder that is a project already stays as it is, existing files are
   never touched, and its chat shows what it added. The host the project goes to must run a Coocoo that
   knows this too; an older one is named as such.
+- **Changing projects.** Ask it to rename a project or to set its dev URLs, on any linked host. Its chat
+  and the chat of the project's coordinator show the old and new values.
 - **Questions.** It answers questions waiting in the other coordinators' chats or passes them on to
   you in its own chat, also ones that come from their agents. The first answer counts everywhere.
   Secrets, permissions and Coocoo's own confirmations stay yours, and a secret is kept only on the

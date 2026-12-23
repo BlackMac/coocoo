@@ -640,6 +640,35 @@ impl ToolEnv {
         Ok(text(&result))
     }
 
+    /// `coocoo_project_set`: change a project on any host.
+    fn project_set(&self, args: Map<String, Value>) -> ToolResult {
+        self.allowed_now(&args)?;
+        let host = self.host(&args);
+        let mut params = json!({ "projectId": required(&args, "projectId")? });
+        for key in ["name", "devUrls"] {
+            if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                params[key] = value.clone();
+            }
+        }
+        let result = self.fleet_call(host.clone(), "fleet.projectSet", params)?;
+        Ok(self.changed(result, |env, was, text| env.tell(&format!("Project {} changed: {text}", env.place(host.as_deref(), was)))))
+    }
+
+    /// The result of a call that changed something, without the `text` and the old name `was`
+    /// meant for `tell`, which gets them when anything did change.
+    fn changed(&self, mut result: Value, tell: impl FnOnce(&Self, &Value, &str)) -> HostToolOutput {
+        let map = result.as_object_mut().map(|map| (map.remove("text"), map.remove("was")));
+        let (changes, was) = map.unwrap_or_default();
+        match changes.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty()) {
+            Some(changes) => tell(self, &was.unwrap_or_default(), changes),
+            None => {
+                let more = result["note"].as_str().map(|note| format!(" {note}")).unwrap_or_default();
+                result["note"] = json!(format!("Nothing changed: that is how it was already.{more}"));
+            }
+        }
+        text(&result)
+    }
+
     fn coordinator_set(&self, args: Map<String, Value>) -> ToolResult {
         self.allowed_now(&args)?;
         let host = self.host(&args);
@@ -1890,6 +1919,20 @@ Without a column the card goes to the bottom of todo: use that only for work the
                     "additionalProperties": false
                 }),
                 |env, args, _| env.project_add(args),
+            ),
+            tool(
+                "coocoo_project_set",
+                "Change project",
+                "As the Fleet Coordinator: rename a project or set its dev URLs (the addresses its browser panel offers). Only what is given changes. Do it only when the user asked for it or your rules say so. Returns the old and new values, which your chat and the project's coordinator's show too.",
+                project(
+                    json!({
+                        "rule": rule_prop.clone(),
+                        "name": { "type": "string" },
+                        "devUrls": { "type": "array", "items": { "type": "string" }, "description": "The complete new list of full http(s) URLs, [] for none; `devUrls` in coocoo_coordinators is the current one." }
+                    }),
+                    &["projectId"],
+                ),
+                |env, args, _| env.project_set(args),
             ),
             tool(
                 "coocoo_coordinator_set",

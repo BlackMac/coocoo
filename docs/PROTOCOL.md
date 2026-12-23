@@ -542,12 +542,13 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 | `fleet.join` / `fleet.leave` | linked daemon | `{ role }` / – | `FleetState` afterwards |
 | `fleet.mail` | linked daemon | `{ ack? }` | see “Reports from linked hosts” |
 | `fleet.respond` / `fleet.provide` | linked daemon | `{ agentId, requestId, response }` / `{ agentId, requestId, value }` | `{}` — the user's answer to a request that was passed on to an agent of that host; only for such requests |
-| `fleet.coordinators` | Fleet Coordinator | `{ reports? }` | `{ projects: { projectId, project, path, note?, coordinator \| null }[] }` — with settings, state, rounds, rules length, open `requests` (its own, and copies it passed on with `passedOnFrom`) and on demand the latest `coordinator-report` card |
+| `fleet.coordinators` | Fleet Coordinator | `{ reports? }` | `{ projects: { projectId, project, path, note?, coordinator \| null }[] }` — with settings, state, rounds, rules length, open `requests` (its own, and copies it passed on with `passedOnFrom`), the project's `devUrls` if it has any, and on demand the latest `coordinator-report` card |
 | `fleet.configure` | Fleet Coordinator | as `coordinators.set` | `{ project, agentId, changes: { setting, old, new }[], text }`; `invalid_params` for a model the host does not have |
 | `fleet.rules` | Fleet Coordinator | `{ projectId }` | as `coordinators.rules`, plus `revision` |
 | `fleet.rulesSave` | Fleet Coordinator | `{ projectId, revision, text }` | `{ project, revision, text (changed lines) }`; `conflict`, nothing written, when the file is no longer the one with `revision` |
 | `fleet.round` | Fleet Coordinator | `{ projectId }` | as `coordinators.run` |
 | `fleet.projectAdd` | Fleet Coordinator | `{ path, name?, create?: bool, gitInit?: bool, cloneUrl? }`, other fields are refused | `{ projectId, host, hostName, name, path, new: bool, folderCreated: bool, git: "none" \| "present" \| "initialized" \| "cloned", coordinator \| null, note? }` — see “Adding projects” |
+| `fleet.projectSet` | Fleet Coordinator | `{ projectId, name?, devUrls? }`, other fields are refused | `{ projectId, host, was (its name before), name, path, devUrls, changes: { setting, old, new }[], text }` — see “Changing projects” |
 | `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator, `requestId` a request in its chat; a copy it passed on stands for the original. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
 
 - **One at most.** Every host stores the one it follows in `<data_dir>/fleet.json`, and the first one
@@ -576,7 +577,11 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   nothing is changed. Errors say why (`invalid_params`, `not_found`, `forbidden` for file permissions,
   `conflict`, `unavailable` without git); directories a failed call made are removed again while empty,
   nothing older is touched. It is a method of its own because older daemons ignore unknown fields.
-- **Tools.** `coocoo_coordinators`, `coocoo_project_add`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
+- **Changing projects** (`fleet.projectSet`, handled in `coocoo-core`) does what `projects.update` does
+  for a client; `devUrls` replaces the list. Everything is checked before anything changes:
+  `invalid_params` for an empty name or one with line breaks, for a dev URL that is no full http(s)
+  URL or given twice, and when there is nothing to change. `project.updated` goes out as usual.
+- **Tools.** `coocoo_coordinators`, `coocoo_project_add`, `coocoo_project_set`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
   `coocoo_coordinator_rules_save` and `coocoo_coordinator_round`, and `host` for
   `coocoo_request_answer`/`coocoo_request_relay`, which then act on requests in other coordinators'
   chats with the limits described above (secrets, permissions and Coocoo's own confirmations stay
@@ -589,13 +594,14 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   agents wrote is quoted line by line (`> `). No other agent may set up or change a scheduled run
   that prompts it.
 - **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. The
-  tools that add projects and change or start other coordinators refuse during it unless `rule` quotes a
+  tools that add or change projects and change or start other coordinators refuse during it unless `rule` quotes a
   line of its own rules file. It
   is skipped only when nothing happened in its project and no other coordinator was active on a
   reachable host.
 - **Older hosts** answer `unknown_method`: they are `outdated`, the tools say so, and nothing is sent
   to them that they would ignore silently. One that knows the role but not `fleet.projectAdd` (0.20.1
-  and before) is `joined`; `coocoo_project_add` says that it is too old.
+  and before) or `fleet.projectSet` (0.21.0 and before) is `joined`; the tool that needs the method
+  says that the host is too old.
 - **Trust between linked hosts.** A link holds the other daemon's token, and with it everything a
   client of that daemon can do: start agents, read and write files, answer dialogs. A daemon that
   was taken over could name any of its agents the Fleet Coordinator of the hosts it is linked to, or
@@ -719,7 +725,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   (`agents.prompt` with `meta.context` when given),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
-  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/answer/relay`, `insights.analyze`.
+  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/answer/relay`, `insights.analyze`.
   `actor` is `user` for a client's request (with `device`, `clientId` from `system.hello`), `agent`
   for a host tool's call (`meta.by` = the agent), and comes with the request when a peer link
   forwards it (`Request.origin`). The daemon's own calls (diff stats, refreshes) are not recorded.

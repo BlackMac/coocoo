@@ -228,6 +228,20 @@ impl Client {
         }
     }
 
+    /// The data of the next event `name` that `wanted` accepts (after `system.subscribe`).
+    async fn event(&mut self, name: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let wait = async {
+            loop {
+                let Message::Text(text) = self.ws.next().await.expect("socket closed").unwrap() else { continue };
+                let event: Value = serde_json::from_str(text.as_str()).unwrap();
+                if event["event"] == name && wanted(&event["data"]) {
+                    return event["data"].clone();
+                }
+            }
+        };
+        tokio::time::timeout(STEP, wait).await.unwrap_or_else(|_| panic!("no {name}"))
+    }
+
     /// Texts of `kind` in the agent's chat.
     async fn chat(&mut self, host: Option<&str>, agent: &str, kind: &str) -> Vec<String> {
         let page = self.ok(host, "agents.timeline", json!({ "id": agent, "limit": 2000 })).await;
@@ -305,6 +319,16 @@ impl Fleet {
         let state = ui.ok(None, "fleet.set", json!({ "projectId": hq, "enabled": true })).await;
         assert_eq!((&state["role"]["agentId"], &state["hosts"][0]["state"]), (&json!(x), &json!("joined")), "{state}");
         Fleet { a, b, b_id, ui, hq, x, p, c, link, home_a, home_b }
+    }
+
+    /// What it says after a round in which it takes `steps`.
+    async fn round(&mut self, steps: Value) -> String {
+        let file = self.home_a.0.join("hq/.round");
+        std::fs::write(&file, format!("RUN {steps}")).unwrap();
+        self.ui.ok(None, "coordinators.run", json!({ "projectId": self.hq })).await;
+        let said = self.ui.idle(None, &self.x).await;
+        std::fs::remove_file(file).unwrap();
+        said
     }
 
     async fn stop(self) {
@@ -548,6 +572,81 @@ async fn adding_a_project_fails_with_a_reason_and_leaves_no_trace() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn it_changes_projects_on_every_host() {
+    let mut f = Fleet::new("set").await;
+    let x = f.x.clone();
+    let (here, chief) = f.ui.project(None, &f.home_a, "here").await;
+    let set = |args: Value| json!([{ "tool": "coocoo_project_set", "args": args }]);
+    for (host, id, agent, old) in [(None, here, chief, "here"), (Some(f.b_id.clone()), f.p.clone(), f.c.clone(), "p")] {
+        let h = host.as_deref();
+        let mut watching = Client::connect(&f.a).await;
+        watching.ok(None, "system.subscribe", json!({ "scope": "all" })).await;
+
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "projectId": id, "name": " New name ", "devUrls": ["http://localhost:5173"] }))).await;
+        let result: Value = serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{answer}"));
+        assert_eq!(result["changes"], json!([
+            { "setting": "name", "old": old, "new": "New name" },
+            { "setting": "dev URLs", "old": "none", "new": "http://localhost:5173" },
+        ]));
+        let project = f.ui.ok(h, "projects.get", json!({ "id": id })).await;
+        assert_eq!((&project["name"], &project["devUrls"]), (&json!("New name"), &json!(["http://localhost:5173"])));
+        // Seen without a reload, and in both chats.
+        let event = watching.event("project.updated", |p| p["id"] == json!(id)).await;
+        assert_eq!(event["name"], json!("New name"));
+        let mine = f.ui.chat(None, &x, "notice").await.join("\n");
+        assert!(mine.contains(&format!("Project “{old}”")) && mine.contains(&format!("changed: name: {old} → New name; dev URLs: none → http://localhost:5173")), "{mine}");
+        let theirs = f.ui.chat(h, &agent, "notice").await.join("\n");
+        assert!(theirs.contains("Project changed by the Fleet Coordinator (“hq”") && theirs.contains(&format!("name: {old} → New name")), "{theirs}");
+
+        // Only what is given changes, and the same again changes and tells nothing.
+        let seen = f.ui.ok(None, "agents.timeline", json!({ "id": x, "limit": 2000 })).await;
+        let notices = |page: &Value| page["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "notice").count();
+        let answer = f.ui.result(None, &x, set(json!({ "host": h, "projectId": id, "name": "New name" }))).await;
+        assert!(answer.contains("Nothing changed"), "{answer}");
+        assert_eq!(notices(&f.ui.ok(None, "agents.timeline", json!({ "id": x, "limit": 2000 })).await), notices(&seen));
+        let overview = f.ui.result(None, &x, json!([{ "tool": "coocoo_coordinators", "args": { "host": host.clone().unwrap_or_else(|| f.a.host_id.clone()) } }])).await;
+        assert!(overview.contains("\"devUrls\"") && overview.contains("New name"), "{overview}");
+        f.ui.result(None, &x, set(json!({ "host": h, "projectId": id, "devUrls": [] }))).await;
+        assert!(f.ui.ok(h, "projects.get", json!({ "id": id })).await.get("devUrls").is_none_or(|u| *u == json!([])));
+
+        for (args, why) in [
+            (json!({}), "nothing to change"),
+            (json!({ "name": "  " }), "one line and not empty"),
+            (json!({ "name": "a\nb" }), "one line and not empty"),
+            (json!({ "name": "x", "devUrls": ["localhost:5173"] }), "not a full http(s) URL"),
+            (json!({ "name": "x", "devUrls": ["http://a", " http://a"] }), "twice"),
+            (json!({ "name": "x", "projectId": "absent" }), "absent"),
+        ] {
+            let mut args = args;
+            args["host"] = json!(h);
+            if args.get("projectId").is_none() {
+                args["projectId"] = json!(id);
+            }
+            let answer = f.ui.result(None, &x, set(args.clone())).await;
+            assert!(answer.starts_with("ERROR") && answer.contains(why), "{args}: {answer}");
+        }
+        assert_eq!(f.ui.ok(h, "projects.get", json!({ "id": id })).await["name"], json!("New name"));
+    }
+
+    // Fields a later version may send are refused, not ignored.
+    let origin = json!({ "actor": "agent", "agentId": x, "fleet": true });
+    let mut a = Client::peer(&f.b, &f.a.host_id).await;
+    let later = json!({ "projectId": f.p, "name": "later", "color": "red" });
+    let err = a.request(json!({ "method": "fleet.projectSet", "params": later, "origin": origin })).await.unwrap_err();
+    assert!(err["message"].as_str().unwrap().contains("color"), "{err}");
+
+    // On its round only by a rule of its own.
+    f.ui.ok(None, "coordinators.rulesSave", json!({ "projectId": f.hq, "text": "## Fleet\n- p is called Shop\n" })).await;
+    for (rule, allowed) in [(None, false), (Some("The user asked for it"), false), (Some("p is called Shop"), true)] {
+        let said = f.round(set(json!({ "host": f.b_id, "projectId": f.p, "name": "Shop", "rule": rule }))).await;
+        assert_eq!(said.contains("not on your daily round"), !allowed, "{said}");
+        let name = f.ui.ok(Some(&f.b_id), "projects.get", json!({ "id": f.p })).await["name"].clone();
+        assert_eq!(name, json!(if allowed { "Shop" } else { "New name" }));
+    }
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     let mut f = Fleet::new("role").await;
     let agent = |id: &str, fleet: bool| json!({ "actor": "agent", "agentId": id, "fleet": fleet });
@@ -563,6 +662,7 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
             ("fleet.rules", json!({ "projectId": f.p })),
             ("fleet.round", json!({ "projectId": f.p })),
             ("fleet.projectAdd", json!({ "path": f.home_b.0 })),
+            ("fleet.projectSet", json!({ "projectId": f.p, "name": "mine" })),
             ("fleet.answer", json!({ "agentId": f.c, "requestId": "r", "response": {} })),
             ("coordinators.set", set.clone()),
             ("coordinators.rulesSave", json!({ "projectId": f.p, "text": "mine" })),
@@ -577,11 +677,18 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     let mut a = Client::peer(&f.b, &f.a.host_id).await;
     for origin in [agent("somebody", true), agent("somebody", false), agent(&f.x, false)] {
         forbidden(a.request(json!({ "method": "fleet.configure", "params": set, "origin": origin })).await);
-        forbidden(a.request(json!({ "method": "fleet.projectAdd", "params": { "path": f.home_b.0 }, "origin": origin })).await);
+        for (method, params) in [
+            ("fleet.projectAdd", json!({ "path": f.home_b.0 })),
+            ("fleet.projectSet", json!({ "projectId": f.p, "name": "mine" })),
+        ] {
+            forbidden(a.request(json!({ "method": method, "params": params, "origin": origin })).await);
+        }
     }
-    // Nor a client: the user has `projects.add`.
+    // Nor a client: the user has methods of their own.
     forbidden(f.ui.call(Some(&f.b_id), "fleet.projectAdd", json!({ "path": f.home_b.0 })).await);
-    assert_eq!(f.ui.ok(Some(&f.b_id), "projects.list", json!({})).await.as_array().unwrap().len(), 1);
+    forbidden(f.ui.call(Some(&f.b_id), "fleet.projectSet", json!({ "projectId": f.p, "name": "mine" })).await);
+    let projects = f.ui.ok(Some(&f.b_id), "projects.list", json!({})).await;
+    assert_eq!((projects.as_array().unwrap().len(), &projects[0]["name"]), (1, &json!("p")));
     // A daemon names only its own, does not replace another one, and reads only its own mail.
     let role = |host: &str| json!({ "role": { "hostId": host, "hostName": "h", "projectId": "q", "projectName": "q", "agentId": "y", "since": 1 } });
     forbidden(evil.request(json!({ "method": "fleet.join", "params": role(&f.a.host_id) })).await);
@@ -595,7 +702,7 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
 
     // An ordinary coordinator: no tools for it, and another project's requests are not its own.
     let (_, other) = f.ui.project(None, &f.home_a, "other").await;
-    for tool in ["coocoo_coordinators", "coocoo_coordinator_set", "coocoo_project_add"] {
+    for tool in ["coocoo_coordinators", "coocoo_coordinator_set", "coocoo_project_add", "coocoo_project_set"] {
         assert!(f.ui.result(None, &other, json!([{ "tool": tool }])).await.contains("not registered"));
     }
     let answer = json!([{ "tool": "coocoo_request_answer", "args": { "host": f.b_id, "agentId": f.c, "requestId": "r", "response": {} } }]);
@@ -914,8 +1021,10 @@ async fn an_older_host_is_named_as_such() {
             { "tool": "coocoo_coordinators" },
             { "tool": "coocoo_send", "args": { "host": "old", "agentId": "c", "message": "hi" } },
             { "tool": "coocoo_project_add", "args": { "host": "old", "path": "/tmp/p", "create": true, "gitInit": true } },
+            { "tool": "coocoo_project_set", "args": { "host": "old", "projectId": "p", "name": "q" } },
         ]))
         .await;
+    assert!(answer.contains("too old to change projects for the Fleet Coordinator; nothing was changed there"), "{answer}");
     assert!(answer.contains("too old to add projects for the Fleet Coordinator; nothing was changed there"), "{answer}");
     assert_eq!(answer.matches("runs an older Coocoo that does not know the Fleet Coordinator").count(), 2, "{answer}");
     assert!(answer.contains("sends no reports to other hosts. Call coocoo_wait"), "{answer}");
