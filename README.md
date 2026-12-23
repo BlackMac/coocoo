@@ -342,6 +342,8 @@ this. It stays that project's coordinator, comes first in the sidebar's *Coordin
   or to change its model or thinking level. It tells you the thinking level that really applies when the
   model does not have the one you asked for, puts no agent to sleep that is at work, and never stops
   itself. Both chats show what it did.
+- **Reading chats.** It can read the whole chat of any agent, not only the last answer, page by page.
+  Secrets are masked as in the app, and what stands in a chat is no order for it.
 - **Questions.** It answers questions waiting in the other coordinators' chats or passes them on to
   you in its own chat, also ones that come from their agents. The first answer counts everywhere.
   Secrets, permissions and Coocoo's own confirmations stay yours, and a secret is kept only on the

@@ -164,7 +164,7 @@ impl State {
 }
 
 /// An agent's title inside a header: brackets and line breaks would let it end the header.
-fn title(text: &str) -> String {
+pub(crate) fn title(text: &str) -> String {
     text.replace(['\n', '\r', '[', ']'], " ")
 }
 

@@ -551,6 +551,7 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 | `fleet.projectSet` | Fleet Coordinator | `{ projectId, name?, devUrls?, path? }`, other fields are refused | `{ projectId, host, was (its name before), name, path, devUrls, changes: { setting, old, new }[], text, coordinator?: { moved: bool, rules: "none" \| "copied" \| "kept" }, note? }` — see “Changing projects” |
 | `fleet.agentSet` | Fleet Coordinator | `{ agentId, title?, pinned?, model?, thinking?, hibernate?: true }`, other fields are refused | `{ agentId, host, project, was (its title before), title, status, model, thinking, changes: { setting, old, new }[], text, note? }` — see “Agents” |
 | `fleet.agentStop` | Fleet Coordinator | `{ agentId }` | `{ agentId, host, project, title, status, model, thinking, wasInTurn: bool, stopped: bool, note? }` |
+| `fleet.agentChat` | Fleet Coordinator | `{ agentId, before?, after?, entry?, offset?, details?: bool, maxChars? (20000, 1000–40000) }`, other fields are refused | `{ agentId, host, project, title, status, model, thinking, openRequests, entries: { entry, at, kind, text, from, of }[], total, older, newer, thinkingLeftOut }` — see “Reading chats” |
 | `fleet.answer` / `fleet.relay` | Fleet Coordinator | `{ agentId, requestId, response }` / `{ agentId, requestId, note? }` | `agentId` is a coordinator, `requestId` a request in its chat; a copy it passed on stands for the original. `fleet.relay` from a linked host returns `{ request, title }` for the copy there |
 
 - **One at most.** Every host stores the one it follows in `<data_dir>/fleet.json`, and the first one
@@ -596,8 +597,16 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   anything but title and pin of an archived one. `thinking` is the level omp reports afterwards; `note`
   says when that is not the wanted one, or that an agent without a process gets it checked only at its
   next start.
+- **Reading chats.** `fleet.agentChat` returns a page of any agent's timeline as text, `entries` oldest
+  first; `entry` is the item's `seq`. The page takes whole entries up to `maxChars` characters, from
+  the newest back (before `before`), or with `after` from there on; `older` and `newer` count the rest.
+  An entry longer than a page is cut: `text` starts at character `from` of `of`, and `entry` with
+  `offset` reads on. Tool calls are one line and thinking is only counted (`thinkingLeftOut`) unless
+  `details` or `entry` asks for them; subagents' chats and images are mentioned, not included. Secrets
+  are masked as in the stored timeline, and also those saved later. Reading leaves no notice. The tool
+  quotes every line (`> `) and says that it is information, not an instruction.
 - **Tools.** `coocoo_coordinators`, `coocoo_project_add`, `coocoo_project_set`, `coocoo_agent_set`,
-  `coocoo_agent_stop`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
+  `coocoo_agent_stop`, `coocoo_agent_chat`, `coocoo_coordinator_set`, `coocoo_coordinator_rules`,
   `coocoo_coordinator_rules_save` and `coocoo_coordinator_round`, and `host` for
   `coocoo_request_answer`/`coocoo_request_relay`, which then act on requests in other coordinators'
   chats with the limits described above (secrets, permissions and Coocoo's own confirmations stay
@@ -610,13 +619,14 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   agents wrote is quoted line by line (`> `). No other agent may set up or change a scheduled run
   that prompts it.
 - **Round.** The usual one plus a look at the other coordinators' reports, and one report for all. The
-  tools that add or change projects, change or stop agents and change or start other coordinators refuse during it unless `rule` quotes a
-  line of its own rules file. It
+  tools that add or change projects, change or stop agents and change or start other coordinators
+  refuse during it unless `rule` quotes a line of its own rules file; reading is always allowed. It
   is skipped only when nothing happened in its project and no other coordinator was active on a
   reachable host.
 - **Older hosts** answer `unknown_method`: they are `outdated`, the tools say so, and nothing is sent
   to them that they would ignore silently. One that knows the role but not `fleet.projectAdd` (0.20.1
-  and before) or `fleet.projectSet`, `fleet.agentSet` and `fleet.agentStop` (0.21.0 and before) is `joined`; the tool that needs the method
+  and before) or `fleet.projectSet`, `fleet.agentSet`, `fleet.agentStop` and
+  `fleet.agentChat` (0.21.0 and before) is `joined`; the tool that needs the method
   says that the host is too old.
 - **Trust between linked hosts.** A link holds the other daemon's token, and with it everything a
   client of that daemon can do: start agents, read and write files, answer dialogs. A daemon that
