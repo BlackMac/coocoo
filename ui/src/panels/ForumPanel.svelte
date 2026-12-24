@@ -4,6 +4,7 @@
   import { RpcError } from '../lib/client';
   import { ago, until } from '../lib/format';
   import { now } from '../lib/clock.svelte';
+  import { excerptText, markdownText } from '../lib/markdown';
   import { track } from '../lib/track';
   import { ui } from '../lib/ui.svelte';
   import type { ForumHit, ForumKind, ForumThread } from '../lib/protocol';
@@ -129,10 +130,11 @@
     const a = ago(ts, now.value);
     return a === 'now' ? 'just now' : `${a} ago`;
   };
-  /** The beginning of a Markdown text on one line. */
-  function plain(text: string): string {
-    const t = text.replace(/```\w*|`|\*\*/g, '').replace(/\s+/g, ' ').trim();
-    return t.length > 240 ? `${t.slice(0, 240)}…` : t;
+  /** The place the query was found, else the beginning of the text. */
+  function preview(t: ForumHit): string {
+    if (t.excerpt) return excerptText(t.excerpt);
+    const text = markdownText(t.post.text, `forum:${t.post.id}`);
+    return text.length > 240 ? `${text.slice(0, 240)}…` : text;
   }
 </script>
 
@@ -197,7 +199,7 @@
             <span class="title">{t.title}</span>
           </button>
           {#if t.covers && !t.title.includes(t.covers)}<div class="covers mono">{t.covers}</div>{/if}
-          <p class="text">{t.excerpt ?? plain(t.post.text)}</p>
+          <p class="text">{preview(t)}</p>
           <div class="meta">
             <ForumAuthor {host} post={t.post} />
             <span>·</span><span title={new Date(t.updatedAt).toLocaleString()}>{when(t.updatedAt)}</span>

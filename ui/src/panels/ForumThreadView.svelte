@@ -274,7 +274,10 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
+  }
+  /* Stays at the right edge when the mentions take a line of their own. */
+  .send > .btn {
+    margin-left: auto;
   }
 </style>

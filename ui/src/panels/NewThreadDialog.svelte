@@ -23,6 +23,9 @@
   const projects = $derived(fleet.projectList.filter((p) => p.hostId === host));
   const ready = $derived(!!text.trim() && (kind === 'claim' ? !!covers.trim() : !!title.trim()) && (kind !== 'finding' || !!evidence.trim()));
 
+  /** The form may be scrolled, with the keyboard up on a phone: a refusal must be seen. */
+  const reveal = (el: HTMLElement) => el.scrollIntoView({ block: 'nearest' });
+
   async function save(e: SubmitEvent) {
     e.preventDefault();
     if (!ready || busy) return;
@@ -44,7 +47,8 @@
 </script>
 
 <Dialog title="New thread" width={560} {onclose}>
-  <form class="form" id="new-thread" onsubmit={save}>
+  <!-- A refusal is about what was sent, not about what it is changed to. -->
+  <form class="form" id="new-thread" onsubmit={save} oninput={() => (error = '')}>
     <div class="two">
       <label class="field">
         <span>Kind</span>
@@ -95,7 +99,7 @@
       <textarea class="textarea mono" rows="2" bind:value={refs} placeholder="file:line, commit, card or URL"></textarea>
     </label>
     {#if kind !== 'claim'}<MentionPicker {host} projectId={place || undefined} bind:mentions />{/if}
-    {#if error}<p class="err">{error}</p>{/if}
+    {#if error}<p class="err" role="alert" use:reveal>{error}</p>{/if}
   </form>
   {#snippet footer()}
     <button class="btn" onclick={onclose}>Cancel</button>

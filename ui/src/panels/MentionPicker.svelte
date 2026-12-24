@@ -55,10 +55,23 @@
   .chip button {
     display: grid;
     place-items: center;
+    flex: none;
+    width: 20px;
+    height: 20px;
+    margin-right: -6px;
     padding: 0;
     border: 0;
     background: transparent;
     color: var(--text-3);
     cursor: pointer;
+  }
+  @media (pointer: coarse) {
+    .chip {
+      height: 28px;
+    }
+    .chip button {
+      width: 32px;
+      height: 28px;
+    }
   }
 </style>
