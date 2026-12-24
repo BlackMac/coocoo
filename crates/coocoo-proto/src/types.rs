@@ -1630,3 +1630,107 @@ pub struct BrowserConsoleEntry {
     pub text: String,
     pub ts: i64,
 }
+
+/// What a Forum thread is (`forum.*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForumKind {
+    /// Something found out, with its evidence.
+    Finding,
+    Question,
+    /// Its author uses something others must keep off meanwhile ([`ForumThread::covers`]).
+    Claim,
+    Notice,
+}
+
+/// Who wrote a post, set by the daemon. The post's time is also its place in the agent's chat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForumAuthor {
+    /// `None`: the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The agent's title when it wrote (it may be renamed or deleted since); `User` for the user.
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
+}
+
+/// A thread's opening text or a reply to it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForumPost {
+    pub id: String,
+    pub author: ForumAuthor,
+    pub at: i64,
+    /// Markdown.
+    pub text: String,
+    /// What backs it up: command output, `file:line`, a commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// The original sources: `file:line`, commit, card, URL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
+    /// The agents it was addressed to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<AgentRef>,
+}
+
+/// Why a thread is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForumEnd {
+    /// By its author or the user; a claim is released by that.
+    Closed,
+    /// Its time was up without further activity.
+    Expired,
+    /// The agent that held the claim was archived or deleted.
+    HolderGone,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForumClosed {
+    pub at: i64,
+    pub why: ForumEnd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<ForumAuthor>,
+}
+
+/// A thread of a host's Forum (`<data_dir>/forum/<id>.json`). Ids are random, so threads of
+/// several hosts can stand side by side (`host_id`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForumThread {
+    pub id: String,
+    pub host_id: String,
+    /// The project it belongs to; `None`: the whole host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// That project's name when it was opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    pub kind: ForumKind,
+    pub title: String,
+    /// Claims: what is claimed, as `<type>:<what>`. The holder is the author, until `expires_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers: Option<String>,
+    pub post: ForumPost,
+    /// Oldest first; left out (see `reply_count`) in lists and events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<ForumPost>,
+    pub reply_count: usize,
+    pub created_at: i64,
+    /// Latest post (claims: also renewal).
+    pub updated_at: i64,
+    /// It closes by itself then. A reply puts it off by `ttl_mins`, but not a claim's.
+    pub expires_at: i64,
+    pub ttl_mins: u32,
+    /// `None` while it is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<ForumClosed>,
+}

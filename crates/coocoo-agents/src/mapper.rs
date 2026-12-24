@@ -748,8 +748,9 @@ impl Mapper {
                     None => (String::new(), Vec::new()),
                 };
                 // The first prompt of a fresh session comes back with its handoff note in front;
-                // the chat shows that at the `contextCut` item.
-                let text = crate::handoff::strip(&text).to_owned();
+                // the chat shows that at the `contextCut` item. A notice about Forum mentions has a
+                // notice of its own.
+                let text = crate::forum::strip(crate::handoff::strip(&text)).to_owned();
                 if text.is_empty() && images.is_empty() {
                     return;
                 }

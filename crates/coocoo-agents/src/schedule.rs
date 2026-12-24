@@ -403,7 +403,8 @@ impl Agents {
                     let Some(agents) = me.upgrade() else { return };
                     agents.run_due_schedules();
                     agents.run_due_rounds();
-                    let next = agents.schedules.lock().iter().filter_map(|s| s.next_run_at).chain(agents.next_round_due()).min();
+                    agents.settle_forum();
+                    let next = agents.schedules.lock().iter().filter_map(|s| s.next_run_at).chain(agents.next_round_due()).chain(agents.forum_due()).min();
                     // While draining for a restart nothing starts; the next daemon catches up.
                     if agents.draining.load(std::sync::atomic::Ordering::Acquire) {
                         Some(MAX_SLEEP)

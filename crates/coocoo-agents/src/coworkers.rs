@@ -106,26 +106,33 @@ impl Agents {
         })
     }
 
-    /// Send `agent`'s queued notices as one `aside` while it is in a turn (it reads them at its
-    /// next step); an idle agent keeps them until its next turn starts.
+    /// Send `agent`'s queued notices and Forum mentions as one `aside` while it is in a turn (it reads them at its
+    /// next step); an idle agent keeps them until its next turn starts. Only a turn that ends in
+    /// the moment the notice is on its way could still make omp begin another one.
     pub(crate) fn deliver_notices(&self, agent: &Arc<Agent>) {
         let Some(me) = self.me.upgrade() else { return };
-        let (client, message) = {
+        let (client, message, mentions) = {
             let mut st = agent.state.lock();
-            if !st.streaming || st.notices.is_empty() {
+            if !st.streaming || (st.notices.is_empty() && st.mentions.is_empty()) {
                 return;
             }
             let Some(proc) = &st.proc else { return };
             let client = proc.client.clone();
-            let message = std::mem::take(&mut st.notices).join("\n\n");
+            let mut notices = std::mem::take(&mut st.notices);
+            let mentions = std::mem::take(&mut st.mentions);
+            if !mentions.is_empty() {
+                notices.push(crate::forum::mention_text(&mentions));
+            }
             st.begin_prompt();
-            (client, message)
+            (client, notices.join("\n\n"), mentions)
         };
         let agent = agent.clone();
         self.handle().spawn(async move {
             let prompt = PendingPrompt { message, images: None, delivery: Delivery::Aside };
             if let Err(err) = me.send_prompt(&agent, client, prompt).await {
-                tracing::warn!(agent = %agent.id, %err, "cannot tell the agent about a co-worker");
+                tracing::warn!(agent = %agent.id, %err, "cannot pass a notice on to the agent");
+                agent.state.lock().mentions.splice(0..0, mentions);
+                me.changed(&agent);
             }
         });
     }

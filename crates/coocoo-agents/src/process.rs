@@ -440,9 +440,6 @@ impl Agents {
     async fn spawn_locked(self: &Arc<Self>, agent: &Arc<Agent>) -> ApiResult<Arc<Client>> {
         let orchestrator = self.orch()?;
         let project_id = agent.state.lock().summary.project_id.clone();
-        // Told to the agent in the `kanban_done` description.
-        let done_action =
-            project_id.as_deref().and_then(|pid| self.edit_board(pid, |b| Ok((b.done_action, false))).ok()).unwrap_or_default();
         let secrets = self.spawn_secrets(project_id.as_deref());
         let profile = project_id.unwrap_or_else(|| "default".to_owned());
         let cdp_url = match cdp_endpoint(orchestrator.as_ref(), &profile).await {
@@ -454,12 +451,12 @@ impl Agents {
         let mut appendix = crate::tools::SYSTEM_APPENDIX.to_owned();
         let summary = agent.summary();
         let coordinator = summary.role == Some(AgentRole::Coordinator);
-        // A coordinator and a persona's assistant get the tools to tidy up after other agents.
-        let manages = self.manages(&summary).await;
         let fleet = self.is_fleet_coordinator(&agent.id);
+        let tools = self.tools_of(agent).await?;
         for part in [
             coordinator.then(|| crate::coordinator::ROLE_APPENDIX.to_owned()),
             fleet.then(|| crate::fleet::ROLE_APPENDIX.to_owned()),
+            self.forum_on(summary.project_id.as_deref()).then(|| crate::forum::SYSTEM_APPENDIX.to_owned()),
             self.coworker_prompt(agent),
         ].into_iter().flatten() {
             appendix.push_str("\n\n");
@@ -485,7 +482,7 @@ impl Agents {
                 cdp_url,
                 agent_id: agent.id.clone(),
                 host_id: self.host_id().to_owned(),
-                tools: crate::tools::host_tools(self, &agent.id, orchestrator.clone(), done_action, manages, fleet),
+                tools,
                 env: secrets.env,
                 appendix,
             }
@@ -504,7 +501,7 @@ impl Agents {
         let (generation, pending, model_change) = {
             let mut st = agent.state.lock();
             st.generation += 1;
-            st.proc = Some(Proc { client: client.clone(), pid: client.pid().unwrap_or(0), stamp: spawned.stamp, _cgroup: spawned.cgroup });
+            st.proc = Some(Proc { client: client.clone(), pid: client.pid().unwrap_or(0), redactor: secrets.redactor.clone(), stamp: spawned.stamp, _cgroup: spawned.cgroup });
             st.life = Life::Live;
             st.idle_since = Instant::now();
             if spawned.lost_session.is_some() {
@@ -549,6 +546,34 @@ impl Agents {
         Ok(client)
     }
 
+    /// The tools `agent` has as of now.
+    async fn tools_of(self: &Arc<Self>, agent: &Agent) -> ApiResult<Vec<omp_rpc::HostTool>> {
+        let summary = agent.summary();
+        // Told to the agent in the `kanban_done` description.
+        let done_action =
+            summary.project_id.as_deref().and_then(|pid| self.edit_board(pid, |b| Ok((b.done_action, false))).ok()).unwrap_or_default();
+        // A coordinator and a persona's assistant get the tools to tidy up after other agents.
+        let manages = self.manages(&summary).await;
+        let fleet = self.is_fleet_coordinator(&agent.id);
+        let forum = self.forum_on(summary.project_id.as_deref());
+        Ok(crate::tools::host_tools(self, &agent.id, self.orch()?, done_action, manages, fleet, forum))
+    }
+
+    /// Give `agent`'s running process, if it has one, the tools as of now.
+    pub(crate) fn renew_tools(self: &Arc<Self>, agent: &Arc<Agent>) {
+        let Some(client) = agent.client() else { return };
+        let (me, agent) = (self.clone(), agent.clone());
+        self.handle().spawn(async move {
+            let result = match me.tools_of(&agent).await {
+                Ok(tools) => tokio::task::spawn_blocking(move || client.set_custom_tools(tools)).await.map_err(join_error).and_then(|r| r.map_err(client_error)),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result {
+                tracing::warn!(agent = %agent.id, %err, "the agent keeps its old tools until it starts again");
+            }
+        });
+    }
+
     /// Record a failed start: the agent shows as crashed with `message`.
     async fn spawn_failed(self: &Arc<Self>, agent: &Arc<Agent>, message: String) -> ApiError {
         tracing::warn!(agent = %agent.id, %message, "omp failed to start");
@@ -572,8 +597,8 @@ impl Agents {
     /// the `command_output` that arrives ahead of the response.
     ///
     /// The first prompt of a fresh session carries the handoff note in front
-    /// ([`crate::handoff`]); the note stays for the next prompt when this one does not reach the
-    /// agent.
+    /// ([`crate::handoff`]), and any prompt what mentions the agent in the Forum; both stay for
+    /// the next prompt when this one does not reach the agent.
     pub(crate) async fn send_prompt(&self, agent: &Arc<Agent>, client: Arc<Client>, prompt: PendingPrompt) -> ApiResult<()> {
         let slash = prompt.message.trim_start().starts_with('/').then(|| (agent.timeline.lock().alloc(), prompt.message.trim().to_owned()));
         let message = match self.shorten_long_message(agent, prompt.message).await {
@@ -584,17 +609,30 @@ impl Agents {
                 return Err(err);
             }
         };
-        let note = if slash.is_none() { agent.state.lock().handoff.take() } else { None };
+        let (note, mentions) = if slash.is_none() {
+            let mut st = agent.state.lock();
+            (st.handoff.take(), std::mem::take(&mut st.mentions))
+        } else {
+            (None, Vec::new())
+        };
+        let message = if mentions.is_empty() { message } else { crate::forum::wrap(&mentions, &message) };
         let message = match &note {
             Some(note) => crate::handoff::wrap(note, &message),
             None => message,
         };
         let command = Prompt { message, images: prompt.images, delivery: prompt.delivery };
         let result = call(client, command).await;
-        if let Some(note) = note
-            && !matches!(&result, Ok(ack) if ack.agent_invoked != Some(false))
-        {
-            agent.state.lock().handoff.get_or_insert(note);
+        if matches!(&result, Ok(ack) if ack.agent_invoked != Some(false)) {
+            if !mentions.is_empty() {
+                let told = format!("With this message the agent learned of its mentions in the Forum:\n{}", mentions.join("\n"));
+                self.push_item(agent, ItemKind::Notice, told).await;
+            }
+        } else {
+            let mut st = agent.state.lock();
+            if let Some(note) = note {
+                st.handoff.get_or_insert(note);
+            }
+            st.mentions.splice(0..0, mentions);
         }
         match &result {
             Ok(ack) if ack.agent_invoked == Some(false) => {

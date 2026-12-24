@@ -293,7 +293,7 @@ impl App {
             "fleet" if method == "fleet.projectSet" => self.fleet_project_set(params).await,
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
-            "agents" | "boards" | "schedules" | "secrets" | "coordinators" | "fleet" => self.agents.dispatch(method, params).await,
+            "agents" | "boards" | "schedules" | "forum" | "secrets" | "coordinators" | "fleet" => self.agents.dispatch(method, params).await,
             "browser" => self.browser.dispatch(method, params, &caller.sink).await,
             "push" => self.push.dispatch(method, params).await,
             "insights" => self.insights_method(caller, method, params).await,

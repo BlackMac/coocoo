@@ -692,4 +692,4 @@ fn closed_texts(end: &End, secret: Option<&str>, owner: &str, title: &str, title
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

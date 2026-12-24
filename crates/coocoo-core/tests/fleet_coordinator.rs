@@ -1990,3 +1990,72 @@ async fn a_host_that_knows_only_coordinators_requests_is_named() {
     assert_eq!(answer.matches("only requests in coordinators' chats can be answered or passed on; nothing was done").count(), 2, "{answer}");
     a.shutdown().await;
 }
+
+/// The Forum with real tool calls: what one agent posts another finds, and a claim has one holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_meet_in_the_forum_of_their_host() {
+    let mut f = Fleet::new("forum").await;
+    let (b, x) = (Some(f.b_id.clone()), f.x.clone());
+    let b = b.as_deref();
+    let w = f.ui.ok(None, "agents.create", json!({ "projectId": f.hq, "title": "worker" })).await["id"].as_str().unwrap().to_owned();
+    f.ui.idle(None, &w).await;
+    let post = |args: Value| json!([{ "tool": "coocoo_forum_post", "args": args }]);
+
+    let finding = json!({ "action": "post", "kind": "finding", "title": "Vite needs Node 22", "text": "Older ones stop with a zebra error." });
+    let refused = f.ui.result(None, &x, post(finding.clone())).await;
+    assert!(refused.starts_with("ERROR") && refused.contains("evidence"), "{refused}");
+    let mut forged = finding.clone();
+    forged["author"] = json!("the user");
+    assert!(f.ui.result(None, &x, post(forged)).await.starts_with("ERROR"));
+    let mut good = finding;
+    good["evidence"] = json!("ui/package.json:3");
+    let posted = f.ui.result(None, &x, post(good)).await;
+    assert!(posted.starts_with("Posted as thread "), "{posted}");
+    let id = posted["Posted as thread ".len()..][..12].to_owned();
+
+    // The other one learns of it with its new task, finds it, and answers.
+    let hint = f.ui.result(None, &w, json!([{ "tool": "coocoo_task_summary", "args": { "summary": "Repair the build" } }])).await;
+    assert!(hint.contains("Vite needs Node 22"), "{hint}");
+    let found = f.ui.result(None, &w, json!([{ "tool": "coocoo_forum", "args": { "query": "zebra" } }, { "tool": "coocoo_forum", "args": { "thread": id } }])).await;
+    assert!(found.contains("1 threads") && found.contains("ui/package.json:3") && found.contains(&format!("agentId {x}")), "{found}");
+    f.ui.result(None, &w, post(json!({ "action": "reply", "thread": id, "text": "Confirmed.", "mentions": [x] }))).await;
+    // Nobody is woken: the mention waits for its next prompt.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(f.ui.ok(None, "agents.get", json!({ "id": x })).await["summary"]["status"], "idle");
+    let turns = f.ui.chat(None, &x, "user").await.len();
+    f.ui.result(None, &x, json!([])).await;
+    let (said, told) = (f.ui.chat(None, &x, "user").await, f.ui.chat(None, &x, "notice").await);
+    assert!(said.len() == turns + 1 && said.last().unwrap() == "RUN []", "{said:?}");
+    assert!(told.last().unwrap().contains("Vite needs Node 22"), "{told:?}");
+
+    let claim = post(json!({ "action": "claim", "covers": "port:7499", "text": "A test daemon." }));
+    let mine = f.ui.result(None, &x, claim.clone()).await;
+    assert!(mine.starts_with("Yours: `port:7499`"), "{mine}");
+    let theirs = f.ui.result(None, &w, claim.clone()).await;
+    assert!(theirs.starts_with("ERROR") && theirs.contains(&format!("agentId {x}")) && theirs.contains("(in 60 min)"), "{theirs}");
+    f.ui.ok(None, "agents.archive", json!({ "id": w })).await;
+
+    // The user writes on a linked host as the user; the Fleet Coordinator has no tool that would.
+    let there = f.ui.ok(b, "forum.post", json!({ "kind": "notice", "title": "Maintenance", "text": "At six." })).await;
+    assert_eq!((&there["hostId"], &there["post"]["author"]["title"]), (&json!(f.b_id), &json!("User")));
+    let origin = json!({ "actor": "agent", "agentId": f.c, "fleet": true });
+    let mut peer = Client::peer(&f.b, "elsewhere").await;
+    let err = peer.request(json!({ "method": "forum.list", "params": {}, "origin": origin })).await.unwrap_err();
+    assert_eq!(err["code"], "forbidden");
+
+    // Switched off, it is off for a running agent at once.
+    f.ui.ok(None, "forum.settings", json!({ "projectId": f.hq, "enabled": false })).await;
+    let off = f.ui.result(None, &x, json!([{ "tool": "coocoo_forum", "args": {} }])).await;
+    assert!(off.contains("ERROR"), "{off}");
+
+    // Counted, without a word of it.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let log = f.ui.ok(None, "insights.events", json!({ "from": 0, "to": util::now_ms() + 1000, "tzOffset": 0 })).await;
+    let log: Vec<&Value> = log["events"].as_array().unwrap().iter().filter(|e| e["kind"].as_str().is_some_and(|k| k.starts_with("forum."))).collect();
+    let outcomes: Vec<&Value> = log.iter().filter(|e| e["kind"] == "forum.claim").map(|e| &e["meta"]["outcome"]).collect();
+    assert_eq!(outcomes, ["taken", "refused"]);
+    assert_eq!(log.iter().filter(|e| e["kind"] == "forum.post").count(), 2, "one per host, none refused");
+    let text = json!(log).to_string();
+    assert!(!text.contains("zebra") && !text.contains("Vite") && !text.contains("7499"), "{text}");
+    f.stop().await;
+}

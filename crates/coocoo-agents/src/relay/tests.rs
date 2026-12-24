@@ -57,19 +57,19 @@ fn add(agents: &Agents, id: &str, project: &str, life: Life, edit: impl FnOnce(&
 }
 
 /// The frames a fake omp process of an agent receives.
-struct Omp {
+pub(crate) struct Omp {
     frames: mpsc::Receiver<Value>,
     _out: std::io::PipeWriter,
 }
 
 impl Omp {
-    fn next(&self) -> Option<Value> {
+    pub(crate) fn next(&self) -> Option<Value> {
         self.frames.recv_timeout(Duration::from_millis(500)).ok()
     }
 }
 
 /// Give `agent` a live process that only records what it is sent.
-fn live(agent: &Agent) -> Omp {
+pub(crate) fn live(agent: &Agent) -> Omp {
     let (client_read, mut server_write) = std::io::pipe().unwrap();
     let (server_read, client_write) = std::io::pipe().unwrap();
     server_write.write_all(b"{\"type\":\"ready\"}\n").unwrap();
@@ -84,7 +84,7 @@ fn live(agent: &Agent) -> Omp {
         }
     });
     let mut st = agent.state.lock();
-    st.proc = Some(Proc { client: Arc::new(client), pid: 0, stamp: None, _cgroup: None });
+    st.proc = Some(Proc { client: Arc::new(client), pid: 0, redactor: Arc::default(), stamp: None, _cgroup: None });
     st.life = Life::Live;
     st.sync();
     Omp { frames, _out: server_write }

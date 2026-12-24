@@ -37,6 +37,8 @@ pub(crate) enum Life {
 pub(crate) struct Proc {
     pub client: Arc<Client>,
     pub pid: u32,
+    /// Masks the secrets it was started with (also once they are deleted or replaced).
+    pub redactor: Arc<crate::secret::Redactor>,
     /// The omp binary it was started from.
     pub stamp: Option<crate::process::OmpStamp>,
     /// Its workload cgroup; dropped after `client`, so it is removed once the process is gone.
@@ -181,6 +183,10 @@ pub(crate) struct Meta {
     /// before several could).
     #[serde(default, deserialize_with = "one_or_many", skip_serializing_if = "Vec::is_empty")]
     pub relay_again: Vec<RelayAgain>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    #[serde(default)]
+    pub forum_seen: i64,
 }
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RelayAgain>, D::Error> {
@@ -215,6 +221,11 @@ pub(crate) struct State {
     pub queued_live_steered: usize,
     /// Messages for the agent sent at its next step in a turn ([`crate::Agents::deliver_notices`]).
     pub notices: Vec<String>,
+    /// Forum posts that mention this agent and that it was not told about yet, one line each
+    /// ([`crate::forum`]): sent with [`State::notices`], or in front of its next prompt.
+    pub mentions: Vec<String>,
+    /// Up to when its current session knows what is new in the Forum.
+    pub forum_seen: i64,
     pub requests: Vec<UiRequest>,
     pub context_window: Option<u64>,
     pub commands: Option<Vec<SlashCommand>>,
@@ -275,6 +286,8 @@ impl State {
             queued_follow_up: Vec::new(),
             queued_live_steered: 0,
             notices: Vec::new(),
+            mentions: Vec::new(),
+            forum_seen: 0,
             requests: Vec::new(),
             context_window: None,
             commands: None,
@@ -330,6 +343,8 @@ impl State {
         state.reports = meta.reports;
         state.relays = meta.relays;
         state.relay_again = meta.relay_again;
+        state.mentions = meta.mentions;
+        state.forum_seen = meta.forum_seen;
         if state.summary.context_tokens.is_none()
             && let (Some(percent), Some(window)) = (state.summary.context_percent, state.context_window)
         {
@@ -359,6 +374,8 @@ impl State {
             reports: self.reports.clone(),
             relays: self.relays.clone(),
             relay_again: self.relay_again.clone(),
+            mentions: self.mentions.clone(),
+            forum_seen: self.forum_seen,
         }
     }
 
@@ -396,6 +413,7 @@ impl State {
         self.summary.context_percent = None;
         self.summary.context_tokens = None;
         self.summary.fresh_after = None;
+        self.forum_seen = 0;
         self.todos.clear();
         self.sync();
         Some(file)
@@ -739,6 +757,8 @@ pub(crate) mod tests {
             reports: Vec::new(),
             relays: Vec::new(),
             relay_again: Vec::new(),
+            mentions: Vec::new(),
+            forum_seen: 0,
         }
     }
 

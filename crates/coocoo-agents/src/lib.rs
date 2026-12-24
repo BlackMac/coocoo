@@ -20,6 +20,7 @@ mod coordinator;
 mod coworkers;
 mod cron;
 mod fleet;
+mod forum;
 mod fresh;
 mod handoff;
 mod image;
@@ -132,7 +133,9 @@ pub struct Agents {
     /// Every project's scheduled runs (`schedules.*`), persisted in `schedules_file`.
     schedules: parking_lot::Mutex<Vec<coocoo_proto::Schedule>>,
     schedules_file: PathBuf,
-    /// Wakes the scheduler when the schedules or the coordinators change.
+    /// The host's Forum ([`forum`]).
+    forum: parking_lot::Mutex<forum::Forum>,
+    /// Wakes the scheduler when the schedules, the coordinators or the Forum change.
     schedule_wake: Arc<tokio::sync::Notify>,
     /// Every project's coordinator (`coordinators.*`), persisted in `coordinators_file`.
     coordinators: parking_lot::Mutex<Vec<coocoo_proto::Coordinator>>,
@@ -211,6 +214,7 @@ impl Agents {
             boards: parking_lot::Mutex::new(HashMap::new()),
             schedules: parking_lot::Mutex::new(schedules),
             schedules_file,
+            forum: parking_lot::Mutex::new(forum::Forum::load(&paths.data_dir)),
             schedule_wake: Arc::new(tokio::sync::Notify::new()),
             coordinators: parking_lot::Mutex::new(coordinators),
             coordinators_file,
@@ -234,6 +238,7 @@ impl Agents {
             let fleet = agents.is_fleet_coordinator(&agent.id);
             agent.state.lock().summary.fleet = fleet;
         }
+        agents.forum_after_start();
         agents
     }
 
@@ -269,7 +274,7 @@ impl Agents {
         self.agents.read().get(id).map(|agent| agent.summary())
     }
 
-    /// `agents.*`, `boards.*`, `schedules.*`, `coordinators.*`, `fleet.*` and `secrets.*`.
+    /// `agents.*`, `boards.*`, `schedules.*`, `forum.*`, `coordinators.*`, `fleet.*` and `secrets.*`.
     pub async fn dispatch(self: &Arc<Self>, method: &str, params: Value) -> ApiResult<Value> {
         self.runtime.get_or_init(Handle::current);
         self.handle_method(method, params).await

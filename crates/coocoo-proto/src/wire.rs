@@ -96,6 +96,12 @@ pub mod events {
     pub const PROJECT_COORDINATOR: &str = "project.coordinator";
     /// `SecretsEvent` — a project's secrets changed (names and files only, never values).
     pub const PROJECT_SECRETS: &str = "project.secrets";
+    /// `ForumThread` without its replies — a thread was opened, answered, renewed or closed.
+    pub const FORUM_THREAD: &str = "forum.thread";
+    /// `{ "id": String }` — the user deleted a thread.
+    pub const FORUM_REMOVED: &str = "forum.removed";
+    /// `{ "projectId": String, "enabled": bool }` — the Forum was switched on or off for a project.
+    pub const FORUM_SETTINGS: &str = "forum.settings";
     /// `FleetState` — which Fleet Coordinator this host follows, or (on its own host) how far it
     /// reaches, changed.
     pub const FLEET_UPDATED: &str = "fleet.updated";

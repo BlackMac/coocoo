@@ -379,6 +379,7 @@ impl Agents {
                 let agent = self.get(&id)?;
                 self.stop_process(&agent, Life::Stopped, Some("Archived".to_owned())).await?;
                 self.coordinator_agent_gone(&agent).await;
+                self.forum_holder_gone(&agent.id);
                 self.reports_target_gone(&agent.id);
                 self.relays_owner_gone(&agent);
                 ok(agent.summary())
@@ -387,6 +388,7 @@ impl Agents {
             m if m.starts_with("boards.") => self.board_method(m, p).await,
             m if m.starts_with("schedules.") => self.schedule_method(m, p).await,
             m if m.starts_with("coordinators.") => self.coordinator_method(m, p).await,
+            m if m.starts_with("forum.") => self.forum_method(m, p).await,
             m if m.starts_with("fleet.") => self.fleet_method(m, p).await,
             m if m.starts_with("secrets.") => self.secret_method(m, p).await,
             _ => Err(ApiError::unknown_method(method)),
@@ -733,6 +735,12 @@ impl Agents {
     /// Prompt (or queue a follow-up for) agent `id` with plain text.
     pub(crate) async fn prompt_text(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: None }).await
+    }
+
+    /// Tell agent `id` something from the user at its next step, or in a new turn when it is idle.
+    pub(crate) async fn prompt_aside(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+        let mode = Some("aside".to_owned());
+        self.prompt(PromptParams { id: id.to_owned(), message, mode, images: Vec::new(), context: None, handoff: None, report: None, trigger: None }).await
     }
 
     /// Prompt agent `id` for a scheduled run; with `fresh` in a fresh omp session.
@@ -1110,6 +1118,7 @@ impl Agents {
                 st.take_process(Life::Stopped)
             };
             self.agents.write().remove(&agent.id);
+            self.forum_holder_gone(&agent.id);
             self.reports_target_gone(&agent.id);
             let doomed = agent.clone();
             tokio::task::spawn_blocking(move || {
@@ -1210,7 +1219,7 @@ done
         process.stderr(std::process::Stdio::null());
         let (client, _events) = Client::spawn(process, ClientOptions::default()).unwrap();
         let mut state = State::new(crate::state::tests::summary(AgentStatus::Idle), Life::Live);
-        state.proc = Some(crate::state::Proc { client: Arc::new(client), pid: 0, stamp: OmpStamp::of(&omp), _cgroup: None });
+        state.proc = Some(crate::state::Proc { client: Arc::new(client), pid: 0, redactor: Arc::default(), stamp: OmpStamp::of(&omp), _cgroup: None });
         let agent = Arc::new(Agent::new(root.join("a"), state));
         agents.agents.write().insert("a".into(), agent);
         assert_eq!(ids(agents.models().await.unwrap()), ["old"]);
