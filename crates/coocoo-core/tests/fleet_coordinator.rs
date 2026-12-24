@@ -2017,7 +2017,7 @@ async fn agents_meet_in_the_forum_of_their_host() {
     let hint = f.ui.result(None, &w, json!([{ "tool": "coocoo_task_summary", "args": { "summary": "Repair the build" } }])).await;
     assert!(hint.contains("Vite needs Node 22"), "{hint}");
     let found = f.ui.result(None, &w, json!([{ "tool": "coocoo_forum", "args": { "query": "zebra" } }, { "tool": "coocoo_forum", "args": { "thread": id } }])).await;
-    assert!(found.contains("1 threads") && found.contains("ui/package.json:3") && found.contains(&format!("agentId {x}")), "{found}");
+    assert!(found.contains("Threads: 1.") && found.contains("ui/package.json:3") && found.contains(&format!("agentId {x}")), "{found}");
     f.ui.result(None, &w, post(json!({ "action": "reply", "thread": id, "text": "Confirmed.", "mentions": [x] }))).await;
     // Nobody is woken: the mention waits for its next prompt.
     tokio::time::sleep(Duration::from_millis(300)).await;

@@ -513,7 +513,7 @@ pub(crate) fn list_text(result: &Value, offset: usize) -> String {
     if total == 0 {
         return "No threads found. By default you see your project and host-wide threads; `scope: \"all\"` adds the other projects', `state: \"all\"` the closed ones.".to_owned();
     }
-    let mut text = format!("{total} threads. {INFORMATION}\n");
+    let mut text = format!("Threads: {total}. {INFORMATION}\n");
     if result["partial"] == true {
         text.push_str("No thread has all of these words; these have some, best match first.\n");
     }
@@ -814,7 +814,7 @@ impl Agents {
     fn forum_mention(self: &Arc<Self>, agents: Vec<Arc<Agent>>, thread: &ForumThread, post: &ForumPost) {
         for agent in agents {
             if post.author.agent_id.is_some() {
-                agent.state.lock().mentions.push(line(thread, now_ms()) + &format!("; the post is by {}", by(&post.author)));
+                agent.state.lock().mentions.push(format!("“{}” ({}, thread {}), by {}", thread.title, kind_name(thread.kind), thread.id, by(&post.author)));
                 self.changed(&agent);
                 self.deliver_notices(&agent);
                 continue;
@@ -1022,9 +1022,10 @@ impl Agents {
             }
             Err((held, now)) => {
                 self.record_post("forum.claim", caller, &held, |event| event.meta("outcome", "refused"));
-                let ask = match &held.post.author.agent_id {
-                    Some(_) => "ask its holder with coocoo_send if you need it sooner",
-                    None => "the user holds it",
+                let ask = match (caller, &held.post.author.agent_id) {
+                    (Caller::User, _) => "you can release it in its thread if you need it now",
+                    (_, Some(_)) => "ask its holder with coocoo_send if you need it sooner",
+                    (_, None) => "it is the user's to release",
                 };
                 Err(ApiError::conflict(format!(
                     "not yours: `{}` is held by {} until {} (thread {}, “{}”). Do something else meanwhile or claim it again then; {ask}",
