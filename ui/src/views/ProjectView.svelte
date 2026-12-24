@@ -15,6 +15,7 @@
   import AgentRow from '../components/AgentRow.svelte';
   import CoordinatorCard from '../components/CoordinatorCard.svelte';
   import BoardPanel from '../panels/BoardPanel.svelte';
+  import ForumPanel from '../panels/ForumPanel.svelte';
   import SchedulesPanel from '../panels/SchedulesPanel.svelte';
   import SecretsPanel from '../panels/SecretsPanel.svelte';
   import HostDot from '../components/HostDot.svelte';
@@ -216,6 +217,11 @@
       <section class="board-sec">
         <h2 class="section-title">Board</h2>
         <div class="card board-card"><BoardPanel {host} projectId={id} /></div>
+      </section>
+
+      <section>
+        <h2 class="section-title">Forum</h2>
+        <div class="card"><ForumPanel {host} projectId={id} /></div>
       </section>
 
       <div class="cols">

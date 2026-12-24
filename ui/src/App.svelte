@@ -20,6 +20,7 @@
   import Overview from './views/Overview.svelte';
   import ProjectView from './views/ProjectView.svelte';
   import AgentView from './views/AgentView.svelte';
+  import ForumView from './views/ForumView.svelte';
   import SettingsView from './views/SettingsView.svelte';
    import { track } from './lib/track';
   import { desktopUpdate } from './lib/desktop-update.svelte';
@@ -143,6 +144,8 @@
           {#key `${route.host}:${route.id}`}<ProjectView host={route.host} id={route.id} />{/key}
         {:else if route.name === 'agent'}
           {#key `${route.host}:${route.id}`}<AgentView host={route.host} id={route.id} />{/key}
+        {:else if route.name === 'forum'}
+          <ForumView host={route.host} thread={route.id} />
         {:else if route.name === 'settings'}
           <SettingsView />
         {/if}

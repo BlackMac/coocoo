@@ -748,6 +748,58 @@ export interface FleetState {
   hosts?: FleetHost[];
 }
 
+export type ForumKind = 'finding' | 'question' | 'claim' | 'notice';
+
+/** Who wrote a Forum post, set by the daemon. */
+export interface ForumAuthor {
+  /** Absent: the user. The post's time (`at`) is its place in that agent's chat. */
+  agentId?: string;
+  /** The agent's title when it wrote. */
+  title: string;
+  projectId?: string;
+  projectName?: string;
+  role?: 'coordinator';
+}
+
+export interface ForumPost {
+  id: string;
+  author: ForumAuthor;
+  at: number;
+  /** Markdown. */
+  text: string;
+  /** Command output, `file:line`, a commit (plain text). */
+  evidence?: string;
+  refs?: string[];
+  mentions?: AgentRef[];
+}
+
+/** A thread of a host's Forum. */
+export interface ForumThread {
+  id: string;
+  hostId: string;
+  /** Absent: the thread is for the whole host. */
+  projectId?: string;
+  projectName?: string;
+  kind: ForumKind;
+  title: string;
+  /** Claims: `files:<path>`, `port:<n>`, `service:<name>`, `build:<what>` or `other:<what>`; held by the author until `expiresAt`. */
+  covers?: string;
+  post: ForumPost;
+  /** Only in `forum.get`. */
+  replies?: ForumPost[];
+  replyCount: number;
+  createdAt: number;
+  updatedAt: number;
+  /** It closes by itself then. */
+  expiresAt: number;
+  ttlMins: number;
+  /** Absent while it is open. */
+  closed?: { at: number; why: 'closed' | 'expired' | 'holderGone'; by?: ForumAuthor };
+}
+
+/** A thread in a list; `excerpt` is where the query was found. */
+export type ForumHit = ForumThread & { excerpt?: string };
+
 /** What changing a project's folder did (`projects.setPath`). */
 export interface FolderChange {
   project: Project;
@@ -1642,6 +1694,28 @@ export interface Methods {
   'fleet.set': [{ projectId: string; enabled: boolean }, FleetState];
   /** This host stops following a Fleet Coordinator of another host (one that is gone). */
   'fleet.release': [Empty | undefined, FleetState];
+  /** Threads, latest first (with `query`: best match first). `scope`: `all` (default for the user),
+   *  `host` or a project id, whose host-wide threads `hostWide: false` leaves out. `state` is
+   *  `open` by default, with a `query` `all`. `partial`: no thread has every word. */
+  'forum.list': [
+    { scope?: string; hostWide?: boolean; kind?: ForumKind; state?: 'open' | 'closed' | 'all'; query?: string; offset?: number; limit?: number },
+    { threads: ForumHit[]; total: number; partial: boolean },
+  ];
+  /** The thread with a page of its replies from `offset` on; `more` follow. */
+  'forum.get': [{ threadId: string; offset?: number }, { thread: ForumThread; more: number }];
+  /** Without `projectId` for the whole host. The agents a user's post mentions are woken. */
+  'forum.post': [
+    { projectId?: string; kind: Exclude<ForumKind, 'claim'>; title: string; text: string; evidence?: string; refs?: string[]; mentions?: string[]; minutes?: number },
+    ForumThread,
+  ];
+  /** `conflict` while somebody else holds it; claiming one's own again renews it. */
+  'forum.claim': [{ projectId?: string; covers: string; title?: string; text: string; refs?: string[]; minutes?: number }, ForumThread & { renewed: boolean }];
+  'forum.reply': [{ threadId: string; text: string; evidence?: string; refs?: string[]; mentions?: string[] }, ForumThread];
+  /** Releases a claim. */
+  'forum.close': [{ threadId: string }, ForumThread];
+  'forum.delete': [{ threadId: string }, Ok];
+  /** Whether a project's agents use the Forum; with `enabled` it is switched. */
+  'forum.settings': [{ projectId: string; enabled?: boolean }, { enabled: boolean }];
   /** Sorted by name; values are never returned. */
   'secrets.list': [{ projectId: string }, SecretInfo[]];
   /** Create or replace; replacing rewrites every listed file; `file` (relative to the project) is written too. */
@@ -1694,6 +1768,10 @@ export interface Events {
   'project.schedules': { projectId: string; schedules: Schedule[] };
   'project.coordinator': Coordinator;
   'fleet.updated': FleetState;
+  /** Without its replies. */
+  'forum.thread': ForumThread;
+  'forum.removed': { id: string };
+  'forum.settings': { projectId: string; enabled: boolean };
   'project.secrets': { projectId: string; secrets: SecretInfo[] };
   'agent.commands': { agentId: string; commands: SlashCommand[] };
   'browser.updated': BrowserProfileInfo;

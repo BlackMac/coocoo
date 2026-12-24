@@ -55,6 +55,7 @@ export { default as ListChecks } from '@lucide/svelte/icons/list-checks';
 export { default as ListTodo } from '@lucide/svelte/icons/list-todo';
 export { default as Menu } from '@lucide/svelte/icons/menu';
 export { default as MessageSquareText } from '@lucide/svelte/icons/message-square-text';
+export { default as MessagesSquare } from '@lucide/svelte/icons/messages-square';
 export { default as Mic } from '@lucide/svelte/icons/mic';
 export { default as Monitor } from '@lucide/svelte/icons/monitor';
 export { default as Moon } from '@lucide/svelte/icons/moon';

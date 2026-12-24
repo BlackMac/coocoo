@@ -221,6 +221,8 @@ export class Fleet {
     }
     return [...roles.values()];
   });
+  /** Counts changes of each host's Forum (`forum.*` events): views showing it load again. */
+  forumChanges = $state<Record<string, number>>({});
   /** Secrets (names and files, never values) per `host:projectId`, kept current by `project.secrets`. */
   secrets = $state<Record<string, SecretInfo[]>>({});
   /** Slash-command catalogs per `host:agentId`, loaded on demand and kept current by `agent.commands`. */
@@ -996,6 +998,11 @@ export class Fleet {
     c.on('fleet.updated', (s, host) => {
       this.fleets[host] = s;
     });
+    for (const event of ['forum.thread', 'forum.removed', 'forum.settings'] as const) {
+      c.on(event, (_, host) => {
+        this.forumChanges[host] = (this.forumChanges[host] ?? 0) + 1;
+      });
+    }
     c.on('project.secrets', ({ projectId, secrets }, host) => {
       this.secrets[key(host, projectId)] = secrets;
     });

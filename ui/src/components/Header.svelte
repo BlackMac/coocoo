@@ -18,6 +18,7 @@
     if (r.name === 'overview') return [{ label: 'Overview' }];
     if (r.name === 'stats') return [{ label: 'Overview', href: '#/' }, { label: 'Stats' }];
     if (r.name === 'workflows') return [{ label: 'Overview', href: '#/' }, { label: 'Workflows' }];
+    if (r.name === 'forum') return r.id ? [{ label: 'Forum', href: href({ name: 'forum', host: r.host }) }, { label: 'Thread' }] : [{ label: 'Forum' }];
     if (r.name === 'settings') return [{ label: 'Hosts & Settings' }];
     if (r.name === 'vibe') return [{ label: 'Vibe' }];
     const h = fleet.host(r.host);

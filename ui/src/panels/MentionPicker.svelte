@@ -1,0 +1,64 @@
+<script lang="ts">
+  import { fleet } from '../lib/fleet.svelte';
+  import { X } from '../lib/icons';
+
+  // The agents a Forum post of the user is addressed to: they are woken with it.
+  let { host, projectId, mentions = $bindable() }: { host: string; projectId?: string; mentions: string[] } = $props();
+
+  const MAX = 5;
+  const agents = $derived(
+    Object.values(fleet.agents)
+      .filter((a) => a.hostId === host && a.status !== 'stopped' && !mentions.includes(a.id))
+      // The thread's project first, then the latest.
+      .sort((a, b) => Number(b.projectId === projectId) - Number(a.projectId === projectId) || b.lastActivityAt - a.lastActivityAt),
+  );
+</script>
+
+<div class="mentions">
+  {#each mentions as id (id)}
+    <span class="chip">
+      <span class="ellipsis">@ {fleet.agent(host, id)?.title ?? id}</span>
+      <button type="button" aria-label="Remove the mention" onclick={() => (mentions = mentions.filter((m) => m !== id))}><X size={11} /></button>
+    </span>
+  {/each}
+  {#if mentions.length < MAX}
+    <select
+      class="select"
+      value=""
+      aria-label="Mention an agent"
+      onchange={(e) => {
+        if (e.currentTarget.value) mentions = [...mentions, e.currentTarget.value];
+        e.currentTarget.value = '';
+      }}
+    >
+      <option value="">Mention an agent…</option>
+      {#each agents as a (a.id)}<option value={a.id}>{a.title}{fleet.project(host, a.projectId) ? ` · ${fleet.project(host, a.projectId)?.name}` : ''}</option>{/each}
+    </select>
+  {/if}
+  {#if mentions.length}<span class="hint">Mentioned agents start working on your post.</span>{/if}
+</div>
+
+<style>
+  .mentions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .select {
+    width: 180px;
+  }
+  .chip {
+    max-width: 240px;
+  }
+  .chip button {
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-3);
+    cursor: pointer;
+  }
+</style>
