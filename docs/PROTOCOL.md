@@ -934,6 +934,7 @@ compare? (default true: also the equally long period before `from`) }`.
 | `insights.usage` | `InsightsQuery` | `UsageReport` — `hosts` (per host: `statsDb`, `syncedAt`, `schema` = omp's `rollup_version`, `statsError`, `logSince`, `logEnabled`), `totals` / `prev` (cost split input/output/cache read/cache write, tokens, requests, failed, aborted, prompts, commits, lines, agents, subagents, activeMs, activeDays, streak, cardsDone), `days` (every local day: cost/tokens/requests per model, commits, prompts, `personPrompts` (those a person wrote; absent from older hosts), flagged, `apiPrompts`, `apiFlagged`, cardsDone), `models` (cacheHit, ttft, tps, failed), `projects`, `agents` (cost by main/subagents/advisor, session files, commits with `match`, `dayCost`, `deleted`), `tools`, `heatmap` (weekday × hour prompts), `frustration` (`prompts` a person wrote in Coocoo and the `flagged` ones among them, with omp's signals; `api`: the same for prompts through the API; `examples` carry the prompt text, ≤ 400 chars), `allModels` |
 | `insights.tools` | `InsightsQuery & { tool? }` | `ToolReport` — tool calls and errors by omp version, see “Tool errors” below: `tools` (per tool over all hosts: `calls`, `errors`, `cancelled`, `classes`, `prev`, and `hosts`/`versions`/`models` each split by that one property), `rows` (every combination of host, tool, version and model), `hosts` as in `insights.usage`, plus `unreadSessions` |
 | `insights.workflows` | `InsightsQuery` | `WorkflowReport` — `kpis` (agents started, prompts per agent, autonomy, needs-you wait, abort rate, agent → commit; with `prev`), `journey` and `kanban` funnels (count, median time to the next stage, `stuck` examples), `shapes`, `sequences` (3–5 step n-grams per agent or 30-min client session), `features`, `friction`, `lastAnalyze`, `logSince`, `events`/`reconstructed` counts. Examples are `ExampleRef { hostId, agentId?, projectId?, cardId?, label?, ts }` |
+| `insights.swarm` | `{ days (1–90) }` (per host) | `SwarmPart` — the asked host's own part of the Swarm view, see “Swarm” below: `{ from, to, logSince?, logEnabled, agents: [{ id, projectId?, turns, api?, last?, startedBy?: "user" \| "api" \| "agent" \| "schedule" \| "coordinator", parentId? }], messages: [{ from? (absent: the user), to, count }] }` |
 | `insights.events` | `InsightsQuery & { limit? (10 000) }` | `{ events: InsightEvent[], truncated, hosts }` — the recorded log, oldest first, newest `limit` kept |
 | `insights.track` | `{ clientId, device, events: [{ ts, kind ("ui.…"), agentId?, projectId?, cardId?, meta? }] }` | `{}` — client events, recorded by the home daemon (≤ 500 per call; meta values are cut to short strings, numbers and booleans) |
 | `insights.settings` | `{ enabled?, retentionDays? }` (per host) | `{ enabled, retentionDays, logSince?, bytes }` — `[insights]` in `config.toml`; switching off drops buffered events |
@@ -983,6 +984,21 @@ files are left; until the next query their versions and classes are `unknown`. C
 `errors`. Only names, versions and counts leave the host, never texts, arguments or paths; a tool
 name that is not a plain name becomes `(invalid name)`. Hosts that are offline or too old for the
 method are in `hosts` with `ok: false` and are not in the totals.
+
+**Swarm.** `insights.swarm` counts one host's usage log for the last `days` days. Unlike the other
+queries it is not merged by the home daemon: the client asks every online host by itself, draws what
+is there and never waits for the slowest. Only ids, counts and times are sent; titles, projects and
+states come from `agents.list` and `projects.list`, and an agent that is only in the log was deleted.
+- A message is a successful `agents.prompt`. The receiver's host alone logs it, so one between hosts
+  is counted once, there, with the sender from `meta.by` in `from`. The client looks the sender up
+  among all hosts; one that none of them knows is shown at the receiver as an unknown sender.
+- A user's request without a `device` counts in `api`, not as the user's message (see above). What
+  Coocoo sends itself (`prompt.daemon`) is no message.
+- `turns` counts `turn.start`. An agent that only ended a turn in the period, or is at work now, is
+  listed with 0; the client draws it only if it sent a message or is at work.
+- `startedBy` and `parentId` come from `agent.created` of the last 90 days, else the parent from the
+  agent ledger. A card started by the user counts as `user`, a start without a `device` as `api`.
+- Older hosts answer `unknown_method`: the client then shows their agents by `lastActivityAt`.
 
 **Usage log.** `<data_dir>/events/YYYY-MM.jsonl` (UTC months), append-only, buffered ≤ 2 s,
 months older than `retentionDays` (default 365, 0 = forever) are deleted. One `InsightEvent` per
