@@ -1804,14 +1804,22 @@ fn tools_digest(mut report: Value) -> Value {
         .into_iter()
         .flatten()
         .filter_map(|h| {
-            let why = h.get("error").or_else(|| h.get("statsError"))?.as_str()?;
+            let why = match h.get("error").or_else(|| h.get("statsError")).and_then(Value::as_str) {
+                Some(why) => why.to_owned(),
+                None => format!("{} session files not read yet, their versions and classes are `unknown`; ask again", h.get("unreadSessions")?),
+            };
             Some(format!("{}: {why}", h["name"].as_str().unwrap_or_default()))
         })
         .collect();
     if !missing.is_empty() {
         digest["incomplete"] = json!(missing);
     }
-    digest["hosts"] = hosts_digest(&report);
+    let mut hosts = hosts_digest(&report);
+    for host in hosts.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+        // The usage log has no part in these numbers.
+        host.remove("logEnabled");
+    }
+    digest["hosts"] = hosts;
     digest
 }
 
@@ -2664,11 +2672,12 @@ mod tests {
                     "hosts": { "a": { "calls": 200 } }, "models": { "m": { "calls": 200 } }, "versions": { "1": { "calls": 0, "prev": { "calls": 4, "errors": 0 } } },
                 }],
                 "rows": vec![json!({ "calls": 1 }); MAX_TOOL_ROWS + 5],
-                "hosts": [{ "hostId": "a", "name": "A", "ok": true }, { "hostId": "b", "name": "B", "ok": false, "error": "offline" }],
+                "hosts": [{ "hostId": "a", "name": "A", "ok": true, "unreadSessions": 7, "logEnabled": false }, { "hostId": "b", "name": "B", "ok": false, "error": "offline" }],
             })
         };
         let all = tools_digest(report(None));
-        assert_eq!((&all["incomplete"], all.get("rows")), (&json!(["B: offline"]), None));
+        assert_eq!((&all["incomplete"], all.get("rows")), (&json!(["A: 7 session files not read yet, their versions and classes are `unknown`; ask again", "B: offline"]), None));
+        assert_eq!(all["hosts"][0], json!({ "hostId": "a", "name": "A", "ok": true, "unreadSessions": 7 }));
         let edit = json!({ "tool": "edit", "calls": 200, "errors": 3, "classes": { "other": 3 }, "versions": { "1": { "calls": 0, "prev": { "calls": 4 } } } });
         assert_eq!(all["tools"], json!([edit]));
         let one = tools_digest(report(Some("edit")));
