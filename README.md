@@ -403,7 +403,7 @@ Until you do, there is no agent, nothing runs, and nothing about it stands in an
   delete or to schedule runs. The rest (measuring first, taking back what does not help, what counts as
   small) its instructions say: like every agent it has a shell of your account.
 - **Costs:** the dialog shows what its last round and the last 30 days would have cost at API prices,
-  with the agents it started.
+  with the agents it started. What a project's coordinator uses for its orders counts there.
 - **Your own rules** for it are in the same dialog and add to the built-in ones.
 - **Switching off** stops its work and that of the agents it started, and ends the rounds. Findings,
   posts, chat and settings stay, and it goes on with them when you switch it on again.

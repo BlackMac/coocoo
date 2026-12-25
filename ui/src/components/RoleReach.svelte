@@ -56,7 +56,7 @@
   </div>
 {/each}
 
-{#if isOn}
+{#if isOn && hosts.length + unlinked.length}
   <ul class="hosts">
     {#each hosts as h (h.hostId)}
       <li data-state={h.state}>

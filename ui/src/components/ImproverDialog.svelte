@@ -2,7 +2,7 @@
   import { untrack } from 'svelte';
   import { fleet } from '../lib/fleet.svelte';
   import { ui } from '../lib/ui.svelte';
-  import { ago, cost } from '../lib/format';
+  import { cost, dateTime } from '../lib/format';
   import type { CoordinatorRules, ImproverCost, ImproverCosts, ImproverMode, ModelInfo, ParamsOf } from '../lib/protocol';
   import Dialog from './Dialog.svelte';
   import ModelPicker from './ModelPicker.svelte';
@@ -218,10 +218,10 @@
         <span>Costs</span>
         {#if costs}
           <div class="costs">
-            {@render amount(costs.round ? `Last round, ${ago(costs.round.at)}${costs.round.endedAt || !wasOn ? '' : ' (still running)'}` : 'Last round', costs.lastRound, 'none in the last 30 days')}
+            {@render amount(costs.round ? costs.round.endedAt || !wasOn ? `Last round, ${dateTime(costs.round.at)}` : 'This round, so far' : 'Last round', costs.lastRound, 'none in the last 30 days')}
             {@render amount('Last 30 days', costs.days30, '')}
           </div>
-          <span class="hint">API equivalent: what the tokens would cost at API prices. A subscription is billed differently.</span>
+          <span class="hint">API equivalent: what the tokens would cost at API prices, a subscription is billed differently. What a project's coordinator uses for its orders counts there, not here.</span>
           {#if costs.missing?.length}<span class="hint warn">May be incomplete: {costs.missing.join('; ')}</span>{/if}
         {:else if costsError}
           <span class="hint err">{costsError}</span>
