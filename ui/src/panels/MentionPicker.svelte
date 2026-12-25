@@ -1,5 +1,6 @@
 <script lang="ts">
   import { fleet } from '../lib/fleet.svelte';
+  import { fullName } from '../lib/status';
   import { X } from '../lib/icons';
 
   // The agents a Forum post of the user is addressed to: they are woken with it.
@@ -32,7 +33,7 @@
       }}
     >
       <option value="">Mention an agent…</option>
-      {#each agents as a (a.id)}<option value={a.id}>{a.title}{fleet.project(host, a.projectId) ? ` · ${fleet.project(host, a.projectId)?.name}` : ''}</option>{/each}
+      {#each agents as a (a.id)}<option value={a.id}>{fullName(a)}{fleet.project(host, a.projectId) ? ` · ${fleet.project(host, a.projectId)?.name}` : ''}</option>{/each}
     </select>
   {/if}
   {#if mentions.length}<span class="hint">Mentioned agents start working on your post.</span>{/if}

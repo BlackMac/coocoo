@@ -3,7 +3,7 @@
    import { fleet, key, splitKey } from '../lib/fleet.svelte';
   import { desktopUpdate } from '../lib/desktop-update.svelte';
    import { href, router } from '../lib/router.svelte';
-  import { agentState, STATE_RANK, type AgentState } from '../lib/status';
+  import { agentState, namedRole, STATE_RANK, type AgentState } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import type { AgentSummary, Project } from '../lib/protocol';
   import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, MessagesSquare, Moon, Plus, Search, Server, Sun, Bot } from '../lib/icons';
@@ -145,16 +145,17 @@
   {#if p.persona}<PersonaAvatar project={p} />{:else if icon}<img class="picon" src={icon} alt="" />{:else}<FolderGit2 size={14} />{/if}
 {/snippet}
 
-<!-- A coordinator is named by its project (its host small beside it): they are all titled alike. -->
+<!-- A coordinator is listed by its project; its own name, if it has one, and its host are small beside it. -->
 {#snippet coordinatorRow(a: AgentSummary, p: Project, name: string, host: string)}
+  {@const own = namedRole(a).role ? a.title : undefined}
   <div class="row agent coordinator" class:active={activeAgent === key(a.hostId, a.id)} style:--depth={0}>
-    <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={a.fleet ? `Fleet Coordinator · ${name} · ${host}` : `Coordinator of ${name} · ${host}`}>
+    <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={`${own ? `${own} · ` : ''}${a.fleet ? `Fleet Coordinator · ${name}` : `Coordinator of ${name}`} · ${host}`}>
       <span class="cicon">{@render projectIcon(p)}</span>
       <span class="cname ellipsis" class:unread={a.unread}>{name}</span>
       {#if a.fleet}
         <span class="fleet" class:two={fleet.fleetRoles.length > 1} title={fleet.fleetRoles.length > 1 ? 'There are two Fleet Coordinators: switch one off in its Config' : undefined}>Fleet</span>
       {/if}
-      <span class="chost ellipsis">{host}</span>
+      <span class="chost ellipsis">{own ? `${own} · ${host}` : host}</span>
       <span class="fill"></span>
       <StatusDot state={agentState(a)} size={7} agent={a} />
       {#if a.pendingRequests}<span class="badge sm">{a.pendingRequests}</span>{/if}

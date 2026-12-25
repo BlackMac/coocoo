@@ -2,10 +2,11 @@
   import { fleet } from '../lib/fleet.svelte';
   import { now } from '../lib/clock.svelte';
   import { href } from '../lib/router.svelte';
-  import { agentState, STATE_LABEL } from '../lib/status';
+  import { agentState, namedRole, STATE_LABEL } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import { Network, Settings } from '../lib/icons';
   import DelegationChip from './DelegationChip.svelte';
+  import RoleChip from './RoleChip.svelte';
 
   // A project's coordinator: its state, the last and the next round, what the project's other
   // agents are doing, and a line to tell it something. Switched off, an offer to set it up.
@@ -82,7 +83,8 @@
       <div class="ico"><Network size={16} /></div>
       <div class="grow">
         <div class="row head">
-          <span class="name">{agent?.fleet ? 'Fleet Coordinator' : 'Coordinator'}</span>
+          <span class="name ellipsis">{agent ? namedRole(agent).name : 'Coordinator'}</span>
+          {#if agent}<RoleChip {agent} />{/if}
           {#if st}<span class="pill" data-state={st}>{STATE_LABEL[st]}</span>{/if}
           {#if delegated}<DelegationChip d={delegated} />{/if}
           <span class="faint ellipsis" class:bad={c.lastRound?.outcome === 'failed'} title={rounds}>{rounds}</span>
@@ -163,13 +165,16 @@
     min-width: 0;
   }
   .name {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
     font-weight: 600;
   }
   .preview {
     color: var(--text-2);
   }
+  /* The name gives way last. */
   .head .faint {
+    flex: 0 1000 auto;
     font-size: var(--fs-sm);
   }
   .bad {
@@ -224,6 +229,10 @@
     min-width: 0;
   }
   @media (max-width: 640px) {
+    .head {
+      flex-wrap: wrap;
+      row-gap: 2px;
+    }
     .coord > .row,
     .off {
       flex-wrap: wrap;

@@ -2,7 +2,7 @@
   import { tick, untrack } from 'svelte';
   import { fleet, key } from '../lib/fleet.svelte';
   import type { AgentSummary, AskQuestion, TimelineItem, UiResponse } from '../lib/protocol';
-  import { agentState, STATE_RANK, type AgentState } from '../lib/status';
+  import { agentState, fullName, STATE_RANK, type AgentState } from '../lib/status';
   import { href, router } from '../lib/router.svelte';
   import { ui } from '../lib/ui.svelte';
   import { now } from '../lib/clock.svelte';
@@ -437,7 +437,7 @@
               }}
             >
               <span class="pill"><i></i>{LABEL[s]}</span>
-              <span class="title ellipsis">{a.title}</span>
+              <span class="title ellipsis">{fullName(a)}</span>
               <span class="when num">{ago(a.lastActivityAt, now.value)}</span>
             </button>
           {:else}
@@ -446,7 +446,7 @@
         </div>
       {:else}
         <div class="head" data-state={selState}>
-          <i></i><span class="ellipsis">{sel.title}</span>
+          <i></i><span class="ellipsis">{fullName(sel)}</span>
           {#if screen === 'options' && opts?.step}<span class="step num">{opts.step}</span>{/if}
         </div>
         {#if screen === 'detail'}

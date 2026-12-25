@@ -12,7 +12,7 @@
   import { fleet, key } from '../lib/fleet.svelte';
   import { cost, modelName } from '../lib/format';
   import { router } from '../lib/router.svelte';
-  import { agentState, STATE_LABEL } from '../lib/status';
+  import { agentState, namedRole, STATE_LABEL } from '../lib/status';
   import { ui, type PanelTab } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import { errorInTimeline, parseError } from '../lib/providerError';
@@ -88,6 +88,9 @@
   ];
   /** Coocoo agents this one started or handed work to that are working right now: they count in the Subagents badge. */
   const childrenWorking = $derived(a ? fleet.delegatesOf(host, id).filter((c) => c.status === 'running' || c.status === 'starting').length : 0);
+  /** The role beside the title. The title stays as it is (a click edits it), so a Fleet
+   *  Coordinator without a name of its own is "Coordinator" and "Fleet". */
+  const role = $derived(a ? (namedRole(a).role ?? (a.fleet ? 'Fleet' : undefined)) : undefined);
   /** Agents working for this one (it is owed their reports); the Subagents tab lists them. */
   const delegated = $derived(a ? fleet.delegation(a) : undefined);
   /** The board belongs to the project: agents without one have none. */
@@ -158,13 +161,17 @@
         {:else}
           <span class="state" data-state={st}>{STATE_LABEL[st]}</span>
         {/if}
-        {#if a.fleet && a.projectId}
-          {@const two = fleet.fleetRoles.length > 1}
+        {#if role && a.projectId}
+          {@const two = a.fleet && fleet.fleetRoles.length > 1}
           <button
             class="chip fleet"
             class:two
-            title={two ? 'There are two Fleet Coordinators: switch one off' : 'Leads the coordinators of all projects on this and the linked hosts · settings'}
-            onclick={() => (ui.dialog = { kind: 'coordinator', hostId: host, projectId: a.projectId! })}>Fleet Coordinator</button
+            title={two
+              ? 'There are two Fleet Coordinators: switch one off'
+              : a.fleet
+                ? 'Fleet Coordinator: leads the coordinators of all projects on this and the linked hosts · settings'
+                : `Coordinator of ${project?.name ?? 'its project'} · settings`}
+            onclick={() => (ui.dialog = { kind: 'coordinator', hostId: host, projectId: a.projectId! })}>{role}</button
           >
         {/if}
         {#if delegated}<DelegationChip d={delegated} onclick={() => ui.showPanel('subagents', by)} />{/if}

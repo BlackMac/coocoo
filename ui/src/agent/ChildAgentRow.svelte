@@ -1,11 +1,12 @@
 <script lang="ts">
   import { ago, modelName } from '../lib/format';
   import { href } from '../lib/router.svelte';
-  import { agentState, STATE_LABEL } from '../lib/status';
+  import { agentState, namedRole, STATE_LABEL } from '../lib/status';
   import { now } from '../lib/clock.svelte';
   import { ui } from '../lib/ui.svelte';
   import type { AgentSummary } from '../lib/protocol';
   import { GitBranch } from '../lib/icons';
+  import RoleChip from '../components/RoleChip.svelte';
   import StatusDot from '../components/StatusDot.svelte';
 
   // One Coocoo agent another agent started (its `parentId`) or handed work to: live state, its current task, model
@@ -22,7 +23,8 @@
   <span class="st"><StatusDot state={st} size={7} agent={a} /></span>
   <span class="main">
     <span class="line">
-      <span class="name ellipsis" class:unread={a.unread}>{a.title}</span>
+      <span class="name ellipsis" class:unread={a.unread}>{namedRole(a).name}</span>
+      <RoleChip agent={a} />
       {#if a.pendingRequests}<span class="badge">{a.pendingRequests}</span>{/if}
       {#if reports}<span class="reports" title="It reports back when it is done">reports back</span>{/if}
       <span class="state">{label}</span>

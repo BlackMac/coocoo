@@ -14,6 +14,23 @@ export function agentState(a: AgentSummary): AgentState {
   return a.status === 'hibernated' ? 'hibernated' : 'idle';
 }
 
+/**
+ * What an agent is called, and its role when the name does not say it: a coordinator without a
+ * name of its own is called by its role alone.
+ */
+export function namedRole(a: Pick<AgentSummary, 'title' | 'role' | 'fleet'>): { name: string; role?: string } {
+  if (a.role !== 'coordinator') return { name: a.title };
+  const role = a.fleet ? 'Fleet Coordinator' : 'Coordinator';
+  const title = a.title.trim().toLowerCase();
+  return title === 'coordinator' || title === role.toLowerCase() ? { name: role } : { name: a.title, role };
+}
+
+/** `namedRole` as one text: "Ada · Coordinator". */
+export function fullName(a: Parameters<typeof namedRole>[0]): string {
+  const { name, role } = namedRole(a);
+  return role ? `${name} · ${role}` : name;
+}
+
 /** Agents an agent handed work to and is still owed a report by (`awaiting`), e.g. a coordinator's. */
 export interface Delegation {
   /** How they stand, most urgent first: one waits for the user, one failed, else they work. */

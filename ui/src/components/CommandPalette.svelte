@@ -2,7 +2,7 @@
   import type { Component } from 'svelte';
   import { fleet } from '../lib/fleet.svelte';
   import { router } from '../lib/router.svelte';
-  import { agentState, type AgentState } from '../lib/status';
+  import { agentState, namedRole, type AgentState } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import { actionDisabled, actionIcon, actionRun, actionsFor, type ActionContext, showRun, startAction } from '../lib/actions';
@@ -65,8 +65,8 @@
       out.push({
         id: `ag:${a.hostId}:${a.id}`,
         group: 'Agents',
-        label: a.title,
-        hint: [p?.name, fleet.host(a.hostId)?.name].filter(Boolean).join(' · '),
+        label: namedRole(a).name,
+        hint: [namedRole(a).role, p?.name, fleet.host(a.hostId)?.name].filter(Boolean).join(' · '),
         state: agentState(a),
         icon: Bot,
         run: () => router.go({ name: 'agent', host: a.hostId, id: a.id }),

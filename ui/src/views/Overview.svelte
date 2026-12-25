@@ -5,7 +5,7 @@
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
   import { href, router } from '../lib/router.svelte';
-  import { agentState, GROUPS } from '../lib/status';
+  import { agentState, GROUPS, namedRole } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import { parseError } from '../lib/providerError';
@@ -13,6 +13,7 @@
   import HostCard from '../components/HostCard.svelte';
   import AgentRow from '../components/AgentRow.svelte';
   import ProjectCard from '../components/ProjectCard.svelte';
+  import RoleChip from '../components/RoleChip.svelte';
   import RequestCard from '../components/RequestCard.svelte';
   import DiffCount from '../components/DiffCount.svelte';
   import HostDot from '../components/HostDot.svelte';
@@ -112,7 +113,8 @@
                 <span class="qicon">
                   {#if item.kind === 'request'}<span class="pulse"></span>{:else if item.kind === 'error'}<CircleAlert size={14} />{:else}<CircleCheck size={14} />{/if}
                 </span>
-                <a class="qtitle ellipsis" href={href({ name: 'agent', host: item.agent.hostId, id: item.agent.id })} tabindex="-1">{item.agent.title}</a>
+                <a class="qtitle ellipsis" href={href({ name: 'agent', host: item.agent.hostId, id: item.agent.id })} tabindex="-1">{namedRole(item.agent).name}</a>
+                <RoleChip agent={item.agent} />
                 <span class="chip"><HostDot online={host?.online ?? false} size={5} />{host?.name}</span>
                 {#if item.kind === 'review' && item.agent.diff}
                   <DiffCount add={item.agent.diff.additions} del={item.agent.diff.deletions} files={item.agent.diff.files} />

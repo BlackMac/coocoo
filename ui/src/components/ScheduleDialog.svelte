@@ -98,6 +98,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { fleet, key } from '../lib/fleet.svelte';
+  import { fullName } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import type { ModelInfo } from '../lib/protocol';
   import Dialog from './Dialog.svelte';
@@ -374,7 +375,7 @@
           <option value="">New agent for each run</option>
           {#if agents.length || missingTarget}
             <optgroup label="Prompt an existing agent">
-              {#each agents as a (a.id)}<option value={a.id}>{a.title}</option>{/each}
+              {#each agents as a (a.id)}<option value={a.id}>{fullName(a)}</option>{/each}
               {#if missingTarget}<option value={missingTarget.agentId}>{fleet.agent(hostId, missingTarget.agentId!)?.title ?? missingTarget.agentTitle ?? 'Deleted agent'} (archived or deleted)</option>{/if}
             </optgroup>
           {/if}

@@ -2,11 +2,12 @@
   import { fleet } from '../lib/fleet.svelte';
   import { ago, cost, modelName } from '../lib/format';
   import { href } from '../lib/router.svelte';
-  import { agentState } from '../lib/status';
+  import { agentState, namedRole } from '../lib/status';
   import { now } from '../lib/clock.svelte';
   import type { AgentSummary } from '../lib/protocol';
   import { GitBranch, Network, Users } from '../lib/icons';
   import { OPERATION_LABEL, agentGit } from '../lib/git.svelte';
+  import RoleChip from './RoleChip.svelte';
   import StatusDot from './StatusDot.svelte';
   import WaitText from './WaitText.svelte';
   import DiffCount from './DiffCount.svelte';
@@ -44,7 +45,8 @@
   <span class="c-main">
     <span class="title" class:unread={a.unread}>
       {#if coordinator}<StatusDot state={st} size={7} agent={a} />{/if}
-      <span class="ellipsis">{a.title}</span>
+      <span class="ellipsis">{namedRole(a).name}</span>
+      <RoleChip agent={a} />
       {#if a.pendingRequests}<span class="badge">{a.pendingRequests}</span>{/if}
     </span>
     {#if a.wait && st === 'working'}
