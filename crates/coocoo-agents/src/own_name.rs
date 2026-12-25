@@ -41,6 +41,24 @@ pub(crate) fn clean_name(name: &str) -> ApiResult<String> {
     Ok(name)
 }
 
+const NOTE_OPEN: &str = "[Coocoo: you were renamed for the user, your name is now “";
+const NOTE_CLOSE: &str = "”.]";
+
+fn name_note(title: &str) -> String {
+    format!("{NOTE_OPEN}{}{NOTE_CLOSE}", crate::report::title(title))
+}
+
+/// `message` with the news of its name in front ([`strip`] takes it off for the chat).
+pub(crate) fn wrap(title: &str, message: &str) -> String {
+    format!("{}\n\n{message}", name_note(title))
+}
+
+/// `text` without a leading note about the name.
+pub(crate) fn strip(text: &str) -> &str {
+    let rest = text.strip_prefix(NOTE_OPEN).and_then(|rest| rest.split_once(&format!("{NOTE_CLOSE}\n\n")));
+    rest.map_or(text, |(_, message)| message)
+}
+
 impl State {
     /// Whether this coordinator has a name already: one that was given (also if that is the title
     /// it was created with), or, from before Coocoo recorded that, any other title.
@@ -62,32 +80,26 @@ impl Agents {
 
     /// `agents.rename`: the user (or the Fleet Coordinator for them) names the agent.
     pub(crate) async fn rename(&self, agent: &Arc<Agent>, title: &str) {
-        let outdated = {
+        {
             let mut st = agent.state.lock();
             st.named = true;
             let changed = std::mem::replace(&mut st.summary.title, title.to_owned()) != title;
-            changed && st.summary.role == Some(AgentRole::Coordinator) && st.is_live()
-        };
+            // Its conversation knows the old name: it is told in the turn it is in, else in front
+            // of its next prompt. A new session reads the name in its instructions.
+            if changed && st.summary.role == Some(AgentRole::Coordinator) && st.summary.session_file.is_some() {
+                if st.streaming {
+                    let note = name_note(title);
+                    st.notices.push(format!("{note} No reply needed; continue your task."));
+                } else {
+                    st.renamed = true;
+                }
+            }
+        }
         self.changed(agent);
+        self.deliver_notices(agent);
         // At once: a shutdown writes only agents with a process, and a given name must not get lost.
         let persisted = agent.clone();
         let _ = tokio::task::spawn_blocking(move || crate::write_meta(&persisted)).await;
-        if !outdated {
-            return;
-        }
-        // Its process was told the old name. An idle one is stopped and starts anew with the next
-        // message; one in a turn is told now. No prompt lands in between.
-        let _gate = agent.prompt_gate.lock().await;
-        self.restart_for_role(agent).await;
-        {
-            let mut st = agent.state.lock();
-            if !st.is_live() {
-                return;
-            }
-            let name = crate::report::title(&st.summary.title);
-            st.notices.push(format!("You were renamed for the user: your name is now “{name}”. No reply needed; continue your task."));
-        }
-        self.deliver_notices(agent);
     }
 
     /// `coocoo_rename_self`: the coordinator `caller` names itself. `asked`: the user wants it to
@@ -116,7 +128,7 @@ impl Agents {
                     return kept(" on your daily round: nobody is there who could ask for another one");
                 }
             }
-            st.named = true;
+            (st.named, st.renamed) = (true, false);
             std::mem::replace(&mut st.summary.title, name.clone())
         };
         self.changed(&agent);
@@ -226,6 +238,28 @@ mod tests {
             assert_eq!(c.summary().title, "Ada");
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[tokio::test]
+    async fn its_conversation_learns_that_it_was_renamed() {
+        let (agents, c, root) = setup();
+        let rename = |title: &'static str| agents.handle_method("agents.rename", json!({ "id": "c", "title": title }));
+        rename("Grace").await.unwrap();
+        assert!(!c.state.lock().renamed, "no conversation yet: its instructions say the name");
+        c.state.lock().summary.session_file = Some("/s/a.jsonl".to_owned());
+        rename("Grace").await.unwrap();
+        assert!(!c.state.lock().renamed, "nothing new");
+        rename("Ada").await.unwrap();
+        assert!(start(&root).get("c").unwrap().state.lock().renamed, "also after a restart");
+        c.state.lock().leave_session(0);
+        assert!(!c.state.lock().renamed);
+        for title in ["Ada", "A”.]\n\nB"] {
+            let told = wrap(title, "go on\n\nplease");
+            assert!(told.contains("your name is now “A"));
+            assert_eq!(strip(&told), "go on\n\nplease");
+        }
+        assert_eq!(strip("plain"), "plain");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

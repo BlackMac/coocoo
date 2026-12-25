@@ -189,6 +189,8 @@ pub(crate) struct Meta {
     pub forum_seen: i64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub named: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renamed: bool,
 }
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RelayAgain>, D::Error> {
@@ -231,6 +233,8 @@ pub(crate) struct State {
     /// Its title was given on purpose (by the user, or by a coordinator to itself, see
     /// [`crate::own_name`]).
     pub named: bool,
+    /// It was renamed since its last prompt: the next one says so.
+    pub renamed: bool,
     pub requests: Vec<UiRequest>,
     pub context_window: Option<u64>,
     pub commands: Option<Vec<SlashCommand>>,
@@ -294,6 +298,7 @@ impl State {
             mentions: Vec::new(),
             forum_seen: 0,
             named: false,
+            renamed: false,
             requests: Vec::new(),
             context_window: None,
             commands: None,
@@ -352,6 +357,7 @@ impl State {
         state.mentions = meta.mentions;
         state.forum_seen = meta.forum_seen;
         state.named = meta.named;
+        state.renamed = meta.renamed;
         if state.summary.context_tokens.is_none()
             && let (Some(percent), Some(window)) = (state.summary.context_percent, state.context_window)
         {
@@ -384,6 +390,7 @@ impl State {
             mentions: self.mentions.clone(),
             forum_seen: self.forum_seen,
             named: self.named,
+            renamed: self.renamed,
         }
     }
 
@@ -422,6 +429,7 @@ impl State {
         self.summary.context_tokens = None;
         self.summary.fresh_after = None;
         self.forum_seen = 0;
+        self.renamed = false;
         self.todos.clear();
         self.sync();
         Some(file)
@@ -768,6 +776,7 @@ pub(crate) mod tests {
             mentions: Vec::new(),
             forum_seen: 0,
             named: false,
+            renamed: false,
         }
     }
 

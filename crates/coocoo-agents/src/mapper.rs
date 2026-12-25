@@ -749,8 +749,8 @@ impl Mapper {
                 };
                 // The first prompt of a fresh session comes back with its handoff note in front;
                 // the chat shows that at the `contextCut` item. A notice about Forum mentions has a
-                // notice of its own.
-                let text = crate::forum::strip(crate::handoff::strip(&text)).to_owned();
+                // notice of its own, and who renamed the agent knows it.
+                let text = crate::own_name::strip(crate::forum::strip(crate::handoff::strip(&text))).to_owned();
                 if text.is_empty() && images.is_empty() {
                     return;
                 }

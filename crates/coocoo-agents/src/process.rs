@@ -609,11 +609,16 @@ impl Agents {
                 return Err(err);
             }
         };
-        let (note, mentions) = if slash.is_none() {
+        let (note, mentions, renamed) = if slash.is_none() {
             let mut st = agent.state.lock();
-            (st.handoff.take(), std::mem::take(&mut st.mentions))
+            let renamed = std::mem::take(&mut st.renamed).then(|| st.summary.title.clone());
+            (st.handoff.take(), std::mem::take(&mut st.mentions), renamed)
         } else {
-            (None, Vec::new())
+            (None, Vec::new(), None)
+        };
+        let message = match &renamed {
+            Some(title) => crate::own_name::wrap(title, &message),
+            None => message,
         };
         let message = if mentions.is_empty() { message } else { crate::forum::wrap(&mentions, &message) };
         let message = match &note {
@@ -633,6 +638,7 @@ impl Agents {
                 st.handoff.get_or_insert(note);
             }
             st.mentions.splice(0..0, mentions);
+            st.renamed |= renamed.is_some();
         }
         match &result {
             Ok(ack) if ack.agent_invoked == Some(false) => {
