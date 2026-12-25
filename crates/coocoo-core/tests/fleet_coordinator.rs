@@ -2101,6 +2101,7 @@ async fn agents_meet_in_the_forum_of_their_host() {
     assert_eq!(outcomes, ["taken", "refused"]);
     assert_eq!(log.iter().filter(|e| e["kind"] == "forum.post").count(), 2, "one per host, none refused");
     let text = json!(log).to_string();
-    assert!(!text.contains("zebra") && !text.contains("Vite") && !text.contains("7499"), "{text}");
+    // The whole claim: its digits alone also turn up in times and ids.
+    assert!(!text.contains("zebra") && !text.contains("Vite") && !text.contains("port:7499"), "{text}");
     f.stop().await;
 }
