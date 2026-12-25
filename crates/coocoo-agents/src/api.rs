@@ -734,17 +734,20 @@ impl Agents {
 
     /// Prompt (or queue a follow-up for) agent `id` with plain text.
     pub(crate) async fn prompt_text(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+        self.record_own_prompt(id, &message);
         self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: None }).await
     }
 
     /// Tell agent `id` something from the user at its next step, or in a new turn when it is idle.
     pub(crate) async fn prompt_aside(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+        self.record_own_prompt(id, &message);
         let mode = Some("aside".to_owned());
         self.prompt(PromptParams { id: id.to_owned(), message, mode, images: Vec::new(), context: None, handoff: None, report: None, trigger: None }).await
     }
 
     /// Prompt agent `id` for a scheduled run; with `fresh` in a fresh omp session.
     pub(crate) async fn prompt_scheduled(self: &Arc<Self>, id: &str, message: String, fresh: bool) -> ApiResult<Value> {
+        self.record_own_prompt(id, &message);
         let context = fresh.then(|| "fresh".to_owned());
         self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, trigger: Some("schedule") }).await
     }
@@ -752,11 +755,13 @@ impl Agents {
     /// Bring agent `id` its reports ([`crate::report`]): a new turn, or a follow-up of the
     /// running one.
     pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+        self.record_own_prompt(id, &message);
         self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: Some("report") }).await
     }
 
     /// Prompt the coordinator `id` for its round, in a fresh omp session.
     pub(crate) async fn prompt_round(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+        self.record_own_prompt(id, &message);
         let context = Some("fresh".to_owned());
         let sent =
             self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, trigger: Some("round") }).await;

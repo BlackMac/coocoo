@@ -806,7 +806,7 @@ compare? (default true: also the equally long period before `from`) }`.
 
 | Method | Params | Result |
 |---|---|---|
-| `insights.usage` | `InsightsQuery` | `UsageReport` — `hosts` (per host: `statsDb`, `syncedAt`, `schema` = omp's `rollup_version`, `statsError`, `logSince`, `logEnabled`), `totals` / `prev` (cost split input/output/cache read/cache write, tokens, requests, failed, aborted, prompts, commits, lines, agents, subagents, activeMs, activeDays, streak, cardsDone), `days` (every local day: cost/tokens/requests per model, commits, prompts, flagged, cardsDone), `models` (cacheHit, ttft, tps, failed), `projects`, `agents` (cost by main/subagents/advisor, session files, commits with `match`, `dayCost`, `deleted`), `tools`, `heatmap` (weekday × hour prompts), `frustration` (flagged prompts with omp's signals; `examples` carry the prompt text, ≤ 400 chars), `allModels` |
+| `insights.usage` | `InsightsQuery` | `UsageReport` — `hosts` (per host: `statsDb`, `syncedAt`, `schema` = omp's `rollup_version`, `statsError`, `logSince`, `logEnabled`), `totals` / `prev` (cost split input/output/cache read/cache write, tokens, requests, failed, aborted, prompts, commits, lines, agents, subagents, activeMs, activeDays, streak, cardsDone), `days` (every local day: cost/tokens/requests per model, commits, prompts, `personPrompts` (those a person wrote; absent from older hosts), flagged, cardsDone), `models` (cacheHit, ttft, tps, failed), `projects`, `agents` (cost by main/subagents/advisor, session files, commits with `match`, `dayCost`, `deleted`), `tools`, `heatmap` (weekday × hour prompts), `frustration` (`prompts` a person wrote and the `flagged` ones among them, with omp's signals; `examples` carry the prompt text, ≤ 400 chars), `allModels` |
 | `insights.workflows` | `InsightsQuery` | `WorkflowReport` — `kpis` (agents started, prompts per agent, autonomy, needs-you wait, abort rate, agent → commit; with `prev`), `journey` and `kanban` funnels (count, median time to the next stage, `stuck` examples), `shapes`, `sequences` (3–5 step n-grams per agent or 30-min client session), `features`, `friction`, `lastAnalyze`, `logSince`, `events`/`reconstructed` counts. Examples are `ExampleRef { hostId, agentId?, projectId?, cardId?, label?, ts }` |
 | `insights.events` | `InsightsQuery & { limit? (10 000) }` | `{ events: InsightEvent[], truncated, hosts }` — the recorded log, oldest first, newest `limit` kept |
 | `insights.track` | `{ clientId, device, events: [{ ts, kind ("ui.…"), agentId?, projectId?, cardId?, meta? }] }` | `{}` — client events, recorded by the home daemon (≤ 500 per call; meta values are cut to short strings, numbers and booleans) |
@@ -825,6 +825,16 @@ agents worked in; a commit is `exact` when a card recorded it (`kanban_done`), `
 committer time lies within one of the agent's turns (± 60 s), `shared` when within turns of several
 agents of the project; others are not counted. A turn runs from a prompt to the last response before
 the next prompt; active time sums the gaps between them, each capped at 10 min.
+
+`frustration` and `flagged` count only prompts a person wrote; `prompts`, `heatmap` and turns count
+all of a main session's user messages. Who caused one comes from the usage log: the logged prompt
+to that agent with the same length, up to 24 h earlier, decides, whatever the text says. Otherwise
+a text that begins like one of Coocoo's own messages (header of a message or report from an agent,
+restart, secret, daily round, card …) is not a person's, and neither is one whose nearest cause in
+the 10 minutes before is a schedule, a card or the start by another agent. What is left counts as a
+person's: prompts older than the log and text typed in a terminal outside Coocoo. omp checks a
+handoff note or Forum notice in front of a prompt with it, so such a prompt counts but is never
+`flagged`.
 
 **Usage log.** `<data_dir>/events/YYYY-MM.jsonl` (UTC months), append-only, buffered ≤ 2 s,
 months older than `retentionDays` (default 365, 0 = forever) are deleted. One `InsightEvent` per
@@ -846,7 +856,8 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   `request.cancel` (`ms` = wait, `meta.reason` user/omp/process), `model.change` (`meta.cause`
   user/switch/fallback/respawn), `retry.start`/`retry.end`, `compaction`, `agent.crash`,
   `agent.hibernate`, `agent.resume`, `context.fresh`, `context.keep`, `command.refused`,
-  `fleet.role`, `forum.*` (see `forum`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
+  `fleet.role`, `prompt.daemon` (a prompt Coocoo itself sent: reports, schedules, rounds, cards,
+  restarts, notices; `meta.chars`), `forum.*` (see `forum`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
 - **Client events** (`insights.track`): `ui.route`, `ui.tab`, `ui.panel`, `ui.palette.open|run`,
   `ui.shortcut`, `ui.dialog.open|submit|cancel`, `ui.slash`, `ui.model.open|pick`, `ui.context`,
   `ui.leave`, `ui.return`, `ui.example`.

@@ -7,12 +7,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use coocoo_proto::insights::InsightEvent;
 use coocoo_proto::{AgentStatus, Board, CardColumn};
 
 use crate::LocalContext;
 use crate::git;
 use crate::ledger::LedgerAgent;
-use crate::omp::{Db, Synced};
+use crate::omp::{Db, Synced, UserRow};
+use crate::prompts::{self, Cause, Prompt};
 use crate::report::*;
 use crate::time::{date, day_index, day_start, weekday_hour};
 
@@ -21,6 +23,8 @@ use crate::time::{date, day_index, day_start, weekday_hour};
 const IDLE_GAP_MS: i64 = 10 * 60_000;
 /// A commit within this distance of a turn counts as made during it.
 const COMMIT_SLACK_MS: i64 = 60_000;
+/// Prompt text kept for a flagged prompt.
+const FLAGGED_CHARS: usize = 400;
 /// Tools that change files (first use = "changed files" in the agent journey).
 const EDIT_TOOLS: &[&str] = &["edit", "write", "ast_edit", "notebook", "apply_patch", "multi_edit"];
 
@@ -32,6 +36,8 @@ pub struct Inputs {
     pub boards: Vec<(String, Board)>,
     pub stats: PathBuf,
     pub db: Result<Db, String>,
+    /// This host's usage log from [`prompts::QUEUED_MS`] before the read window on.
+    pub events: Vec<InsightEvent>,
     pub log_since: Option<i64>,
     pub log_enabled: bool,
 }
@@ -147,7 +153,7 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
     let model_ok = |m: Option<&str>| q.model.is_none() || q.model.as_deref() == m;
     let day = |days: &mut BTreeMap<i64, DayRow>, ts: i64| -> i64 {
         let index = day_index(ts, tz);
-        days.entry(index).or_insert_with(|| DayRow { index, date: date(index), start: day_start(index, tz), ..DayRow::default() });
+        days.entry(index).or_insert_with(|| DayRow { index, date: date(index), start: day_start(index, tz), person_prompts: Some(0), ..DayRow::default() });
         index
     };
 
@@ -277,7 +283,8 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
             }
             match db.user_messages(lo, q.to, |f| sessions.main.contains_key(f)) {
                 Ok(rows) => {
-                    for u in rows {
+                    let persons = by_person(&rows, &sessions, &agents, &inp.events);
+                    for (u, person) in rows.into_iter().zip(persons) {
                         let Some(&ai) = sessions.main.get(&u.session_file) else { continue };
                         if !model_ok(u.model.as_deref()) {
                             continue;
@@ -286,7 +293,9 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
                         a.active = true;
                         a.prompts.push(u.ts);
                         a.facts.prompt_ts.push(u.ts);
-                        let flagged = u.signals.any();
+                        // omp looks for signals in the whole message: with a note of Coocoo's in
+                        // front, which quotes earlier prompts, they say nothing about this one.
+                        let flagged = person && u.signals.any() && prompts::without_notes(&u.text).len() == u.text.len();
                         if flagged {
                             a.facts.flagged_ts.push(u.ts);
                         }
@@ -304,20 +313,22 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
                         row.prompts += 1;
                         let (wd, hour) = weekday_hour(u.ts, tz);
                         heatmap[wd][hour] += 1;
+                        if !person {
+                            continue;
+                        }
+                        *row.person_prompts.get_or_insert(0) += 1;
                         frustration.prompts += 1;
                         if flagged {
                             row.flagged += 1;
                             frustration.flagged += 1;
                             frustration.signals.add(&u.signals);
-                            if let Some(text) = u.text {
-                                frustration.examples.push(FlaggedPrompt {
-                                    ts: u.ts,
-                                    host_id: host.clone(),
-                                    agent_id: Some(a.id.clone()),
-                                    text,
-                                    signals: u.signals.names(),
-                                });
-                            }
+                            frustration.examples.push(FlaggedPrompt {
+                                ts: u.ts,
+                                host_id: host.clone(),
+                                agent_id: Some(a.id.clone()),
+                                text: u.text.chars().take(FLAGGED_CHARS).collect(),
+                                signals: u.signals.names(),
+                            });
                         }
                     }
                 }
@@ -546,7 +557,7 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
     let first = if q.from > 0 { q.from } else { earliest };
     if first < q.to && first != i64::MAX {
         for index in day_index(first, tz)..=day_index(q.to - 1, tz) {
-            days.entry(index).or_insert_with(|| DayRow { index, date: date(index), start: day_start(index, tz), ..DayRow::default() });
+            days.entry(index).or_insert_with(|| DayRow { index, date: date(index), start: day_start(index, tz), person_prompts: Some(0), ..DayRow::default() });
         }
     }
 
@@ -577,6 +588,30 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
         all_models: all_models.into_iter().collect(),
     };
     (report, facts)
+}
+
+/// For each of `rows` (oldest first) whether a person wrote it.
+fn by_person(rows: &[UserRow], sessions: &Sessions, agents: &[Agent], events: &[InsightEvent]) -> Vec<bool> {
+    let mut of_agent: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, u) in rows.iter().enumerate() {
+        if let Some(&ai) = sessions.main.get(&u.session_file) {
+            of_agent.entry(ai).or_default().push(i);
+        }
+    }
+    let mut causes = prompts::causes(events);
+    let mut out = vec![true; rows.len()];
+    for (ai, indices) in of_agent {
+        let a = &agents[ai];
+        let (mut causes, created) = causes.remove(a.id.as_str()).unwrap_or_default();
+        if !created {
+            causes.push(Cause::created(a.created_at, a.parent_id.is_none()));
+        }
+        let prompts: Vec<Prompt> = indices.iter().map(|&i| Prompt { ts: rows[i].ts, chars: rows[i].chars, text: &rows[i].text }).collect();
+        for (i, person) in indices.into_iter().zip(prompts::by_person(&prompts, &causes)) {
+            out[i] = person;
+        }
+    }
+    out
 }
 
 fn project_name(ctx: &LocalContext, id: &str) -> String {
@@ -631,5 +666,71 @@ mod tests {
         assert_eq!(t[1], (4 * min, 6 * min, 2 * min));
         assert_eq!(t[2], (6 * min + 1, 41 * min, (2 * min - 1) + IDLE_GAP_MS));
         assert_eq!(turns(&[], &[]), vec![]);
+    }
+
+    #[test]
+    fn frustration_counts_only_prompts_a_person_wrote() {
+        const T: i64 = 1_790_000_000_000;
+        let path = std::env::temp_dir().join(format!("coocoo-stats-{}.db", coocoo_proto::util::new_id()));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (session_file, model, provider, agent_type, timestamp, duration, ttft, stop_reason, input_tokens, \
+             output_tokens, cache_read_tokens, cache_write_tokens, cost_input, cost_output, cost_cache_read, cost_cache_write, cost_total);
+             CREATE TABLE tool_calls (session_file, tool_name, model, timestamp, is_error);
+             CREATE TABLE user_messages (session_file, timestamp, model, chars, yelling, profanity, anguish, negation, repetition, blame, prose);",
+        )
+        .unwrap();
+        let message = "[Message from agent “B” (agentId b, host h) via coocoo_send]\n\nSTOP THAT";
+        let quoting = format!("{message}\n\nWHY do you get THIS?");
+        let noted = "[Coocoo handoff: x]\nOLD ANGER\n[End of the handoff; the user's message follows.]\n\ngo on";
+        let prompts = [
+            ("please go on", 0),
+            ("ICH WILL NEN ECHTEN EMULATOR IM BROWSER.", 1),
+            (message, 1),
+            ("Coocoo restarted your session: the secret API_KEY is now set as $API_KEY.", 1),
+            (quoting.as_str(), 1),
+            (noted, 1),
+        ];
+        for (i, (text, yelling)) in prompts.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO user_messages VALUES ('/s/a.jsonl', ?1, 'm', ?2, ?3, 0, 0, 0, 0, 0, ?4)",
+                rusqlite::params![T + i as i64 * 60_000, text.encode_utf16().count() as i64, yelling, text],
+            )
+            .unwrap();
+        }
+        let logged = InsightEvent {
+            ts: T + 4 * 60_000 - 300,
+            actor: coocoo_proto::insights::Actor::User,
+            ..InsightEvent::new("agents.prompt").agent("a").meta("chars", quoting.chars().count())
+        };
+        let inputs = Inputs {
+            ctx: LocalContext { host_id: "h".into(), host_name: "h".into(), projects: Vec::new(), agents: Vec::new() },
+            ledger: vec![LedgerAgent {
+                id: "a".into(),
+                title: "A".into(),
+                project_id: None,
+                cwd: "/".into(),
+                worktree: None,
+                session_files: vec!["/s/a.jsonl".into()],
+                parent_id: None,
+                created_at: T,
+                deleted_at: None,
+            }],
+            boards: Vec::new(),
+            stats: path.clone(),
+            db: Db::open(&path),
+            events: vec![logged],
+            log_since: None,
+            log_enabled: true,
+        };
+        let q: Query = serde_json::from_value(serde_json::json!({ "from": T - 1000, "to": T + 3_600_000 })).unwrap();
+        let (report, facts) = collect(&inputs, &q, Synced { at: None, error: None });
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(report.hosts[0].stats_error, None);
+        let f = &report.frustration;
+        assert_eq!((report.totals.prompts, f.prompts, f.flagged, f.signals.yelling), (6, 4, 2, 2));
+        assert_eq!(f.examples.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), [prompts[1].0, quoting.as_str()]);
+        assert_eq!(report.days.iter().map(|d| (d.prompts, d.person_prompts.unwrap(), d.flagged)).fold((0, 0, 0), |a, d| (a.0 + d.0, a.1 + d.1, a.2 + d.2)), (6, 4, 2));
+        assert_eq!((facts[0].prompt_ts.len(), facts[0].flagged_ts.len()), (6, 2));
     }
 }

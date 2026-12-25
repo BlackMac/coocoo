@@ -29,7 +29,10 @@
       <b>Source:</b> <code>~/.omp/stats.db</code> on each host, synced via <code>omp stats</code> before reading (at most once a minute).
       Kanban numbers come from the project boards.
     </li>
-    <li><b>Flagged prompts:</b> omp's frustration signals (CAPS, swearing, anguish, negation, repetition, blame) on your prompts.</li>
+    <li>
+      <b>Flagged prompts:</b> omp's frustration signals (CAPS, swearing, anguish, negation, repetition, blame) on prompts a person wrote. Who
+      wrote one comes from the usage log; without an entry there, everything counts except texts that begin like Coocoo's own messages.
+    </li>
   </ul>
 </details>
 

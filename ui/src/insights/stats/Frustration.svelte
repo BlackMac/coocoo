@@ -1,7 +1,7 @@
 <script lang="ts">
   // Frustration: share of your prompts that omp flagged, per day. Clicking a day lists its flagged
   // prompts with a link to that moment in the agent's history.
-  import type { FlaggedPrompt, FrustrationSignals, UsageReport } from '../../lib/protocol';
+  import type { FlaggedPrompt, FrustrationSignals, InsightDay, UsageReport } from '../../lib/protocol';
   import { href } from '../../lib/router.svelte';
   import { track } from '../../lib/track';
   import { pct, shortDate } from '../format';
@@ -33,13 +33,14 @@
 
   const f = $derived(report.frustration);
   const days = $derived(report.days);
-  const share = (i: number) => (days[i].prompts ? days[i].flagged / days[i].prompts : 0);
+  const written = (d: InsightDay) => d.personPrompts ?? d.prompts;
+  const share = (i: number) => (written(days[i]) ? days[i].flagged / written(days[i]) : 0);
   const max = $derived(niceMax(Math.max(0, ...days.map((_, i) => share(i)))));
   const step = $derived(days.length > 1 ? Math.max(0, width - PL - PR) / (days.length - 1) : 0);
   const x = (i: number) => (days.length > 1 ? PL + i * step : PL + Math.max(0, width - PL - PR) / 2);
   const y = (v: number) => PT + (H - PB - PT) * (1 - v / max);
   const every = $derived(labelEvery(step || width));
-  const points = $derived(days.flatMap((d, i) => (d.prompts ? [{ i, x: x(i), y: y(share(i)) }] : [])));
+  const points = $derived(days.flatMap((d, i) => (written(d) ? [{ i, x: x(i), y: y(share(i)) }] : [])));
   const peak = $derived.by(() => {
     let best = -1;
     days.forEach((d, i) => {
@@ -79,7 +80,8 @@
   {#snippet help()}
     omp checks every prompt you send for frustration signals: <b>CAPS</b> (yelling), <b>swearing</b>, <b>anguish</b>, <b>negation</b>
     (“no, not that”), <b>repetition</b> (repeating an earlier prompt) and <b>blame</b>. A prompt with at least one signal is flagged.
-    Share per day = flagged prompts / prompts. Source: omp's <code>~/.omp/stats.db</code>; the prompt text shown here comes from there
+    Share per day = flagged prompts / prompts. Only what a person wrote counts: messages and reports from agents, scheduled prompts,
+    started cards and Coocoo's own messages do not. Source: omp's <code>~/.omp/stats.db</code>; the prompt text shown here comes from there
     and is never written to Coocoo's usage log.
   {/snippet}
   {#if f.prompts === 0}
@@ -120,7 +122,7 @@
       <div class="examples">
         <div class="ehead">
           <b>{new Date(day).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</b>
-          <span class="faint">{dayRow?.flagged ?? 0} of {dayRow?.prompts ?? 0} prompts flagged</span>
+          <span class="faint">{dayRow?.flagged ?? 0} of {dayRow ? written(dayRow) : 0} prompts flagged</span>
           {#if picked !== null}<button class="link" onclick={() => (picked = null)}>Close</button>{/if}
         </div>
         {#each examples as e, k (k)}
@@ -152,8 +154,8 @@
   {@const d = days[hover.i]}
   <Tip x={hover.x} y={hover.y}>
     <b>{new Date(d.start).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</b>
-    {#if d.prompts}
-      <div class="row">Flagged<b>{d.flagged} of {d.prompts}</b></div>
+    {#if written(d)}
+      <div class="row">Flagged<b>{d.flagged} of {written(d)}</b></div>
       <div class="row">Share<b>{pct(share(hover.i))}</b></div>
       <div class="foot">Click to list the flagged prompts</div>
     {:else}

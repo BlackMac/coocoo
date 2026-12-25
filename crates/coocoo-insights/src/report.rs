@@ -215,7 +215,10 @@ pub struct DayRow {
     pub models: BTreeMap<String, DayModel>,
     pub commits: u64,
     pub prompts: u64,
-    /// Prompts with at least one frustration signal.
+    /// Of `prompts`: those a person wrote; `None` from a host that does not tell them apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_prompts: Option<u64>,
+    /// Of `personPrompts`: those with at least one frustration signal.
     pub flagged: u64,
     pub cards_done: u64,
     /// Of `cardsDone`: cards whose done time is only known approximately (`updatedAt`).
@@ -399,6 +402,7 @@ pub struct FlaggedPrompt {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Frustration {
+    /// Prompts a person wrote ([`crate::prompts`]).
     pub prompts: u64,
     pub flagged: u64,
     pub signals: Signals,
@@ -451,6 +455,7 @@ impl UsageReport {
                         e.requests += m.requests;
                     }
                     d.commits += day.commits;
+                    d.person_prompts = Some(d.person_prompts.unwrap_or(d.prompts) + day.person_prompts.unwrap_or(day.prompts));
                     d.prompts += day.prompts;
                     d.flagged += day.flagged;
                     d.cards_done += day.cards_done;

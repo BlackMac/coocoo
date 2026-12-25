@@ -39,7 +39,7 @@ const NEEDED: &[(&str, &[&str])] = &[
     ("tool_calls", &["session_file", "tool_name", "model", "timestamp", "is_error"]),
     (
         "user_messages",
-        &["session_file", "timestamp", "model", "yelling", "profanity", "anguish", "negation", "repetition", "blame", "prose"],
+        &["session_file", "timestamp", "model", "chars", "yelling", "profanity", "anguish", "negation", "repetition", "blame", "prose"],
     ),
 ];
 
@@ -133,8 +133,9 @@ pub struct UserRow {
     pub ts: i64,
     pub model: Option<String>,
     pub signals: crate::report::Signals,
-    /// Only for flagged prompts (shortened).
-    pub text: Option<String>,
+    /// Length in UTF-16 units.
+    pub chars: u64,
+    pub text: String,
 }
 
 pub struct Db {
@@ -143,11 +144,8 @@ pub struct Db {
     pub schema: Option<String>,
 }
 
-/// Prompt text kept for a flagged prompt.
-const FLAGGED_CHARS: i64 = 400;
-
 impl Db {
-    fn open(path: &Path) -> Result<Db, String> {
+    pub(crate) fn open(path: &Path) -> Result<Db, String> {
         if !path.exists() {
             return Err(format!("{} does not exist (omp has not recorded any usage on this host)", path.display()));
         }
@@ -239,12 +237,11 @@ impl Db {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT session_file, timestamp, model, yelling, profanity, anguish, negation, repetition, blame, \
-                 CASE WHEN yelling + profanity + anguish + negation + repetition + blame > 0 THEN substr(prose, 1, ?3) END \
-                 FROM user_messages WHERE timestamp >= ?1 AND timestamp < ?2",
+                "SELECT session_file, timestamp, model, yelling, profanity, anguish, negation, repetition, blame, chars, prose \
+                 FROM user_messages WHERE timestamp >= ?1 AND timestamp < ?2 ORDER BY timestamp",
             )
             .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query(params![from, to, FLAGGED_CHARS]).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![from, to]).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
             let session_file: String = r.get(0).map_err(|e| e.to_string())?;
@@ -257,7 +254,8 @@ impl Db {
                 ts: r.get(1).unwrap_or_default(),
                 model: r.get(2).ok().flatten(),
                 signals: crate::report::Signals { yelling: n(3), profanity: n(4), anguish: n(5), negation: n(6), repetition: n(7), blame: n(8) },
-                text: r.get(9).ok().flatten(),
+                chars: n(9),
+                text: r.get(10).unwrap_or_default(),
             });
         }
         Ok(out)

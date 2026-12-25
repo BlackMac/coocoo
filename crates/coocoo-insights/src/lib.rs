@@ -4,6 +4,7 @@
 //! - [`ledger`]: `<data_dir>/insights/ledger.jsonl`, so deleted agents stay in the statistics.
 //! - [`omp`]: omp's `~/.omp/stats.db` (tokens, cost, tool calls, prompts), read-only.
 //! - [`git`]: commits per project, attributed to agents by [`usage`].
+//! - [`prompts`]: which of omp's user messages a person wrote.
 //! - [`usage`]: one host's part of the Stats tab ([`UsageReport`]).
 //! - [`reconstruct`], [`workflows`]: the Workflows tab, mined once over every host's raw facts.
 //!
@@ -14,6 +15,7 @@ pub mod git;
 pub mod ledger;
 pub mod log;
 pub mod omp;
+pub mod prompts;
 pub mod reconstruct;
 pub mod report;
 pub mod time;
@@ -181,7 +183,7 @@ impl Insights {
     pub async fn usage(self: &Arc<Self>, q: Query, ctx: LocalContext, force_sync: bool) -> UsageReport {
         let synced = self.stats.sync(force_sync).await;
         let me = self.clone();
-        let (report, _) = tokio::task::spawn_blocking(move || usage::collect(&me.inputs(&ctx), &q, synced))
+        let (report, _) = tokio::task::spawn_blocking(move || usage::collect(&me.inputs(&ctx, &q), &q, synced))
             .await
             .unwrap_or_default();
         report
@@ -192,10 +194,10 @@ impl Insights {
         let synced = self.stats.sync(force_sync).await;
         let me = self.clone();
         tokio::task::spawn_blocking(move || {
-            let inputs = me.inputs(&ctx);
+            let inputs = me.inputs(&ctx, &q);
             let (report, agents) = usage::collect(&inputs, &q, synced);
             let log_since = me.log.since();
-            let mut events = me.log.read(q.prev_from(), q.to);
+            let mut events: Vec<InsightEvent> = inputs.events.iter().filter(|e| e.ts >= q.prev_from()).cloned().collect();
             for e in &mut events {
                 e.host = Some(ctx.host_id.clone());
             }
@@ -227,8 +229,9 @@ impl Insights {
         .unwrap_or_default()
     }
 
-    /// Ledger agents merged with the live ones, plus the boards of this host's projects.
-    fn inputs(&self, ctx: &LocalContext) -> usage::Inputs {
+    /// Ledger agents merged with the live ones, plus the boards of this host's projects and the
+    /// usage log of the period (with what may have caused its first prompts).
+    fn inputs(&self, ctx: &LocalContext, q: &Query) -> usage::Inputs {
         let boards = ctx
             .projects
             .iter()
@@ -243,6 +246,7 @@ impl Insights {
             boards,
             stats: self.stats.path.clone(),
             db: self.stats.open(),
+            events: self.log.read(q.prev_from().saturating_sub(prompts::QUEUED_MS), q.to),
             log_since: self.log.since(),
             log_enabled: self.log.enabled(),
         }

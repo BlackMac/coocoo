@@ -1218,6 +1218,9 @@ export interface InsightDay {
   models: Record<string, { cost: number; tokens: number; requests: number }>;
   commits: number;
   prompts: number;
+  /** Of `prompts`: those a person wrote (absent from older hosts). */
+  personPrompts?: number;
+  /** Of `personPrompts`: those with a frustration signal. */
   flagged: number;
   cardsDone: number;
   cardsDoneApprox: number;

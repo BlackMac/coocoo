@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use coocoo_proto::insights::{InsightEvent, InsightsSink, LedgerEntry};
+use coocoo_proto::insights::{Actor, InsightEvent, InsightsSink, LedgerEntry};
 use coocoo_proto::util::{now_ms, read_json, write_json_atomic};
 use coocoo_proto::{
     AgentSummary, ApiError, ApiResult, Emitter, ItemKind, Orchestrator, Paths, ProviderUsage, TimelineEvent,
@@ -380,6 +380,14 @@ impl Agents {
             let project = agent.state.lock().summary.project_id.clone();
             build(InsightEvent::new(kind).agent(agent.id.as_str()).project(project))
         });
+    }
+
+    /// Tell the usage log that the daemon itself (not a person or an agent, whose `agents.prompt`
+    /// is recorded) sends agent `id` this prompt: the statistics tell them apart by it.
+    fn record_own_prompt(&self, id: &str, message: &str) {
+        if let Ok(agent) = self.get(id) {
+            self.record_agent(&agent, "prompt.daemon", |event| InsightEvent { actor: Actor::Daemon, ..event }.meta("chars", message.chars().count()));
+        }
     }
 
     /// Report the agent's identity to the ledger, which skips entries that did not change.

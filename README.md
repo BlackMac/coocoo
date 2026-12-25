@@ -166,7 +166,7 @@ never stores prompt texts, arguments, file contents or paths, stays on the host 
 over your own fleet links (and to the model provider of an *Analyze patterns* agent, which reads
 the aggregated numbers). Switch it off or delete it under *Hosts & Settings → Usage log*. The
 Stats tab itself reads omp's own `~/.omp/stats.db` (read-only); its frustration drill-down shows
-prompt texts from there.
+prompt texts from there, only of prompts a person wrote.
 
 ## Project actions
 
