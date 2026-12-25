@@ -351,8 +351,6 @@ impl Db {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     /// A fake omp that notes its start and, after `secs`, its end in files next to it.
@@ -361,8 +359,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let omp = dir.join("omp");
         let d = dir.display();
-        std::fs::write(&omp, format!("#!/bin/sh\necho x >> {d}/started\nsleep {secs}\necho x >> {d}/ended\n")).unwrap();
-        std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Copied by another process: while this one has a program open for writing, a child that a
+        // parallel test forks holds it open too, and starting it fails with "Text file busy".
+        std::fs::write(dir.join("script"), format!("#!/bin/sh\necho x >> {d}/started\nsleep {secs}\necho x >> {d}/ended\n")).unwrap();
+        let copied = std::process::Command::new("install").args(["-m", "755"]).arg(dir.join("script")).arg(&omp).status().unwrap();
+        assert!(copied.success());
         (dir.clone(), Arc::new(OmpStats { path: dir.join("stats.db"), omp, wait, limit, sync: Mutex::default() }))
     }
 
@@ -388,9 +389,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_hanging_run_is_cut_off_and_the_next_one_starts_anew() {
-        let (dir, stats) = fake(30.0, Duration::from_secs(10), Duration::from_millis(500));
-        assert!(stats.sync(false).await.error.unwrap().contains("was stopped"));
-        assert!(stats.sync(true).await.error.unwrap().contains("was stopped"));
+        // Long enough for the shell to start on a busy host.
+        let (dir, stats) = fake(30.0, Duration::from_secs(20), Duration::from_secs(2));
+        for force in [false, true] {
+            let error = stats.sync(force).await.error.unwrap();
+            assert!(error.contains("was stopped"), "{error}");
+        }
         assert_eq!((count(&dir, "started"), count(&dir, "ended")), (2, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
