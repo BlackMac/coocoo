@@ -53,6 +53,9 @@ impl Agents {
         if p.title.as_deref().is_some_and(|title| title.trim().is_empty() || title.contains(char::is_control)) {
             return Err(ApiError::invalid("`title` must be one line and not empty"));
         }
+        if own && let Some(title) = &p.title {
+            crate::own_name::clean_name(title)?;
+        }
         if p.pinned.is_some() && before.role == Some(AgentRole::Coordinator) {
             return Err(ApiError::invalid("a coordinator has its own place in the sidebar and cannot be pinned"));
         }

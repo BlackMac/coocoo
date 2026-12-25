@@ -395,7 +395,7 @@ fn by(author: &ForumAuthor) -> String {
         Some(id) => {
             let project = author.project_name.as_ref().map(|p| format!(", project {p}")).unwrap_or_default();
             let role = if author.role.is_some() { "coordinator" } else { "agent" };
-            format!("{role} “{}” (agentId {id}{project})", author.title)
+            format!("{role} “{}” (agentId {id}{project})", crate::report::title(&author.title))
         }
         None => "the user".to_owned(),
     }
@@ -543,7 +543,7 @@ pub(crate) fn thread_text(result: &Value, offset: usize) -> String {
             text.push_str(&format!("\nReferences: {}", p.refs.join(" · ")));
         }
         if !p.mentions.is_empty() {
-            let names: Vec<String> = p.mentions.iter().map(|m| format!("“{}” ({})", m.title, m.id)).collect();
+            let names: Vec<String> = p.mentions.iter().map(|m| format!("“{}” ({})", crate::report::title(&m.title), m.id)).collect();
             text.push_str(&format!("\nMentions: {}", names.join(", ")));
         }
     };

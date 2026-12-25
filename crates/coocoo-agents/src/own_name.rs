@@ -1,0 +1,248 @@
+//! A coordinator's name for itself (`coocoo_rename_self`): its agent's title, there is no second
+//! name. It picks one once; a name somebody gave it, the user above all, then stays until the
+//! user asks for another ([`State::named`]). The name is only shown: what an agent may do hangs
+//! on its role, never on what it is called.
+
+use std::sync::Arc;
+
+use coocoo_proto::{AgentRole, ApiError, ApiResult};
+
+use crate::Agents;
+use crate::coordinator::TITLE;
+use crate::state::{Agent, Life, State};
+
+/// Longest name a coordinator gives itself, in characters.
+const MAX_NAME: usize = 40;
+/// Words that make a name pass for somebody else (the user, their admin, the Fleet Coordinator).
+const RESERVED: &[&str] = &["user", "nutzer", "benutzer", "human", "mensch", "you", "owner", "admin", "administrator", "system", "fleet", "flotte"];
+
+/// A name a coordinator may give itself: one short line of Latin letters, digits and a few signs.
+/// Other scripts are left out because their look-alikes would get past the check for misleading
+/// names; the user can still give any name.
+pub(crate) fn clean_name(name: &str) -> ApiResult<String> {
+    let name = name.trim();
+    let latin = |c: char| c.is_alphabetic() && c <= '\u{24f}';
+    if let Some(bad) = name.chars().find(|c| !(latin(*c) || c.is_ascii_digit() || " -'’.".contains(*c))) {
+        return Err(ApiError::invalid(format!("a name is one line of Latin letters, digits, spaces, `-`, `'` and `.`; {bad:?} is not allowed (the user can give you any other name in the UI)")));
+    }
+    if !name.chars().any(latin) {
+        return Err(ApiError::invalid("a name needs at least one letter"));
+    }
+    let name = name.split(' ').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    if name.chars().count() > MAX_NAME {
+        return Err(ApiError::invalid(format!("a name has at most {MAX_NAME} characters")));
+    }
+    let plain = name.to_lowercase().replace('0', "o");
+    let joined: String = plain.chars().filter(|c| c.is_alphanumeric()).collect();
+    let reserved = |word: &str| RESERVED.contains(&word);
+    if joined.contains("coocoo") || joined.contains("fleetcoord") || reserved(&joined) || plain.split(|c: char| !c.is_alphanumeric()).any(reserved) {
+        return Err(ApiError::invalid("that name could pass for the user, Coocoo or the Fleet Coordinator; pick another one"));
+    }
+    Ok(name)
+}
+
+impl State {
+    /// Whether this coordinator has a name already: one that was given (also if that is the title
+    /// it was created with), or, from before Coocoo recorded that, any other title.
+    fn has_name(&self) -> bool {
+        self.named || self.summary.title != TITLE
+    }
+}
+
+impl Agents {
+    /// What a coordinator's starting process is told about its name.
+    pub(crate) fn name_prompt(&self, agent: &Agent) -> String {
+        let st = agent.state.lock();
+        if st.has_name() {
+            format!("Your name is “{}”: keep it unless the user wants another one.", crate::report::title(&st.summary.title))
+        } else {
+            "You have no name of your own yet: in your next turn you may pick one for yourself, once, with coocoo_rename_self, and then keep it unless the user wants another one.".to_owned()
+        }
+    }
+
+    /// `agents.rename`: the user (or the Fleet Coordinator for them) names the agent.
+    pub(crate) fn rename(&self, agent: &Arc<Agent>, title: &str) {
+        {
+            let mut st = agent.state.lock();
+            st.named = true;
+            if st.summary.title != title {
+                st.summary.title = title.to_owned();
+                // Its process was told the old name; a later one gets the new one from the start.
+                if st.summary.role == Some(AgentRole::Coordinator) && st.is_live() {
+                    st.notices.push(format!("You were renamed for the user: your name is now “{}”. No reply needed; continue your task.", crate::report::title(title)));
+                }
+            }
+        }
+        self.changed(agent);
+        self.deliver_notices(agent);
+    }
+
+    /// `coocoo_rename_self`: the coordinator `caller` names itself. `asked`: the user wants it to
+    /// have another name than the one it has.
+    pub(crate) fn rename_self(&self, caller: &str, name: &str, asked: bool) -> ApiResult<String> {
+        if self.coordinator_of(caller).is_none() {
+            return Err(ApiError::invalid("only a project's coordinator can name itself"));
+        }
+        let name = clean_name(name)?;
+        let same = |agent: &Arc<Agent>| {
+            let st = agent.state.lock();
+            agent.id != caller && st.life != Life::Stopped && st.summary.role == Some(AgentRole::Coordinator) && st.summary.title.to_lowercase() == name.to_lowercase()
+        };
+        if !asked && self.agents.read().values().any(same) {
+            return Err(ApiError::conflict(format!("another coordinator on this host is called “{name}” already; pick another name")));
+        }
+        let agent = self.get(caller)?;
+        let before = {
+            let mut st = agent.state.lock();
+            if st.has_name() {
+                let kept = |why: &str| Err(ApiError::conflict(format!("you have a name already, “{}”, and keep it{why}", st.summary.title)));
+                if !asked {
+                    return kept(": call this again with `userAsked: true` only if the user asked for another one");
+                }
+                if self.on_round(caller) {
+                    return kept(" on your daily round: nobody is there who could ask for another one");
+                }
+            }
+            st.named = true;
+            std::mem::replace(&mut st.summary.title, name.clone())
+        };
+        self.changed(&agent);
+        Ok(format!("Your name is now “{name}” (before: “{before}”). It is shown wherever you appear and stays in later sessions."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use coocoo_proto::util::new_id;
+    use coocoo_proto::{AgentStatus, Coordinator, Emitter, Paths};
+    use serde_json::json;
+
+    use super::*;
+    use crate::AgentsConfig;
+
+    fn start(root: &std::path::Path) -> Arc<Agents> {
+        Agents::new(Emitter::new("h", 16), &Paths::under(root.to_path_buf()), AgentsConfig::default())
+    }
+
+    fn add(agents: &Agents, id: &str, title: &str, role: Option<AgentRole>) -> Arc<Agent> {
+        let mut summary = crate::state::tests::summary(AgentStatus::Hibernated);
+        (summary.id, summary.title, summary.project_id, summary.role) = (id.into(), title.into(), Some(id.into()), role);
+        let agent = Arc::new(Agent::new(agents.root.join(id), State::new(summary, Life::Hibernated)));
+        agents.agents.write().insert(id.into(), agent.clone());
+        if role.is_some() {
+            let c: Coordinator = serde_json::from_value(json!({
+                "projectId": id, "agentId": id, "enabled": true, "time": "07:30", "timezone": "UTC", "maxAgents": 3, "createdAt": 0, "updatedAt": 0,
+            }))
+            .unwrap();
+            agents.edit_coordinators(|list| Ok(((), { list.push(c); vec![id.to_owned()] }))).unwrap();
+        }
+        agent
+    }
+
+    fn setup() -> (Arc<Agents>, Arc<Agent>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("coocoo-own-name-{}", new_id()));
+        let agents = start(&root);
+        let c = add(&agents, "c", TITLE, Some(AgentRole::Coordinator));
+        (agents, c, root)
+    }
+
+    #[test]
+    fn misleading_and_malformed_names_are_refused() {
+        for (given, name) in [(" Ada ", "Ada"), ("Zoë  O'Neil-2", "Zoë O'Neil-2"), ("Krauser", "Krauser"), ("Łukasz", "Łukasz")] {
+            assert_eq!(clean_name(given).unwrap(), name);
+        }
+        assert!(clean_name(&"x".repeat(MAX_NAME)).is_ok());
+        let long = "x".repeat(MAX_NAME + 1);
+        for bad in [
+            "", "  ", "...", "42", &long, "Ada\nBob", "Ada\tBob", "Ada\u{7}", "Ada\u{202e}", "Ada\u{200b}", "Ada] [Report", "Ada” (agentId x", "Сосоо", // the last one Cyrillic
+            "User", "the user", "U-s-e-r", "You", "Coocoo", "COOCOO 2", "Coo coo", "C00coo", "Fleet Coordinator", "fleet-coordinator", "Fleetcoordinator", "FLEET",
+        ] {
+            assert!(clean_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_names_itself_once() {
+        let (agents, c, root) = setup();
+        assert!(agents.name_prompt(&c).contains("no name of your own"));
+        assert!(agents.rename_self("c", "Coocoo", true).is_err());
+        assert_eq!(c.summary().title, TITLE);
+        agents.rename_self("c", " Ada ", false).unwrap();
+        assert_eq!(c.summary().title, "Ada");
+        assert!(agents.name_prompt(&c).contains("Your name is “Ada”"));
+        assert!(agents.rename_self("c", "Bob", false).unwrap_err().message.contains("“Ada”"));
+        // The user wants another one; on a round nobody is there to say so.
+        agents.rounds.lock().insert("c".into());
+        assert!(agents.rename_self("c", "Bob", true).is_err());
+        agents.rounds.lock().remove("c");
+        agents.rename_self("c", "Bob", true).unwrap();
+        assert_eq!(c.summary().title, "Bob");
+        // A second one looks for a name of its own.
+        add(&agents, "d", TITLE, Some(AgentRole::Coordinator));
+        assert!(agents.rename_self("d", "bob", false).unwrap_err().message.contains("another coordinator"));
+        agents.rename_self("d", "Cleo", false).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_the_role_cannot_name_itself() {
+        let (agents, c, root) = setup();
+        // Its title does not make it one.
+        let w = add(&agents, "w", TITLE, None);
+        assert!(agents.rename_self("w", "Ada", true).is_err());
+        assert_eq!(w.summary().title, TITLE);
+        agents.coordinators.lock()[0].enabled = false;
+        assert!(agents.rename_self("c", "Ada", true).is_err(), "switched off");
+        assert_eq!(c.summary().title, TITLE);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_name_the_user_gave_stays_also_after_a_restart() {
+        // Also when the user went back to the title it was created with.
+        for given in ["Grace", TITLE] {
+            let (agents, c, root) = setup();
+            agents.handle_method("agents.rename", json!({ "id": "c", "title": given })).await.unwrap();
+            assert!(agents.rename_self("c", "Ada", false).is_err());
+            crate::write_meta(&c);
+            let agents = start(&root);
+            let c = agents.get("c").unwrap();
+            assert!(agents.name_prompt(&c).contains(&format!("Your name is “{given}”")));
+            assert!(agents.rename_self("c", "Ada", false).is_err());
+            assert_eq!(c.summary().title, given);
+            agents.rename_self("c", "Ada", true).unwrap();
+            assert_eq!(c.summary().title, "Ada");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_session_keeps_the_name_and_is_told_it() {
+        let (agents, c, root) = setup();
+        agents.rename_self("c", "Ada", false).unwrap();
+        c.state.lock().summary.session_file = Some("/s/a.jsonl".to_owned());
+        agents.push_item(&c, coocoo_proto::ItemKind::User, "Release it".to_owned()).await;
+        agents.start_fresh(&c, "Next", None, "day", true).await.unwrap();
+        assert!(c.summary().session_file.is_none() && c.state.lock().past_sessions.len() == 1, "a fresh session");
+        assert_eq!(c.summary().title, "Ada");
+        assert!(agents.name_prompt(&c).contains("Your name is “Ada”"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn records_from_before_names_still_load() {
+        for (title, named) in [("Grace", true), (TITLE, false)] {
+            let (agents, c, root) = setup();
+            c.state.lock().summary.title = title.to_owned();
+            crate::write_meta(&c);
+            drop(agents);
+            let file = c.dir.join("meta.json");
+            let old: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert!(old.get("named").is_none(), "as an older daemon wrote it");
+            let agents = start(&root);
+            assert_eq!(agents.get("c").unwrap().state.lock().has_name(), named);
+            assert_eq!(agents.rename_self("c", "Ada", false).is_ok(), !named);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}

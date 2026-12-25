@@ -329,7 +329,7 @@ impl Agents {
         if let Some(text) = attribution {
             self.notice_later(&agent, text);
         }
-        let title = agent.summary().title;
+        let title = crate::report::title(&agent.summary().title);
         let closed_report = |text: String| Report {
             agent_id: agent.id.clone(),
             title: title.clone(),

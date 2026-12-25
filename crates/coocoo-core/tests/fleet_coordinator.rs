@@ -854,6 +854,8 @@ async fn it_sets_agents_on_every_host() {
     assert!(answer.contains("\"new\": \"Chief\""), "{answer}");
     let told = f.ui.chat(None, &x, "notice").await.iter().filter(|n| n.contains("→ Chief")).count();
     assert_eq!(told, 1, "its own chat says it once");
+    let answer = f.ui.result(None, &x, set(json!({ "agentId": x, "title": "Coocoo" }))).await;
+    assert!(answer.starts_with("ERROR") && answer.contains("could pass for"), "{answer}");
     assert!(f.ui.result(None, &x, set(json!({ "agentId": x, "hibernate": true }))).await.contains("that is yourself"));
     assert!(f.ui.result(None, &x, set(json!({ "host": f.b_id, "agentId": f.c, "pinned": true }))).await.contains("cannot be pinned"));
 
@@ -865,6 +867,39 @@ async fn it_sets_agents_on_every_host() {
         let title = f.ui.ok(Some(&f.b_id), "agents.get", json!({ "id": f.c })).await["summary"]["title"].clone();
         assert_eq!(title == "Pat", allowed, "{title}");
     }
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coordinators_name_themselves_and_nobody_else() {
+    let mut f = Fleet::new("name").await;
+    let (b, c, x) = (Some(f.b_id.clone()), f.c.clone(), f.x.clone());
+    let b = b.as_deref();
+    let call = |args: Value| json!([{ "tool": "coocoo_rename_self", "args": args }]);
+    let mut watching = Client::connect(&f.a).await;
+    watching.ok(None, "system.subscribe", json!({ "scope": "all" })).await;
+    for (h, id, name) in [(b, &c, "Ada"), (None, &x, "Bruno")] {
+        // Whatever else it passes, it only names itself.
+        let answer = f.ui.result(h, id, call(json!({ "name": name, "agentId": "somebody" }))).await;
+        assert!(answer.contains(&format!("Your name is now “{name}”")), "{answer}");
+        watching.event("agent.updated", |a| a["id"] == json!(id) && a["title"] == name && a["role"] == "coordinator").await;
+        let answer = f.ui.result(h, id, call(json!({ "name": "Coocoo", "userAsked": true }))).await;
+        assert!(answer.starts_with("ERROR") && answer.contains("could pass for"), "{answer}");
+    }
+    let w = f.ui.ok(None, "agents.create", json!({ "projectId": f.hq, "title": "Coordinator" })).await["id"].as_str().unwrap().to_owned();
+    let answer = f.ui.result(None, &w, call(json!({ "name": "Eve", "userAsked": true }))).await;
+    assert!(answer.starts_with("ERROR"), "{answer}");
+    assert_eq!(f.ui.ok(None, "agents.get", json!({ "id": w })).await["summary"]["title"], json!("Coordinator"));
+
+    // The user's name wins, also after a restart, until they ask for another one.
+    f.ui.ok(None, "agents.rename", json!({ "id": x, "title": "Grace" })).await;
+    f.a.shutdown().await;
+    f.a = f.home_a.start("127.0.0.1:0").await;
+    f.ui = Client::connect(&f.a).await;
+    let answer = f.ui.result(None, &x, call(json!({ "name": "Bruno" }))).await;
+    assert!(answer.starts_with("ERROR") && answer.contains("“Grace”"), "{answer}");
+    let answer = f.ui.result(None, &x, call(json!({ "name": "Bruno", "userAsked": true }))).await;
+    assert!(answer.contains("Your name is now “Bruno” (before: “Grace”)"), "{answer}");
     f.stop().await;
 }
 

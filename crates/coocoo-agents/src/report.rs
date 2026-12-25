@@ -163,9 +163,10 @@ impl State {
     }
 }
 
-/// An agent's title inside a header: brackets and line breaks would let it end the header.
+/// An agent's title inside a header or another text for an agent: brackets and line breaks would
+/// let it end the header or line.
 pub(crate) fn title(text: &str) -> String {
-    text.replace(['\n', '\r', '[', ']'], " ")
+    text.replace(|c: char| c.is_control() || matches!(c, '[' | ']' | '\u{2028}' | '\u{2029}'), " ")
 }
 
 /// `text` as a quotation, so nothing in it passes for a message or a header of Coocoo's.

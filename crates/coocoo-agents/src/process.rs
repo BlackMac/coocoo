@@ -454,7 +454,7 @@ impl Agents {
         let fleet = self.is_fleet_coordinator(&agent.id);
         let tools = self.tools_of(agent).await?;
         for part in [
-            coordinator.then(|| crate::coordinator::ROLE_APPENDIX.to_owned()),
+            coordinator.then(|| format!("{}\n- Name: {}", crate::coordinator::ROLE_APPENDIX, self.name_prompt(agent))),
             fleet.then(|| crate::fleet::ROLE_APPENDIX.to_owned()),
             self.forum_on(summary.project_id.as_deref()).then(|| crate::forum::SYSTEM_APPENDIX.to_owned()),
             self.coworker_prompt(agent),
@@ -1152,6 +1152,7 @@ impl Sink for LiveSink<'_> {
                     let changed = st.past_sessions.is_empty() && st.summary.title != title;
                     if changed {
                         st.summary.title = title;
+                        st.named = true;
                     }
                     changed
                 }) {

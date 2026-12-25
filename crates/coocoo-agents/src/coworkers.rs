@@ -29,7 +29,7 @@ fn same_working_copy(a: &AgentSummary, b: &AgentSummary) -> bool {
 
 fn describe(s: &AgentSummary) -> String {
     let status = serde_json::to_value(s.status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-    let mut line = format!("- {} (agent `{}`, {status})", s.title, s.id);
+    let mut line = format!("- {} (agent `{}`, {status})", crate::report::title(&s.title), s.id);
     if let Some(task) = &s.task {
         line.push_str(": ");
         line.push_str(&task.text);
@@ -82,7 +82,7 @@ impl Agents {
         let new = agent.summary();
         let notice = format!(
             "Another Coocoo agent now works in your working copy ({}): {} (agent `{}`). {RULES} No reply needed; continue your task.",
-            new.cwd, new.title, new.id
+            new.cwd, crate::report::title(&new.title), new.id
         );
         for (other, _) in self.coworkers(&new) {
             if new.parent_id.as_deref() == Some(other.id.as_str()) {

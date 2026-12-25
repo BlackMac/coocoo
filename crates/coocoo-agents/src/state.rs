@@ -187,6 +187,8 @@ pub(crate) struct Meta {
     pub mentions: Vec<String>,
     #[serde(default)]
     pub forum_seen: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
 }
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RelayAgain>, D::Error> {
@@ -226,6 +228,9 @@ pub(crate) struct State {
     pub mentions: Vec<String>,
     /// Up to when its current session knows what is new in the Forum.
     pub forum_seen: i64,
+    /// Its title was given on purpose (by the user, or by a coordinator to itself, see
+    /// [`crate::own_name`]).
+    pub named: bool,
     pub requests: Vec<UiRequest>,
     pub context_window: Option<u64>,
     pub commands: Option<Vec<SlashCommand>>,
@@ -288,6 +293,7 @@ impl State {
             notices: Vec::new(),
             mentions: Vec::new(),
             forum_seen: 0,
+            named: false,
             requests: Vec::new(),
             context_window: None,
             commands: None,
@@ -345,6 +351,7 @@ impl State {
         state.relay_again = meta.relay_again;
         state.mentions = meta.mentions;
         state.forum_seen = meta.forum_seen;
+        state.named = meta.named;
         if state.summary.context_tokens.is_none()
             && let (Some(percent), Some(window)) = (state.summary.context_percent, state.context_window)
         {
@@ -376,6 +383,7 @@ impl State {
             relay_again: self.relay_again.clone(),
             mentions: self.mentions.clone(),
             forum_seen: self.forum_seen,
+            named: self.named,
         }
     }
 
@@ -759,6 +767,7 @@ pub(crate) mod tests {
             relay_again: Vec::new(),
             mentions: Vec::new(),
             forum_seen: 0,
+            named: false,
         }
     }
 

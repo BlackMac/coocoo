@@ -39,7 +39,8 @@ use crate::state::{Agent, Life};
 pub(crate) const DEFAULT_TIME: &str = "07:30";
 const DEFAULT_MAX_AGENTS: u32 = 3;
 const MAX_AGENTS_LIMIT: u32 = 10;
-const TITLE: &str = "Coordinator";
+/// Title of a new coordinator, until it has a name ([`crate::own_name`]). Never tells who is one: the role does.
+pub(crate) const TITLE: &str = "Coordinator";
 /// The coordinator's rules, relative to the project directory.
 pub(crate) const RULES_PATH: &str = ".coocoo/coordinator.md";
 const MAX_RULES: usize = 64 * 1024;

@@ -402,7 +402,7 @@ impl Agents {
             let place = if role.host_id == self.host_id() { String::new() } else { format!(" on {}", role.host_name) };
             return format!("the Fleet Coordinator (“{}”{place})", role.project_name);
         }
-        self.summary(id).map_or_else(|| "another agent".to_owned(), |s| format!("“{}”", s.title))
+        self.summary(id).map_or_else(|| "another agent".to_owned(), |s| format!("“{}”", crate::report::title(&s.title)))
     }
 
     // ─── the role ─────────────────────────────────────────────────────────────────────────

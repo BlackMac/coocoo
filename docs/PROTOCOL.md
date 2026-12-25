@@ -223,7 +223,7 @@ fails, nothing hibernates in that round.
 | `agents.timeline` | `{ id, before?: seq, limit? (200) }` | `TimelinePage` — a `user` item's `images` (`TimelineImage[]`: `name`, `mime`, `size`, `width?`, `height?`) are the message's images as the agent got them (omp scales them to at most 1568 px and usually re-encodes them as WebP); a `tool` item's `images` are the images of its result (browser screenshots, image files the agent read), likewise as the agent got them. A tool item that started subagents also carries the images their tool calls returned (`subagent`: its id, `toolCall`: the call's item id in `agents.subagentTimeline`, `title`: the call's intent or tool name), read from their session files (omp's blob store for `blob:sha256:` data) on each update of the item, so they arrive while the subagents run. Fetch each with `agents.image`. Items from before images were stored end in `[N image(s)]` (tool output: `[image]`) instead |
 | `agents.output` | `{ id }` | `{ status: AgentStatus, text: String?, requests: UiRequest[] }` — full last assistant text and the agent's open dialogs |
 | `agents.markRead` | `{ id }` | `{}` |
-| `agents.rename` | `{ id, title }` | `AgentSummary` |
+| `agents.rename` | `{ id, title }` | `AgentSummary`; a coordinator then keeps the title until the user wants another (see `coordinators`, “Its name”), and a running one is told in its current or next turn |
 | `agents.pin` | `{ id, pinned: bool }` | `AgentSummary` — `pinnedAt` (Unix ms) set when pinned, cleared when unpinned; pinning a pinned agent keeps its `pinnedAt`. Clients list pinned agents first, oldest pin on top |
 | `agents.setModel` | `{ id, model: "provider/id" }` | `AgentSummary` |
 | `agents.setThinking` | `{ id, level }` | `AgentSummary` — `thinking` is the level omp really uses: one the model lacks becomes another (also after `agents.setModel`). Without a process it is taken as given until the next start |
@@ -440,7 +440,7 @@ and does not fail `projects.add`.
 | Method | Params | Result |
 |---|---|---|
 | `coordinators.list` | `{ projectId? }` | `Coordinator[]` (also switched-off ones; all of the host without `projectId`) |
-| `coordinators.set` | `{ projectId, enabled?, time? (HH:MM), timezone?, model?, thinking?, maxAgents? (1–10) }` | `Coordinator` — sets one up (defaults: on, `07:30` in the host's zone, 3 agents), changes it, or switches it off/on. Switching on creates the agent “Coordinator” (`model`/`thinking` as for `agents.create`), or gives the role back to the agent it had while that is neither archived nor deleted; `model`/`thinking` are otherwise applied to the agent (`agents.setModel`/`agents.setThinking`). An idle agent whose role changes is hibernated, so its next start has the role's tools and instructions. `not_found` when switching off a project that has none |
+| `coordinators.set` | `{ projectId, enabled?, time? (HH:MM), timezone?, model?, thinking?, maxAgents? (1–10) }` | `Coordinator` — sets one up (defaults: on, `07:30` in the host's zone, 3 agents), changes it, or switches it off/on. Switching on creates an agent titled “Coordinator” (`model`/`thinking` as for `agents.create`), or gives the role back to the agent it had while that is neither archived nor deleted; `model`/`thinking` are otherwise applied to the agent (`agents.setModel`/`agents.setThinking`). An idle agent whose role changes is hibernated, so its next start has the role's tools and instructions. `not_found` when switching off a project that has none |
 | `coordinators.run` | `{ projectId }` | `Coordinator` — makes the round now (even if nothing happened since the last one) and returns it with the new `lastRound`; `conflict` while switched off |
 | `coordinators.rules` | `{ projectId }` | `{ path: ".coocoo/coordinator.md", text, exists }` — the project's rules for its coordinator |
 | `coordinators.rulesSave` | `{ projectId, text (≤ 64 KiB) }` | the same, after writing the file |
@@ -548,6 +548,15 @@ and does not fail `projects.add`.
   agents without a worktree are archived instead), `coocoo_models` (`agents.models`). Its
   `coocoo_spawn` refuses while `maxAgents` agents of the project are `starting`, `running` or
   `waiting`.
+- **Its name.** `coocoo_rename_self` (`name`, `userAsked?`), for the role only, sets the title of the
+  calling agent's own `AgentSummary`, which `agent.updated` announces; there is no second name field. A
+  name is one line of at most 40 Latin letters (at least one), digits, spaces, `-`, `'` and `.`, and none
+  that could pass for the user, Coocoo or the Fleet Coordinator. It picks one once: a title given by
+  `agents.rename` or by itself (`named` in the agent's `meta.json`; absent in older records, where any
+  title but “Coordinator” counts as given) changes only with `userAsked`, and never on a round. Without
+  `userAsked` a name another coordinator of the host has is refused. The role instructions of every
+  start, so also of a fresh session, say its name or that it may pick one. Titles carry no rights and
+  identify nobody: `role`, `fleet` and the agent id do.
 - **Confirmation.** An agent is archived or deleted right away only when nothing is lost and
   nobody relies on it. Otherwise the daemon opens a `UiRequest` with `method: "confirm"` at the
   coordinator (`payload`: `title`, `message` with the facts, `yesLabel`, `noLabel`, `danger`),
@@ -651,7 +660,7 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
 - **Agents.** `fleet.agentSet` changes any agent of the called host as `agents.rename`, `agents.pin`,
   `agents.setModel`, `agents.setThinking` and `agents.hibernate` do for a client, `fleet.agentStop` is
   `agents.abort`, waits up to 15 s for the turn to end (`stopped`) and says in `note` what may still
-  run. Everything is checked before anything changes: `invalid_params` for an empty title, a model the
+  run. Everything is checked before anything changes: `invalid_params` for an empty title (for itself: a title it could not give itself, see `coordinators`, “Its name”), a model the
   host does not have, an unknown level (or `auto`), a pin for a coordinator, hibernating or stopping
   itself; `conflict` for hibernating an agent that works or waits for an answer (a client may) and for
   anything but title and pin of an archived one. `thinking` is the level omp reports afterwards; `note`
@@ -1003,7 +1012,7 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   the rules for sharing it (its changes are not the caller's, commit only your own, don't switch
   the branch). A project's
   coordinator and a persona's assistant also get `coocoo_agent_archive`, `coocoo_agent_delete`,
-  `coocoo_models`, `coocoo_request_answer` and `coocoo_request_relay` (see `coordinators`); the Fleet Coordinator the tools listed under `fleet`. Further:
+  `coocoo_models`, `coocoo_request_answer` and `coocoo_request_relay`, a coordinator also `coocoo_rename_self` (see `coordinators`); the Fleet Coordinator the tools listed under `fleet`. Further:
   `coocoo_insights` (read-only: the Stats/Workflows numbers by section — usage, workflows,
   friction, features, sequences, events — for a period, project and host),
   `coocoo_actions` (read-only: the project's parsed `.coocoo/actions.toml` and its problems; the tool description carries the file format),

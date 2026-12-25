@@ -265,10 +265,15 @@ the old chat stays as an ordinary agent), and for projects added before this exi
 *Coordinator → Set up…* in the project view. You
 talk to it like to any agent, or from the line on its card in the project view. The sidebar lists
 every coordinator of the fleet in its own *Coordinators* section below *Pinned*, whatever the
-host filter: each row shows the project's icon and name, the host small beside it, and the
+host filter: each row shows the project's icon and name, the coordinator's own name and the host small beside it, and the
 status dot. Its "…" menu has *Config* (the settings dialog: switch it off, round time, model,
 limit, rules) and *Open Project* (the project's page, its row shown in the *Projects* tree).
 
+- **Its name.** A coordinator may pick a name for itself, once, in a turn it makes anyway (never one
+  just for that); the Fleet Coordinator too. The name is the agent's title: click it in the chat header
+  to give another one, or ask the coordinator to. A name you gave stays until you want another. It
+  shows on the coordinator's card, in lists, reports and Forum posts, with the role beside it (“Ada”,
+  *Coordinator*), and a name that could pass for you, Coocoo or the Fleet Coordinator is refused.
 - **Handing out work.** It messages an existing agent or starts a new one (`coocoo_spawn`), in its
   own worktree when another agent is at work in the project directory or the task is more than a
   small fix. Name a card of the board and it starts that card, so card and agent are linked. It

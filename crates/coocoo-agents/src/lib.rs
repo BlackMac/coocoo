@@ -27,6 +27,7 @@ mod image;
 mod long_message;
 mod mailbox;
 mod mapper;
+mod own_name;
 mod process;
 mod relay;
 mod relocate;

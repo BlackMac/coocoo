@@ -476,7 +476,7 @@ impl ToolEnv {
         // The receiver gets it as a user message: say which agent sent it.
         let title = self.agents.upgrade().and_then(|agents| agents.summary(&self.agent_id)).map(|me| me.title);
         let from = match title {
-            Some(title) => format!("agent “{}”", title.replace(['\n', '\r', '[', ']'], " ")),
+            Some(title) => format!("agent “{}”", crate::report::title(&title)),
             None => "agent".to_owned(),
         };
         // The receiver's host adds it when that is another one.
@@ -512,6 +512,13 @@ impl ToolEnv {
             "models": list,
             "thinking": "off, minimal, low, medium, high, xhigh (models with reasoning=false take none; a model may map a level it lacks to its nearest)",
         })))
+    }
+
+    /// `coocoo_rename_self`: a coordinator names itself.
+    fn rename_self(&self, args: Map<String, Value>) -> ToolResult {
+        let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
+        let asked = args.get("userAsked").and_then(Value::as_bool).unwrap_or(false);
+        agents.rename_self(&self.agent_id, &required(&args, "name")?, asked).map(HostToolOutput::Text).map_err(|e| Box::new(e) as HostToolError)
     }
 
     fn agent_archive(&self, args: Map<String, Value>, ctx: &HostToolContext) -> ToolResult {
@@ -2410,6 +2417,20 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 |env, args, _| env.models(args),
             ),
         ]);
+    }
+    if manages == Manages::Project {
+        tools.push(tool(
+            "coocoo_rename_self",
+            "Name yourself",
+            "Give yourself, the coordinator, a name, which the user and other agents see instead of “Coordinator” (at most 40 characters; not the user's name). A name you have already changes only when the user asked for that.",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string" }, "userAsked": { "type": "boolean", "description": "The user asked you for another name." } },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            |env, args, _| env.rename_self(args),
+        ));
     }
     if fleet {
         let project = |extra: Value, required: &[&str]| {
