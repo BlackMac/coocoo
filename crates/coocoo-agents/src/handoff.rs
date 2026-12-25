@@ -249,6 +249,12 @@ statements about the project directory in the earlier conversation refer to {fro
     )
 }
 
+/// The note of an agent that goes on with what another one did ([`crate::improver`]).
+pub(crate) fn successor(about: &str, last_answer: Option<&str>) -> String {
+    let said = last_answer.map(|text| format!("\n\nIts last answer:\n{}", clean(&coocoo_proto::util::truncate(text, ANSWER_CHARS)))).unwrap_or_default();
+    format!("{OPEN}{}{said}\n{CLOSE}", clean(about))
+}
+
 /// The first prompt of a fresh session: the note, then the user's message.
 pub(crate) fn wrap(note: &str, message: &str) -> String {
     format!("{note}\n\n{message}")

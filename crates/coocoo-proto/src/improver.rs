@@ -30,6 +30,58 @@ pub struct ImproverHome {
     /// The latest round that started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<ImproverRound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<ImproverSeat>,
+    /// Where the user wants it: [`AUTOMATIC`] or a host id; `None`: where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// When it came to this host from another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_at: Option<i64>,
+    /// The move that brought it, so that one told twice happens once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival: Option<String>,
+    /// The host it goes to as soon as its work is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<ImproverNext>,
+    /// It went to another host, with all that belongs to it; its project and chats stay here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
+/// [`ImproverHome::host`] when Coocoo picks the host.
+pub const AUTOMATIC: &str = "auto";
+
+/// Which one of the hosts that had this Improver has it: the highest [`Self::rank`]. Everything
+/// that starts it on a host raises `term`, so one that was out of reach meanwhile learns that it is
+/// not the Improver any more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImproverSeat {
+    /// Of this Improver, from its first start; another one has another.
+    pub line: String,
+    pub term: u32,
+}
+
+impl ImproverSeat {
+    /// Whether it, on `host`, goes before `other` on `other_host`. Never for two Improvers that
+    /// have nothing to do with each other: those are the user's to settle.
+    pub fn outranks(&self, host: &str, other: &ImproverSeat, other_host: &str) -> bool {
+        self.line == other.line && (self.term, host) > (other.term, other_host)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImproverNext {
+    pub host_id: String,
+    pub host_name: String,
+    /// One sentence.
+    pub why: String,
+    /// Settings that wait for the move, as the new host's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +106,66 @@ pub struct ImproverState {
     /// On the host it runs on or ran on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<ImproverHome>,
+    /// It is between two hosts, seen from the one it leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<ImproverMove>,
+    /// When this host got its copy of what belongs to an Improver elsewhere: it can take over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImproverMove {
+    pub host_id: String,
+    pub host_name: String,
+    pub state: ImproverMoveState,
+    /// What keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImproverMoveState {
+    /// It works on until its current work is done.
+    Waiting,
+    /// It ended here and has not started there yet: it pauses.
+    Paused,
+    /// Another host took over; what this one has goes there.
+    Returning,
+}
+
+/// `improver.hosts`: where the Improver can run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImproverHosts {
+    pub hosts: Vec<ImproverHost>,
+    /// What [`AUTOMATIC`] comes to now; `None`: no host is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<HostChoice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImproverHost {
+    pub host_id: String,
+    pub name: String,
+    /// Why it cannot run there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    /// The measured values, in a few words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostChoice {
+    pub host_id: String,
+    pub host_name: String,
+    /// One sentence with the measured values.
+    pub why: String,
 }
 
 /// Where something was noticed.

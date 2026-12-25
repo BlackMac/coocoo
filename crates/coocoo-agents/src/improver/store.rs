@@ -1,7 +1,7 @@
 //! What the Improver knows, in `<data_dir>/improver/`: its settings (`home.json`) and one file per
 //! finding, post and order of the user (`findings/`, `posts/`, `orders/`), all kept in memory too.
 //! The directory (its project's folder `project/` included) is all there is to the Improver, so it
-//! can move to another host as it is. The rules that need no agent are enforced here: what must be
+//! can move to another host ([`super::moving`]). The rules that need no agent are enforced here: what must be
 //! given, at most [`MAX_RUNNING`] improvements at a time and [`MAX_POSTS`] posts a day.
 
 use std::collections::BTreeMap;
@@ -97,8 +97,30 @@ fn limit_measure(name: &str, m: &Measure) -> ApiResult<()> {
     limit(&format!("{name}.period"), &m.period, MAX_LINE)
 }
 
+/// Everything it wrote and was told, as it goes to another host.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub(crate) struct Entries {
+    findings: Vec<Finding>,
+    posts: Vec<ImproverPost>,
+    orders: Vec<ImproverOrder>,
+}
+
+impl Entries {
+    pub(super) fn ids(&self) -> Vec<&str> {
+        let findings = self.findings.iter().map(|f| f.id.as_str());
+        findings.chain(self.posts.iter().map(|p| p.id.as_str())).chain(self.orders.iter().map(|o| o.id.as_str())).collect()
+    }
+
+    /// “3 findings, 2 posts and 1 order”.
+    pub(super) fn counted(&self) -> String {
+        let n = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        format!("{}, {} and {}", n(self.findings.len(), "finding"), n(self.posts.len(), "post"), n(self.orders.len(), "order"))
+    }
+}
+
 pub(crate) struct Store {
     dir: PathBuf,
+    /// Also of one that went to another host ([`ImproverHome::gone`]).
     pub(super) home: Option<ImproverHome>,
     findings: BTreeMap<String, Finding>,
     posts: BTreeMap<String, ImproverPost>,
@@ -141,6 +163,66 @@ impl Store {
             orders: load_all(&dir.join("orders"), |o: &ImproverOrder| &o.id),
             dir,
         }
+    }
+
+    /// The settings of the Improver whose data are here.
+    pub(super) fn present(&self) -> Option<&ImproverHome> {
+        self.home.as_ref().filter(|h| !h.gone)
+    }
+
+    // ─── moving ───────────────────────────────────────────────────────────────────────────
+
+    pub(super) fn entries(&self) -> Entries {
+        Entries { findings: self.findings.values().cloned().collect(), posts: self.posts.values().cloned().collect(), orders: self.orders.values().cloned().collect() }
+    }
+
+    /// Add what came from another host. Nothing is lost when both have an entry: the later state
+    /// counts, with the notes and hand-outs of both.
+    pub(super) fn import(&mut self, new: Entries) -> ApiResult<()> {
+        fn union<T: Clone + PartialEq>(a: &[T], b: &[T], at: impl Fn(&T) -> i64) -> Vec<T> {
+            let mut all = a.to_vec();
+            all.extend(b.iter().filter(|x| !a.contains(x)).cloned());
+            all.sort_by_key(at);
+            all
+        }
+        for theirs in new.findings {
+            let entry = match self.findings.get(&theirs.id) {
+                Some(ours) => {
+                    let (notes, handed_out) = (union(&ours.notes, &theirs.notes, |n| n.at), union(&ours.handed_out, &theirs.handed_out, |h| h.at));
+                    let later = if theirs.updated_at > ours.updated_at { theirs } else { ours.clone() };
+                    Finding { notes, handed_out, ..later }
+                }
+                None => theirs,
+            };
+            self.put_finding(entry)?;
+        }
+        for theirs in new.posts {
+            if self.posts.get(&theirs.id).is_none_or(|ours| theirs.reacted_at > ours.reacted_at) {
+                self.put_post(theirs)?;
+            }
+        }
+        for theirs in new.orders {
+            if self.orders.get(&theirs.id).is_none_or(|ours| theirs.done_at > ours.done_at) {
+                self.put_order(theirs)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Another host confirmed that it has everything: only what belongs to this host stays (its
+    /// project, for the chats).
+    pub(super) fn give_up(&mut self) -> ApiResult<()> {
+        for kind in ["findings", "posts", "orders"] {
+            match std::fs::remove_dir_all(self.dir.join(kind)) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            }
+        }
+        (self.findings, self.posts, self.orders) = Default::default();
+        if let Some(home) = self.home.clone() {
+            self.set_home(ImproverHome { gone: true, next: None, arrival: None, ..home })?;
+        }
+        Ok(())
     }
 
     /// The folder of its project.

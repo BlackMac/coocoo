@@ -814,6 +814,12 @@ fn request_timeout(method: &str) -> Duration {
         "fleet.round",
         "fleet.provide",
         "improver.set",
+        // Moving to another host, which asks it for its models and sets the agent up there.
+        "improver.take",
+        "improver.start",
+        "improver.merge",
+        "improver.hosts",
+        "improver.candidate",
         "improver.orderAdd",
         // Reads the usage statistics of every host.
         "improver.costs",

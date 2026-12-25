@@ -468,6 +468,7 @@ impl ToolEnv {
             return Ok(None);
         }
         let finding = agents.improver_may_hand_out(&self.agent_id, named.as_deref()).map_err(|e| Box::new(e) as HostToolError)?;
+        self.handle.block_on(agents.improver_may_run(&self.agent_id, false)).map_err(|e| Box::new(e) as HostToolError)?;
         if let Some(host) = host {
             // An older one would not check who sends it, one that follows another Improver refuses.
             let state = self.fleet_call(Some(host.to_owned()), "improver.get", json!({}))?;

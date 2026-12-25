@@ -1,4 +1,5 @@
-//! Host and per-process-tree resource sampling (`stats.watch`, `stats.get`).
+//! Host and per-process-tree resource sampling (`stats.watch`, `stats.get`); [`crate::load`] keeps the load
+//! over time (`stats.history`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -66,6 +67,7 @@ impl Stats {
                 }
                 ok(stats)
             }
+            "stats.history" => ok(self.history.lock().sample()),
             _ => Err(ApiError::unknown_method(method)),
         }
     }

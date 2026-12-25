@@ -23,7 +23,7 @@ const STEP: Duration = Duration::from_secs(20);
 /// `{"tool", "args"}` calls a host tool, `{"ask": {select payload}}` opens a dialog, `{"sleep"}`
 /// waits. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
 /// or `ok`. Told that a restart cut it off, it does the steps again. What it was started with and
-/// its tools it appends to a file `.record` in its directory, if there is one. Its models think at
+/// its tools and prompts it appends to a file `.record` in its directory, if there is one. Its models think at
 /// low or high only; `medium` becomes `low`.
 const SCRIPTED_OMP: &str = r#"#!/usr/bin/env python3
 import json, os, queue as lines_queue, re, sys, threading, time
@@ -75,6 +75,7 @@ def handle(msg):
     if kind == "get_state" and level:
         data = {"sessionId": "s", "thinkingLevel": level, "thinkingLevels": ["off", "auto", "low", "high"]}
     if kind == "prompt":
+        record({"prompt": msg["message"]})
         data = {"agentInvoked": True}
         queue.append(msg)
     send({"type": "response", "id": rid, "command": kind, "success": True, "data": data})

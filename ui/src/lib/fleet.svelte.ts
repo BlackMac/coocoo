@@ -217,7 +217,7 @@ export class Fleet {
   fleetRoles = $derived(namedRoles(this.fleets));
   /** The same for the Improver: `improver.get` per host, kept current by `improver.updated`. */
   improvers = $state<Record<string, ImproverState>>({});
-  improverRoles = $derived(namedRoles(this.improvers));
+  improverRoles = $derived(latest(namedRoles(this.improvers)));
   /** Counts changes of each host's Forum (`forum.*` events): views showing it load again. */
   forumChanges = $state<Record<string, number>>({});
   /** Secrets (names and files, never values) per `host:projectId`, kept current by `project.secrets`. */
@@ -703,6 +703,11 @@ export class Fleet {
     this.improvers[host] = await this.call('improver.set', params, host, 120_000);
   }
 
+  /** `host` has the Improver go on although its present host cannot be reached. */
+  async takeImprover(host: string): Promise<void> {
+    this.improvers[host] = await this.call('improver.take', undefined, host, 120_000);
+  }
+
   /** Switches an Improver off; one out of reach is released by the hosts that follow it. */
   async endImprover(role: FleetRole): Promise<void> {
     if (this.hosts[role.hostId]?.online) return this.setImprover(role.hostId, { enabled: false });
@@ -1054,6 +1059,12 @@ function namedRoles(states: Record<string, { role?: FleetRole }>): FleetRole[] {
     if (role && (role.hostId === host || !roles.has(key(role.hostId, role.agentId)))) roles.set(key(role.hostId, role.agentId), role);
   }
   return [...roles.values()];
+}
+
+/** Without records of an Improver that went on on another host since (an offline host's last one). */
+function latest(roles: FleetRole[]): FleetRole[] {
+  const outdated = (r: FleetRole) => roles.some((o) => r.seat && o.seat?.line === r.seat.line && o.seat.term > r.seat.term);
+  return roles.filter((r) => !outdated(r));
 }
 
 /** `agents` with coordinators moved to the front, the order otherwise kept. */

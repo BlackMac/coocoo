@@ -94,7 +94,7 @@ pub(crate) struct SetParams {
     /// Title of a new agent and the notice that opens its chat, instead of the usual ones; not a
     /// request parameter.
     #[serde(skip)]
-    pub opening: Option<(&'static str, String)>,
+    pub opening: Option<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -405,10 +405,10 @@ impl Agents {
             }
             None if enabled => {
                 let (title, notice) = p.opening.unwrap_or_else(|| {
-                    (TITLE, "This is the project's coordinator: tell it what should happen, and it hands the work to other agents and tidies up after them.".to_owned())
+                    (TITLE.to_owned(), "This is the project's coordinator: tell it what should happen, and it hands the work to other agents and tidies up after them.".to_owned())
                 });
                 let summary =
-                    self.create_with_role(&p.project_id, title, AgentRole::Coordinator, model, thinking, notice, auto).await?;
+                    self.create_with_role(&p.project_id, &title, AgentRole::Coordinator, model, thinking, notice, auto).await?;
                 Some(self.get(&summary.id)?)
             }
             None => None,
@@ -627,6 +627,10 @@ impl Agents {
             (run.outcome, run.message) = (outcome, Some(message.to_owned()));
             run
         };
+        // An Improver first makes sure that it still is the one, which may take a moment after a start.
+        if let Err(err) = self.improver_may_run(&c.agent_id, !manual).await {
+            return end(run, RunOutcome::Failed, &err.message);
+        }
         let Ok(agent) = self.get(&c.agent_id) else { return end(run, RunOutcome::Failed, "the coordinator's agent no longer exists") };
         let summary = agent.summary();
         run.agent_title = Some(summary.title);

@@ -69,6 +69,30 @@ pub struct HostStats {
     pub procs: Vec<ProcStat>,
 }
 
+/// `stats.history`: how loaded a host was, one entry per hour in which its daemon ran. An hour
+/// without an entry: Coocoo (or the machine) was off or asleep.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadHistory {
+    pub cpu_count: u32,
+    pub mem_total: u64,
+    /// The oldest first; the last one is the current hour.
+    pub hours: Vec<LoadHour>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadHour {
+    /// Hours since the Unix epoch.
+    pub hour: i64,
+    /// Number of samples the averages are of.
+    pub samples: u32,
+    /// Load average (5 minutes).
+    pub load: f64,
+    /// Available memory in bytes.
+    pub mem_free: u64,
+}
+
 /// A pseudo-terminal (`terminal.*`): a login shell, or the run of a project action
 /// (`actions.run`). A shell keeps running while nobody is attached and ends when it exits or on
 /// `terminal.kill`; an action's run stays listed after it exited (with its exit code and output)
@@ -1342,6 +1366,9 @@ pub struct FleetRole {
     /// The Improver's: what the user allows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::ImproverMode>,
+    /// The Improver's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<crate::ImproverSeat>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

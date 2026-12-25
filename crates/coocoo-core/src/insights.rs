@@ -75,6 +75,7 @@ const ACTIONS: &[&str] = &[
     "fleet.answer",
     "fleet.relay",
     "improver.set",
+    "improver.take",
     "improver.release",
     "improver.react",
     "improver.orderAdd",

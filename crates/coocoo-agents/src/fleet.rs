@@ -42,6 +42,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::Agents;
+use crate::improver::Handover;
 use crate::coordinator::{DEFAULT_TIME, REPORT_TOPIC, RULES_PATH, SetParams};
 use crate::relay::{By, clean_note};
 use crate::state::{Agent, Life};
@@ -87,6 +88,9 @@ pub(crate) const ROLE_APPENDIX: &str = "You are also the Fleet Coordinator: besi
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Stored {
     role: Option<FleetRole>,
+    /// The Improver's. In the same file, so that it ends here and is on its way in one step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handover: Option<Handover>,
 }
 
 /// A role that one agent of all linked hosts has at most.
@@ -131,6 +135,7 @@ impl Lead {
 #[derive(Debug, Default)]
 pub(crate) struct Fleet {
     role: Option<FleetRole>,
+    handover: Option<Handover>,
     /// The linked hosts, while the role is an agent's of this host.
     hosts: BTreeMap<String, FleetHost>,
 }
@@ -139,17 +144,20 @@ impl Fleet {
     pub(crate) fn role(&self) -> Option<&FleetRole> {
         self.role.as_ref()
     }
+
+    pub(crate) fn handover(&self) -> Option<&Handover> {
+        self.handover.as_ref()
+    }
 }
 
 pub(crate) fn load(path: &Path) -> Fleet {
-    let role = match read_json::<Stored>(path) {
-        Ok(stored) => stored.unwrap_or_default().role,
-        Err(err) => {
+    let Stored { role, handover } = read_json(path)
+        .unwrap_or_else(|err| {
             tracing::warn!(path = %path.display(), "unreadable record of who has the role: {err}");
             None
-        }
-    };
-    Fleet { role, hosts: BTreeMap::new() }
+        })
+        .unwrap_or_default();
+    Fleet { role, handover, hosts: BTreeMap::new() }
 }
 
 #[derive(Deserialize)]
@@ -496,23 +504,32 @@ impl Agents {
     }
 
     /// Keep `role` over a restart.
-    fn write_role(&self, lead: Lead, role: Option<&FleetRole>) -> ApiResult<()> {
+    fn write_role(&self, lead: Lead, role: Option<&FleetRole>, handover: Option<&Handover>) -> ApiResult<()> {
         let file = match lead {
             Lead::Fleet => &self.fleet_file,
             Lead::Improver => &self.improver_file,
         };
-        Ok(write_json_atomic(file, &Stored { role: role.cloned() })?)
+        Ok(write_json_atomic(file, &Stored { role: role.cloned(), handover: handover.cloned() })?)
     }
 
     /// Record who has the role; what the previous Fleet Coordinator had open here ends.
     pub(crate) fn store_role(&self, lead: Lead, role: Option<FleetRole>) -> ApiResult<()> {
+        let handover = self.lead(lead).lock().handover.clone();
+        self.store_lead(lead, role, handover)
+    }
+
+    /// [`Self::store_role`], together with what is on its way to another host.
+    pub(crate) fn store_lead(&self, lead: Lead, role: Option<FleetRole>, handover: Option<Handover>) -> ApiResult<()> {
         let before = {
             let mut fleet = self.lead(lead).lock();
-            if fleet.role == role {
+            if fleet.role == role && fleet.handover == handover {
                 return Ok(());
             }
-            self.write_role(lead, role.as_ref())?;
-            fleet.hosts.clear();
+            self.write_role(lead, role.as_ref(), handover.as_ref())?;
+            fleet.handover = handover;
+            if fleet.role != role {
+                fleet.hosts.clear();
+            }
             std::mem::replace(&mut fleet.role, role.clone())
         };
         if let Some(before) = before.filter(|b| role.as_ref().is_none_or(|r| r.agent_id != b.agent_id)) {
@@ -638,6 +655,7 @@ impl Agents {
             agent_id: agent.id.clone(),
             since: now_ms(),
             mode: None,
+            seat: None,
         };
         self.store_role(Lead::Fleet, Some(role))?;
         agent.state.lock().summary.fleet = true;
@@ -664,7 +682,12 @@ impl Agents {
             Some(host) if host == self.host_id() => {
                 return Err(ApiError::conflict(format!("the {} is on this host: switch it off in its Config", lead.name())));
             }
-            Some(_) => self.store_role(lead, None)?,
+            Some(_) => {
+                if lead == Lead::Improver {
+                    self.improver_drop_copy();
+                }
+                self.store_role(lead, None)?;
+            }
             None => {}
         }
         Ok(self.lead_state(lead))
@@ -678,6 +701,9 @@ impl Agents {
         if role.host_id != peer {
             return Err(forbidden(format!("a host can only name {} of its own", if lead == Lead::Fleet { "a Fleet Coordinator" } else { "an Improver" })));
         }
+        if lead == Lead::Improver && self.improver_joined(&role)? {
+            return Ok(self.lead_state(lead));
+        }
         let current = self.lead(lead).lock().role.clone();
         if current.is_none_or(|r| r.host_id == peer) {
             self.store_role(lead, Some(role))?;
@@ -688,6 +714,9 @@ impl Agents {
     /// `fleet.leave`, `improver.leave`: the calling daemon has none (any more).
     pub(crate) fn lead_leave(&self, lead: Lead) -> ApiResult<FleetState> {
         let peer = self.calling_peer()?;
+        if lead == Lead::Improver && self.improver_copy_from().is_some_and(|(host, _)| host == peer) {
+            self.improver_drop_copy();
+        }
         if self.lead(lead).lock().role.as_ref().is_some_and(|r| r.host_id == peer) {
             self.store_role(lead, None)?;
         }
@@ -714,7 +743,7 @@ impl Agents {
                     continue;
                 };
                 let role = FleetRole { project_name: name.to_owned(), ..role.clone() };
-                self.write_role(lead, Some(&role))?;
+                self.write_role(lead, Some(&role), fleet.handover.as_ref())?;
                 fleet.role = Some(role);
             }
             self.announce(lead);
@@ -745,6 +774,10 @@ impl Agents {
     /// One attempt of [`Self::sync_host`]; `false` when the role is another by now.
     async fn tell_host(&self, lead: Lead, host: &HostInfo) -> bool {
         let role = self.lead(lead).lock().role.clone().filter(|r| r.host_id == self.host_id());
+        // One on its way to another host: that one tells them.
+        if role.is_none() && self.lead(lead).lock().handover.is_some() {
+            return true;
+        }
         let (mut state, mut other, mut error) = (FleetReach::Offline, None, None);
         if host.online {
             let Ok(orch) = self.orch() else { return true };
@@ -752,6 +785,9 @@ impl Agents {
                 Some(role) => orch.call(Some(host.id.clone()), lead.join().to_owned(), json!({ "role": role })).await,
                 None => orch.call(Some(host.id.clone()), lead.leave().to_owned(), json!({})).await,
             };
+            if lead == Lead::Improver && answer.as_ref().is_ok_and(|theirs| self.improver_passed_on(&host.id, &host.name, theirs)) {
+                return true;
+            }
             match answer.and_then(|s| serde_json::from_value::<FleetState>(s).map_err(ApiError::from)) {
                 Ok(theirs) if theirs.role.as_ref().map(|r| &r.agent_id) == role.as_ref().map(|r| &r.agent_id) => state = FleetReach::Joined,
                 Ok(theirs) => (state, other) = (FleetReach::Conflict, theirs.role),
@@ -774,6 +810,10 @@ impl Agents {
         };
         if changed {
             self.announce(lead);
+            if lead == Lead::Improver && state == FleetReach::Joined {
+                // It gets a copy.
+                self.improver_wake();
+            }
         }
         true
     }
@@ -820,6 +860,7 @@ impl Agents {
                             && host.id != agents.host_id()
                             && event.host == agents.host_id()
                         {
+                            agents.improver_link(&host);
                             tokio::spawn(async move {
                                 agents.sync_host(Lead::Fleet, &host).await;
                                 agents.sync_host(Lead::Improver, &host).await;

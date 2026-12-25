@@ -10,6 +10,7 @@ mod fs;
 mod git;
 mod github;
 mod icon;
+mod load;
 mod persona;
 mod projects;
 mod publish;
@@ -73,22 +74,29 @@ impl Drop for Workspace {
     }
 }
 
-/// Host stats sampler; samples only while at least one connection watches.
+/// Host stats: detailed samples while at least one connection watches, and the load per hour.
 pub struct Stats {
     emitter: Emitter,
     pids: PidSource,
     watch: Mutex<stats::WatchState>,
     sampler: Arc<Mutex<stats::Sampler>>,
+    history: Mutex<load::Recorder>,
 }
 
 impl Stats {
-    pub fn new(emitter: Emitter, pids: PidSource) -> Arc<Self> {
+    pub fn new(emitter: Emitter, pids: PidSource, paths: &Paths) -> Arc<Self> {
         Arc::new(Self {
             emitter,
             pids,
             watch: Mutex::new(stats::WatchState::default()),
             sampler: Arc::new(Mutex::new(stats::Sampler::default())),
+            history: Mutex::new(load::Recorder::load(paths.data_dir.join("load.json"))),
         })
+    }
+
+    /// Start recording the load; inside the runtime.
+    pub fn record(self: &Arc<Self>) {
+        tokio::spawn(load::record(Arc::downgrade(self)));
     }
 
     /// `stats.watch`, `stats.get`.

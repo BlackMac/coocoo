@@ -646,6 +646,8 @@ impl Agents {
         };
         let agent = self.get(&p.id)?;
         self.refuse_while_draining()?;
+        // Held until its turn began: an Improver on its way to another host starts nothing.
+        let _here = self.improver_may_run(&agent.id, p.trigger.is_some()).await?;
         // Only here, where the caller is known, can a message say that it is the Fleet
         // Coordinator's or an order of the Improver; other agents' keep the header their own daemon
         // gave them.
@@ -1034,7 +1036,7 @@ impl Agents {
     /// `agents.models`: omp's catalog, cached for [`MODELS_TTL`] while the omp binary stays the
     /// same. After an omp update the cache is dropped, and processes still running the old binary
     /// (with its old catalog) are not asked.
-    async fn models(&self) -> ApiResult<Vec<ModelInfo>> {
+    pub(crate) async fn models(&self) -> ApiResult<Vec<ModelInfo>> {
         let stamp = OmpStamp::of(&self.omp);
         let mut cache = self.models.lock().await;
         if let Some(cached) = cache.as_ref()

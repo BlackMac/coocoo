@@ -10,6 +10,8 @@
 //! - **The role** works like the Fleet Coordinator's and shares its code ([`crate::fleet::Lead`]):
 //!   given and taken by the user only, one for all linked hosts, a record of it on every host
 //!   (`<data_dir>/improver.json`).
+//! - **Its host** is the user's choice, or Coocoo's from measured values ([`choice`]); how it gets
+//!   from one to another without ever being on two is in [`moving`].
 //! - **Authority** ([`Agents::improver_caller`]) is checked by the daemon that owns the target: the
 //!   call comes from the recorded agent and host, whose daemon says so (`Origin.improver`, with what
 //!   the user allows it as of now).
@@ -29,7 +31,7 @@ use coocoo_proto::insights::{Actor, current_origin, current_peer};
 use coocoo_proto::util::now_ms;
 use coocoo_proto::{
     AgentStatus, AgentSummary, ApiError, ApiResult, FindingResult, FindingState, FleetRole, HandedOut, ImproverHome, ImproverMode,
-    ImproverPlace, ImproverPostKind, ImproverRound, ImproverState, ItemKind, PostMetric, Project, Reaction, events,
+    ImproverPlace, ImproverPostKind, ImproverNext, ImproverRound, ImproverSeat, ImproverState, ItemKind, PostMetric, Project, Reaction, events,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,10 +42,14 @@ use crate::cron;
 use crate::fleet::{Lead, forbidden};
 use crate::state::{Agent, Life};
 
+mod choice;
+mod moving;
 mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use moving::{Handover, Moving};
+use moving::Arrival;
 pub(crate) use store::Store;
 use store::{MAX_POSTS, MAX_RUNNING, MeasureInput, NewFinding, NewPost};
 
@@ -129,6 +135,8 @@ struct ImproverSetParams {
     timezone: Option<String>,
     model: Option<String>,
     thinking: Option<String>,
+    /// [`coocoo_proto::AUTOMATIC`] or a host id: where it runs.
+    host: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -258,7 +266,7 @@ impl Agents {
             // ── the user
             "improver.set" => {
                 self.require_user(Lead::Improver)?;
-                ok(self.improver_set(params(p)?).await?)
+                ok(Box::pin(self.improver_set(params(p)?)).await?)
             }
             "improver.release" => {
                 self.require_user(Lead::Improver)?;
@@ -268,13 +276,18 @@ impl Agents {
             "improver.react" => {
                 self.require_user(Lead::Improver)?;
                 let ReactParams { post_id, reaction } = params(p)?;
+                let _here = self.improver_settled().await?;
                 let post = self.improver_store.lock().react(&post_id, reaction, now_ms())?;
                 self.emitter.emit(events::IMPROVER_POST, &post);
+                self.improver_wake();
                 ok(post)
             }
             "improver.orderAdd" => {
                 self.require_user(Lead::Improver)?;
                 self.improver_order_add(params(p)?).await
+            }
+            "improver.hosts" | "improver.take" | "improver.candidate" | "improver.keep" | "improver.start" | "improver.merge" => {
+                Box::pin(self.improver_moving_method(method, p)).await
             }
             // ── a linked host's daemon
             "improver.join" => {
@@ -317,8 +330,20 @@ impl Agents {
                 if let Some(secrets) = secrets {
                     secrets.redact_value(&mut p);
                 }
-                self.improver_write(method, p).await
+                let written = self.improver_write(method, p).await;
+                self.improver_wake();
+                written
             }
+        }
+    }
+
+    /// Nothing of it is on its way to another host, which would miss a change, nor will be while the
+    /// result is kept.
+    async fn improver_settled(&self) -> ApiResult<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let here = self.improver_moving.stay().await;
+        match self.improver.lock().handover() {
+            Some(h) => Err(ApiError::conflict(format!("the Improver is moving to {}; try this again there in a moment", h.name()))),
+            None => Ok(here),
         }
     }
 
@@ -534,7 +559,9 @@ impl Agents {
 
     pub fn improver_state(&self) -> ImproverState {
         let state = self.lead_state(Lead::Improver);
-        ImproverState { role: state.role, hosts: state.hosts, home: self.improver_store.lock().home.clone() }
+        let copy_at = self.improver_copy_from().filter(|(host, _)| state.role.as_ref().is_some_and(|r| r.host_id == *host)).map(|(_, at)| at);
+        let home = self.improver_store.lock().present().cloned();
+        ImproverState { hosts: state.hosts, home, moving: self.improver_move(), copy_at, role: state.role }
     }
 
     /// Whether `project_id` is the project of the Improver while it is on here.
@@ -554,30 +581,88 @@ impl Agents {
         std::path::Path::new(path) == dir.canonicalize().unwrap_or(dir)
     }
 
-    /// `improver.set`: switch it on or off, or change its settings.
+    /// `improver.set`: switch it on or off, or change its settings, its host among them.
     async fn improver_set(self: &Arc<Self>, p: ImproverSetParams) -> ApiResult<ImproverState> {
         let _setup = self.fleet_setup.lock().await;
-        let current = self.improver.lock().role().cloned();
-        let mine = current.as_ref().filter(|r| r.host_id == self.host_id()).cloned();
-        let enabled = p.enabled.unwrap_or(mine.is_some());
-        if !enabled {
+        drop(self.improver_settled().await?);
+        let mine = self.improver.lock().role().filter(|r| r.host_id == self.host_id()).cloned();
+        if !p.enabled.unwrap_or(mine.is_some()) {
             if let Some(role) = mine {
                 self.improver_off(&role).await?;
             }
             return Ok(self.improver_state());
         }
         self.refuse_while_draining()?;
-        let times = p.times.as_deref().map(clean_times).transpose()?;
+        if let Some(times) = &p.times {
+            clean_times(times)?;
+        }
         if mine.is_none() {
             self.no_other_lead(Lead::Improver).await?;
         }
+        let home = self.improver_store.lock().present().cloned();
+        let host = p.host.as_ref().map(|h| h.trim().to_owned()).filter(|h| !h.is_empty());
+        let wanted = host.clone().or_else(|| home.as_ref().and_then(|h| h.host.clone()));
+        // Where it runs already it stays, unless this call says otherwise.
+        let target = match &wanted {
+            Some(wanted) if host.is_some() || mine.is_none() => {
+                let model = p.model.clone().or_else(|| self.improver_model());
+                self.improver_target(wanted, model.as_deref()).await?
+            }
+            _ => None,
+        };
+        let seat = home.as_ref().and_then(|h| h.seat.clone()).unwrap_or_else(|| ImproverSeat { line: coocoo_proto::util::new_id(), term: 0 });
+        // Every start raises the term.
+        let seat = if mine.is_none() || seat.term == 0 { ImproverSeat { term: seat.term + 1, ..seat } } else { seat };
+        let Some(to) = target else {
+            let next = home.and_then(|h| h.next).filter(|_| host.is_none());
+            self.improver_on(p, wanted, seat, None).await?;
+            self.improver_next(next)?;
+            return Ok(self.improver_state());
+        };
+        if mine.is_none() {
+            self.improver_send_off(p, to, wanted).await?;
+            return Ok(self.improver_state());
+        }
+        // What it may do and when holds at once; its model may exist only there.
+        let next = ImproverNext { host_id: to.host_id, host_name: to.host_name, why: to.why, model: p.model.clone(), thinking: p.thinking.clone() };
+        self.improver_on(ImproverSetParams { model: None, thinking: None, ..p }, wanted, seat, None).await?;
+        self.improver_next(Some(next))?;
+        self.improver_try_leave().await?;
+        self.improver_wake();
+        Ok(self.improver_state())
+    }
+
+    /// The model its agent here uses.
+    fn improver_model(&self) -> Option<String> {
+        let project = self.improver_store.lock().present()?.project_id.clone();
+        self.summary(&self.coordinator(&project).ok()?.agent_id)?.model
+    }
+
+    fn improver_next(&self, next: Option<ImproverNext>) -> ApiResult<()> {
+        let mut store = self.improver_store.lock();
+        if let Some(home) = store.present().filter(|h| h.next != next).cloned() {
+            store.set_home(ImproverHome { next, ..home })?;
+            drop(store);
+            self.emitter.emit(events::IMPROVER_UPDATED, &self.improver_state());
+        }
+        Ok(())
+    }
+
+    /// Have it on here with these settings: as it was here before, or as it `came` from another
+    /// host. The caller holds `fleet_setup`.
+    async fn improver_on(self: &Arc<Self>, p: ImproverSetParams, host: Option<String>, seat: ImproverSeat, came: Option<Arrival>) -> ApiResult<()> {
+        let mine = self.improver.lock().role().filter(|r| r.host_id == self.host_id()).cloned();
+        let arrives = came.is_some();
+        let times = p.times.as_deref().map(clean_times).transpose()?;
         let home = self.improver_store.lock().home.clone();
         let project = self.improver_project(home.as_ref()).await?;
-        if mine.is_none() {
+        // One that comes along has a chat of its own; the earlier ones here stay as they are.
+        if mine.is_none() && came.is_none() {
             self.wake_archived(&project.id).await;
         }
         let had = self.coordinator(&project.id).ok();
         let mut times = times.or_else(|| had.is_none().then(|| DEFAULT_TIMES.map(str::to_owned).to_vec())).map(Vec::into_iter);
+        let title = came.as_ref().and_then(|a| a.name.clone());
         let c = self
             .coordinator_set_up(SetParams {
                 project_id: project.id.clone(),
@@ -587,20 +672,43 @@ impl Agents {
                 timezone: p.timezone,
                 model: p.model,
                 thinking: p.thinking,
-                opening: Some((PROJECT_NAME, "This is the Improver: it watches the agents on this and the linked hosts, measures, and reports briefly. Its rules, on top of the built-in ones, are in `.coocoo/coordinator.md`.".to_owned())),
+                opening: Some((title.unwrap_or_else(|| PROJECT_NAME.to_owned()), "This is the Improver: it watches the agents on this and the linked hosts, measures, and reports briefly. Its rules, on top of the built-in ones, are in `.coocoo/coordinator.md`.".to_owned())),
                 ..SetParams::default()
             })
             .await?;
+        let agent = self.get(&c.agent_id)?;
         let mode = p.mode.or(home.as_ref().map(|h| h.mode)).unwrap_or_default();
-        let (mut agent_ids, round) = home.map(|h| (h.agent_ids, h.round)).unwrap_or_default();
+        let (mut agent_ids, mut round, mut moved_at, mut arrival) = home.map(|h| (h.agent_ids, h.round, h.moved_at, h.arrival)).unwrap_or_default();
+        let mut notice = None;
+        if let Some(came) = came {
+            let fresh = !came.agent_ids.contains(&c.agent_id);
+            agent_ids.retain(|id| !came.agent_ids.contains(id));
+            agent_ids.extend(came.agent_ids);
+            (round, moved_at, arrival, notice) = (came.round.or(round), Some(now_ms()), Some(came.id), Some(came.notice));
+            if fresh {
+                agent.state.lock().handoff = came.note;
+            }
+        }
         agent_ids.retain(|id| *id != c.agent_id);
         agent_ids.push(c.agent_id.clone());
-        self.improver_store.lock().set_home(ImproverHome { project_id: project.id.clone(), mode, agent_ids, round })?;
+        let next = self.improver_store.lock().present().and_then(|h| h.next.clone()).filter(|_| notice.is_none());
+        self.improver_store.lock().set_home(ImproverHome {
+            project_id: project.id.clone(),
+            mode,
+            agent_ids,
+            round,
+            seat: Some(seat.clone()),
+            host,
+            moved_at,
+            arrival,
+            next,
+            gone: false,
+        })?;
 
-        let agent = self.get(&c.agent_id)?;
         let before = mine.as_ref().and_then(|r| r.mode);
         let (me, _) = self.linked_hosts().await?;
-        self.store_role(
+        // From here on it is the Improver, and nothing of it is on its way any more.
+        self.store_lead(
             Lead::Improver,
             Some(FleetRole {
                 host_id: self.host_id().to_owned(),
@@ -610,8 +718,11 @@ impl Agents {
                 agent_id: agent.id.clone(),
                 since: mine.as_ref().map_or_else(now_ms, |r| r.since),
                 mode: Some(mode),
+                seat: Some(seat),
             }),
+            None,
         )?;
+        self.improver_drop_copy();
         agent.state.lock().summary.improver = true;
         self.changed(&agent);
         if before != Some(mode) {
@@ -619,13 +730,25 @@ impl Agents {
                 ImproverMode::Suggest => "it only suggests",
                 ImproverMode::Arrange => "it may arrange small things itself",
             };
-            self.push_item(&agent, ItemKind::Notice, format!("{} by the user: {what}.", if mine.is_none() { "Switched on" } else { "Changed" })).await;
+            let say = match (notice, &mine) {
+                (Some(notice), _) => format!("{notice} As the user chose, {what}."),
+                (None, None) => format!("Switched on by the user: {what}."),
+                (None, Some(_)) => format!("Changed by the user: {what}."),
+            };
+            self.push_item(&agent, ItemKind::Notice, say).await;
             self.restart_for_role(&agent).await;
             // One in a turn has its old tools until then otherwise.
             self.renew_tools(&agent);
         }
+        // At once: a shutdown writes only agents with a process.
+        let _ = tokio::task::spawn_blocking(move || crate::write_meta(&agent)).await;
+        if arrives {
+            // Its caller does, once it has answered.
+            return Ok(());
+        }
         self.sync_hosts(Lead::Improver).await;
-        Ok(self.improver_state())
+        self.improver_wake();
+        Ok(())
     }
 
     /// Its project: the one it had, else a new one in its folder.
@@ -637,7 +760,8 @@ impl Agents {
             }
         }
         let dir = self.improver_store.lock().project_dir();
-        let add = json!({ "path": dir, "name": PROJECT_NAME, "create": true });
+        // There already after a start that was cut off.
+        let add = json!({ "path": dir, "name": PROJECT_NAME, "create": !dir.exists() });
         Ok(serde_json::from_value(self.orch()?.call(None, "projects.add".to_owned(), add).await?)?)
     }
 
@@ -660,8 +784,17 @@ impl Agents {
     /// End it: no rights from now on, then its turn and those of the agents it started, then its
     /// agent is archived. Coordinators finish the orders they took on.
     async fn improver_off(self: &Arc<Self>, role: &FleetRole) -> ApiResult<()> {
+        self.improver_next(None)?;
         self.store_role(Lead::Improver, None)?;
         let agent = self.get(&role.agent_id)?;
+        self.improver_archive(&agent, "Switched off by the user. Findings and posts stay.", Some("Stopped: the user switched the Improver off, which started this agent")).await?;
+        self.sync_hosts(Lead::Improver).await;
+        Ok(())
+    }
+
+    /// Stop what `agent` does, archive it and say why; `stop`: also the agents it started, and what
+    /// their chats say.
+    async fn improver_archive(self: &Arc<Self>, agent: &Arc<Agent>, notice: &str, stop: Option<&str>) -> ApiResult<()> {
         {
             // Their answers would wake it.
             let mut st = agent.state.lock();
@@ -669,15 +802,18 @@ impl Agents {
             st.reports.clear();
             st.sync();
         }
-        self.stop_at_work(&agent, "Stopped: the user switched the Improver off").await;
-        let stopped = self.stop_started().await;
+        self.stop_at_work(agent, "Stopped: the Improver ends here").await;
+        let stopped = match stop {
+            Some(why) => self.stop_started(why).await,
+            None => Vec::new(),
+        };
         let stopped = if stopped.is_empty() { String::new() } else { format!(" Stopped with it: {}.", stopped.join(", ")) };
-        self.push_item(&agent, ItemKind::Notice, format!("Switched off by the user.{stopped} Findings and posts stay.")).await;
+        self.push_item(agent, ItemKind::Notice, format!("{notice}{stopped}")).await;
         // This switches its coordinator, and with it the rounds, off.
         Box::pin(self.handle_method("agents.archive", json!({ "id": agent.id }))).await?;
         // At once: a shutdown writes only agents with a process.
+        let agent = agent.clone();
         let _ = tokio::task::spawn_blocking(move || crate::write_meta(&agent)).await;
-        self.sync_hosts(Lead::Improver).await;
         Ok(())
     }
 
@@ -686,19 +822,19 @@ impl Agents {
             return;
         }
         if let Err(err) = self.end_turn(agent, notice).await {
-            tracing::warn!(agent = %agent.id, %err, "could not end a turn while switching the Improver off");
+            tracing::warn!(agent = %agent.id, %err, "could not end a turn while the Improver ends");
         }
     }
 
     /// Stop the agents it started, on every host that is online; their titles.
-    async fn stop_started(self: &Arc<Self>) -> Vec<String> {
+    async fn stop_started(self: &Arc<Self>, why: &str) -> Vec<String> {
         let roots = self.improver_store.lock().home.clone().map(|h| h.agent_ids).unwrap_or_default();
         let at_work = |a: &AgentSummary| matches!(a.status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::Waiting);
         let mut stopped = Vec::new();
         let mine = self.summaries();
         for summary in started_by(&roots, &mine).into_iter().filter(|a| at_work(a)) {
             if let Ok(agent) = self.get(&summary.id) {
-                self.stop_at_work(&agent, "Stopped: the user switched the Improver off, which started this agent").await;
+                self.stop_at_work(&agent, why).await;
                 stopped.push(format!("“{}”", summary.title));
             }
         }
@@ -722,16 +858,22 @@ impl Agents {
 
     /// `improver.orderAdd`: kept, and sent to it like a message in its chat.
     async fn improver_order_add(self: &Arc<Self>, p: OrderAddParams) -> ApiResult<Value> {
+        let here = self.improver_settled().await?;
         let role = self.improver.lock().role().filter(|r| r.host_id == self.host_id()).cloned();
         let role = role.ok_or_else(|| ApiError::conflict("the Improver is not on here, so nobody would carry the order out"))?;
         let order = self.improver_store.lock().add_order(&p.text, p.post_id, now_ms())?;
         self.emitter.emit(events::IMPROVER_ORDER, &order);
         let about = order.post.as_ref().map(|post| format!(", about post {post}")).unwrap_or_default();
         let message = format!("{FEED_HEADER}, id {}{about}]\n\n{}", order.id, order.text);
-        // Without delivery it stays open, which the next round sees.
-        if let Err(err) = self.prompt_feed(&role.agent_id, message).await {
-            tracing::warn!(order = %order.id, %err, "could not bring the Improver an order");
-        }
+        drop(here);
+        self.improver_wake();
+        let (me, id) = (self.clone(), order.id.clone());
+        self.handle().spawn(async move {
+            // Without delivery it stays open, which the next round sees.
+            if let Err(err) = me.prompt_feed(&role.agent_id, message).await {
+                tracing::warn!(order = %id, %err, "could not bring the Improver an order");
+            }
+        });
         ok(order)
     }
 

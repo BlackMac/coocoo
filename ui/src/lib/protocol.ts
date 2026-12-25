@@ -736,6 +736,8 @@ export interface FleetRole {
   since: number;
   /** The Improver's: what the user allows it. */
   mode?: ImproverMode;
+  /** The Improver's: of one and the same (`line`), the highest `term` is the one that counts. */
+  seat?: { line: string; term: number };
 }
 
 /** A linked host as the Fleet Coordinator's daemon sees it. */
@@ -764,7 +766,28 @@ export interface ImproverState {
   /** The linked hosts, on its own host. */
   hosts?: FleetHost[];
   /** On the host it runs on or ran on; its rounds, model and rules are its coordinator's. */
-  home?: { projectId: string; mode: ImproverMode; agentIds: string[]; round?: ImproverRound };
+  home?: {
+    projectId: string;
+    mode: ImproverMode;
+    agentIds: string[];
+    round?: ImproverRound;
+    /** `auto` or a host id: where the user wants it. */
+    host?: string;
+    movedAt?: number;
+    next?: { hostId: string; hostName: string; why: string };
+  };
+  /** On the host it leaves: `waiting` for its work to be done, `paused` until the other host has
+   *  started it, or `returning` what it has to a host that took over. */
+  moving?: { hostId: string; hostName: string; state: 'waiting' | 'paused' | 'returning'; error?: string };
+  /** When this host got its copy of what belongs to the Improver of another one: it can take over. */
+  copyAt?: number;
+}
+
+/** Where the Improver can run (`improver.hosts`). */
+export interface ImproverHosts {
+  hosts: { hostId: string; name: string; /** Why it cannot run there. */ unavailable?: string; /** The measured values. */ load?: string }[];
+  /** What `auto` comes to now, with the reason in one sentence. */
+  automatic?: { hostId: string; hostName: string; why: string };
 }
 
 export interface ImproverRound {
@@ -1751,8 +1774,15 @@ export interface Methods {
   /** The Improver this host follows, and its settings on its own host. */
   'improver.get': [Empty | undefined, ImproverState];
   /** The user switches the Improver on or off or changes it; what is left out stays.
-   *  `conflict` while another host has one. */
-  'improver.set': [{ enabled?: boolean; mode?: ImproverMode; times?: string[]; timezone?: string; model?: string; thinking?: string }, ImproverState];
+   *  `conflict` while another host has one. `host`: `auto` or a host id, where it moves once its
+   *  work is done. */
+  'improver.set': [
+    { enabled?: boolean; mode?: ImproverMode; times?: string[]; timezone?: string; model?: string; thinking?: string; host?: string },
+    ImproverState,
+  ];
+  'improver.hosts': [{ model?: string } | undefined, ImproverHosts];
+  /** This host has it go on, from its copy; refused while its present host can be reached. */
+  'improver.take': [Empty | undefined, ImproverState];
   'improver.release': [Empty | undefined, ImproverState];
   'improver.costs': [Empty | undefined, ImproverCosts];
   /** Threads, latest first (with `query`: best match first). `scope`: `all` (default for the user),

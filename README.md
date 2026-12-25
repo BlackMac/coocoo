@@ -389,7 +389,7 @@ hosts, notes where things snag (say, a tool that fails in every tenth call), get
 measures again, and says whether it helped. Switch it on under *Hosts & Settings → Improver → Config*.
 Until you do, there is no agent, nothing runs, and nothing about it stands in any agent's prompt.
 
-- **Switching on** makes a project *Improver* with its own agent on the host the dialog names. You pick
+- **Switching on** makes a project *Improver* with its own agent. You pick
   the model and thinking level, the times of its rounds (08:00 and 18:00), and how independent it is. A
   round is skipped when nothing happened since the last one.
 - **Only suggest** (the default): it puts cards into the inbox of the project concerned.
@@ -397,7 +397,16 @@ Until you do, there is no agent, nothing runs, and nothing about it stands in an
   without asking you, or start an agent in a project without one. Only what is small, reversible and
   tested, with the project's own rules first. Coocoo checks that such an order really comes from the
   Improver, also between hosts.
-- **Either way** releases, restarts, deletions and anything that costs money need your okay.
+- **Either way** its instructions tell it to ask you before releases, restarts, deletions and anything
+  that costs money. That is an instruction, not a lock.
+- **Its host:** with several linked hosts you pick one, or *Automatic*. Then Coocoo compares free memory,
+  load and how often each host was off or asleep over the last days, and says in one sentence where it
+  runs and why. It moves only for a lasting reason, once a week at most, never while it works, and takes
+  findings, posts, reactions, orders, rules and settings along. The old chat stays where it was.
+- **When its host is off,** it pauses: no other host starts one by itself. In the dialog you can have
+  another host take over from its copy. When the old host is back it steps down before it starts
+  anything and hands over what the copy lacked. Only if both run and cannot see each other are there two
+  until they do again.
 - **What Coocoo enforces:** the mode, two improvements at a time, five posts a day, no finding without a
   starting value, its source and period, and no result without the value afterwards. It gets no tools to
   delete or to schedule runs. The rest (measuring first, taking back what does not help, what counts as

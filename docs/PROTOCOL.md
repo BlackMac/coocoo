@@ -52,6 +52,7 @@ Params marked `?` are optional. Return types refer to `types.rs`.
 | `hosts.rename` | `{ id, name }` | `HostInfo` (`id` = local renames this daemon) |
 | `stats.watch` | `{ enabled: bool }` | `{}` — while ≥1 connection watches, `host.stats` every 2 s |
 | `stats.get` | – | `HostStats` |
+| `stats.history` | – | `LoadHistory` = `{ cpuCount, memTotal, hours: { hour (since the Unix epoch), samples, load (5-minute average), memFree }[] }`, oldest first — the averages of up to 14 days, always recorded: a sample every 5 minutes of the load average and the memory, no list of processes; `<data_dir>/load.json` (≤ about 25 KB) is written once an hour. An hour without an entry: the daemon was off or the machine asleep |
 
 ### push — `coocoo-core` (Web Push)
 | Method | Params | Result |
@@ -596,7 +597,7 @@ hosts that host is linked to. It stays the coordinator of its own project; its
 `AgentSummary.fleet` is `true`.
 
 `FleetState` = `{ role?: FleetRole, hosts?: FleetHost[] }`, `FleetRole` = `{ hostId, hostName,
-projectId, projectName, agentId, since, mode? (the Improver's) }`, `FleetHost` = `{ hostId, name, state: "joined" |
+projectId, projectName, agentId, since, mode?, seat? (the Improver's) }`, `FleetHost` = `{ hostId, name, state: "joined" |
 "offline" | "outdated" | "conflict" | "error", other?: FleetRole, error? }`.
 
 | Method | Who | Params | Result |
@@ -749,10 +750,13 @@ It is the coordinator of a project of its own, which `improver.set` makes in
 `<data_dir>/improver/project`; its `AgentSummary.improver` is `true`. Its rounds (`time` and
 `moreTimes` of its `Coordinator`), model and rules (`coordinators.rules`) are kept like any
 coordinator's. `<data_dir>/improver/` holds all there is to it: `home.json` (`ImproverHome`), one file
-per finding, post and order, and the project. Ids are random and places name their host, so it can move.
+per finding, post and order, and the project. Ids are random and places name their host, so it can move
+to another host (“Its host” below).
 
 `ImproverState` = `{ role?: FleetRole (with mode), hosts?: FleetHost[], home?: { projectId, mode,
-agentIds (every agent it was, latest last), round?: { at, endedAt? } } }`; `mode` = `"suggest"`
+agentIds (every agent it was, latest last), round?: { at, endedAt? }, seat?, host? ("auto" or a host
+id), movedAt?, arrival?, next?: { hostId, hostName, why, model?, thinking? } }, moving?: { hostId, hostName,
+state: "waiting" | "paused" | "returning", error? }, copyAt? }`; `seat` = `{ line, term }`; `mode` = `"suggest"`
 (default) | `"arrange"`. `Finding` = `{ id, at, updatedAt, state: "open" | "running" | "closed", text,
 place, before: Measure, change?, by?, startedAt?, checkAt?, handedOut?: { hostId, agentId, at }[],
 result?: "helped" | "didNotHelp" | "takenBack" | "dropped", after?: Measure, closedAt?, notes?: { at,
@@ -765,7 +769,12 @@ text, post?, answer?, doneAt? }`.
 | Method | Who | Params | Result |
 |---|---|---|---|
 | `improver.get` | all | – | `ImproverState` — the one this host follows; `hosts` and `home` only on its own host (`home` also while it is off) |
-| `improver.set` | user | `{ enabled?, mode?, times? (1–6 `HH:MM`), timezone?, model?, thinking? }`, other fields are refused | `ImproverState` — switches it on (defaults: `suggest`, 08:00 and 18:00 in the host's zone) or off, or changes it; what is left out stays, also over off and on. `conflict` while this or a reachable linked host has another one |
+| `improver.set` | user | `{ enabled?, mode?, times? (1–6 `HH:MM`), timezone?, model?, thinking?, host? }`, other fields are refused | `ImproverState` — switches it on (defaults: `suggest`, 08:00 and 18:00 in the host's zone) or off, or changes it; what is left out stays, also over off and on. `conflict` while this or a reachable linked host has another one. `host`: `"auto"` or a host id; switched on it starts there, running it goes there once its work is done (`moving`). Without it: this host |
+| `improver.hosts` | all | `{ model? }` | `{ hosts: { hostId, name, unavailable? (why it cannot run there), load? (its values in words) }[], automatic?: { hostId, hostName, why } }`, this host first; `automatic` is what `"auto"` comes to now |
+| `improver.take` | user | – | `ImproverState` — this host has the Improver go on, from its copy (or from what a move that is stuck left here); `conflict` while its present host answers |
+| `improver.candidate` | linked daemon | `{ model? }` | `{ linked: hostId[], unavailable?, history: LoadHistory }` |
+| `improver.start` / `improver.merge` | linked daemon | `{ id, hostName, bundle }` | `{ ids }` of all entries the host has now; see “Its host” |
+| `improver.keep` | linked daemon | `{ hostName, bundle }` | `{}` |
 | `improver.release` | user | – | as `fleet.release` |
 | `improver.join` / `improver.leave` | linked daemon | `{ role }` / – | as `fleet.join`/`fleet.leave` |
 | `improver.costs` | all | – | `{ round?, lastRound?: Cost, days30: Cost, missing?: string[] }`, `Cost` = `{ own, agents, agentCount }` in API-equivalent dollars from the statistics of every host (`insights.usage`, so it may take a while). `agents`: those it started and theirs. `lastRound`: what it used from the round's start to its end, and what the agents it started then used until now. `missing` names hosts whose numbers are missing or may be out of date |
@@ -809,6 +818,30 @@ text, post?, answer?, doneAt? }`.
   `coocoo_spawn`. Its own instructions replace a coordinator's. Coordinators get one more paragraph only
   while their host follows an Improver in `arrange`; one that started before that and is idle starts
   anew when an order comes.
+- **Its host.** A host can have it when it is online, knows `improver.candidate`, is linked back, and
+  offers the model. `"auto"` (no model involved, once an hour and whenever it is set) compares the
+  records of `stats.history`. An hour's pressure is the larger of load ÷ cores and 3 GB ÷ free memory;
+  a host counts with the median of its last 72 hours. One that lacked at least 10 % of the hours of the
+  last 7 days in which another host ran, in two or more gaps, is left out; hours in which all were off
+  count for nobody. Started for the first time it goes where the pressure is lowest. It moves only when
+  the pressure here is above 1 (or this host is often away) and at most 0.5 there, with values of 24
+  hours from both and 7 days after the last move; when the user picks `"auto"`, without that wait.
+- **Moving.** It leaves between turns, off a round, with no report due to it. The old host first writes
+  that it is over here and on its way (`improver.json`, one write), and archives the agent; then it calls
+  `improver.start` with everything (settings, rules, name, entries, last answer) until the other one
+  answers with the ids of every entry, and only then deletes its own. Until then it pauses: the other host never
+  starts it by itself. A refusal of the first call brings it back. Its new agent gets a short handover
+  note with the first prompt; the old chat stays, archived. Other files in its project folder stay behind.
+- **Host gone.** It pauses; no host starts one by itself. Every host that follows it has a copy
+  (`<data_dir>/improver-copy.json`, `improver.keep`, after every change and every 5 minutes), with which
+  the user can have it take over (`improver.take`).
+- **Never two.** Each start raises `seat.term`; of one `line` the highest term counts (then the host id).
+  Before a turn of its begins, or work is handed out, its host asks every linked one with
+  `improver.get`, and waits up to two minutes for those that have not answered since the daemon started
+  or the machine woke up. When one knows a higher term, the Improver here loses its rights at once, is
+  stopped with the agents it started, and its entries go there with `improver.merge`: the later state of
+  each counts, with the notes of both. Two hosts that both run and cannot see each other after a forced
+  takeover cannot know of each other; that ends with the first contact.
 - **Rounds** start with `[Coocoo daily round]` like a coordinator's, with its own text. One is skipped
   when no check is due, no order open, no reaction new and no other agent was active on a reachable
   host since the last.
@@ -961,7 +994,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   (`agents.prompt` with `meta.context` when given),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
-  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/agentSet/agentStop/answer/relay`, `improver.set/release/react/orderAdd/orderDone/cardAdd/findingAdd/findingStart/findingClose/postAdd`, `insights.analyze`.
+  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/agentSet/agentStop/answer/relay`, `improver.set/take/release/react/orderAdd/orderDone/cardAdd/findingAdd/findingStart/findingClose/postAdd`, `insights.analyze`.
   `actor` is `user` for a client's request (with `device`, `clientId` from `system.hello`), `agent`
   for a host tool's call (`meta.by` = the agent), and comes with the request when a peer link
   forwards it (`Request.origin`). The daemon's own calls (diff stats, refreshes) are not recorded.

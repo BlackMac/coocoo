@@ -91,7 +91,8 @@ impl Daemon {
                 pids
             })
         };
-        let stats = Stats::new(emitter.clone(), pids);
+        let stats = Stats::new(emitter.clone(), pids, &paths);
+        stats.record();
         let terminals = Terminals::new(emitter.clone());
         let insights = Insights::new(&paths.data_dir, agents.omp_path().to_owned(), &config.insights);
         agents.set_insights(Arc::new(crate::insights::Sink(insights.clone())));

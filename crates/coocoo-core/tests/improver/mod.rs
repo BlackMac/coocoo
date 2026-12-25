@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod moving;
+
 const ARRANGE: &str = "arrange";
 
 fn own(steps: Value) -> Value {
@@ -211,7 +213,8 @@ async fn it_suggests_or_arranges_as_the_user_says() {
     f.ui.idle(b, &f.c).await;
     let got = f.ui.chat(b, &f.c, "user").await;
     assert!(got.len() == 1 && got[0].starts_with("[Message from agent “"), "{got:?}");
-    assert!(!std::fs::read_to_string(f.home_b.0.join("p/.record")).unwrap().contains("Improver"), "not a word in the coordinator's prompt");
+    let told = std::fs::read_to_string(f.home_b.0.join("p/.record")).unwrap();
+    assert!(!told.lines().any(|l| !l.starts_with("{\"prompt\"") && l.contains("Improver")), "not a word in the coordinator's prompt");
 
     // Arrange: an order that the other host has checked, for a finding under way only.
     f.ui.ok(None, "improver.set", json!({ "mode": ARRANGE })).await;

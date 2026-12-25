@@ -16,6 +16,8 @@
   $effect(() => fleet.watchStats());
 
   const improver = $derived(fleet.improverRoles[0]);
+  /** Between two hosts. */
+  const leaving = $derived(Object.values(fleet.improvers).find((s) => s.moving?.state === 'paused')?.moving);
 
   let reveal = $state(false);
   let notify = $state(notificationsEnabled());
@@ -316,7 +318,11 @@
       <h2 class="section-title">Improver</h2>
       <div class="card pad row">
         <span class="muted">
-          {#if improver}
+          {#if leaving}
+            On its way to {leaving.hostName}. It pauses until that host has everything.
+          {:else if improver && !fleet.host(improver.hostId)?.online}
+            Paused: {improver.hostName}, where it runs, cannot be reached. In Config another host can take over.
+          {:else if improver}
             On, on {fleet.host(improver.hostId)?.name ?? improver.hostName}: {improver.mode === 'arrange' ? 'arranges small things itself' : 'only suggests'}.
             <a class="chat" href={href({ name: 'agent', host: improver.hostId, id: improver.agentId })}>Open its chat</a>
           {:else}

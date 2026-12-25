@@ -49,8 +49,9 @@ impl App {
         let last_round = match round {
             Some(ImproverRound { at, ended_at }) => {
                 let end = ended_at.unwrap_or(now);
-                // It runs on this host.
-                let during = self.usage(Query { hosts: Some(vec![self.host_id.clone()]), ..query(at, end) }).await;
+                // It runs on this host, unless that round was before it came here.
+                let hosts = home.moved_at.is_none_or(|moved| moved <= at).then(|| vec![self.host_id.clone()]);
+                let during = self.usage(Query { hosts, ..query(at, end) }).await;
                 let own = cost(&during.agents, roots, &parents, |_| false).own;
                 Some(ImproverCost { own, ..cost(&month.agents, roots, &parents, |a| (at..=end).contains(&a.created_at)) })
             }

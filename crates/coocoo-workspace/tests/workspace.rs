@@ -926,7 +926,8 @@ async fn stats_sample_and_watch() {
     let emitter = Emitter::new("host-s", 64);
     let child = Command::new("sleep").arg("5").spawn().unwrap();
     let child_pid = child.id();
-    let stats = Stats::new(emitter.clone(), Arc::new(move || vec![("agent-1".to_owned(), child_pid)]));
+    let paths = Paths::under(std::env::temp_dir().join(format!("coocoo-stats-{child_pid}")));
+    let stats = Stats::new(emitter.clone(), Arc::new(move || vec![("agent-1".to_owned(), child_pid)]), &paths);
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     let conn = ConnSink::new(7, tx);
 
