@@ -241,7 +241,7 @@ async fn it_suggests_or_arranges_as_the_user_says() {
     f.ui.ok(b, "coordinators.set", json!({ "projectId": f.p, "enabled": false })).await;
     assert!(f.ui.result(None, &i, spawn(None)).await.contains("`finding` is required"));
     let w = parsed(&f.ui.result(None, &i, spawn(Some(&id))).await)["agentId"].as_str().unwrap().to_owned();
-    f.ui.until(b, "agents.output", json!({ "id": w }), |o| o["status"] == "running").await;
+    f.ui.until(b, "agents.timeline", json!({ "id": w }), |page| page["items"].as_array().unwrap().iter().any(|item| item["kind"] == "user")).await;
     assert!(f.ui.chat(b, &w, "user").await[0].contains("Keep the change small, reversible and tested"));
     f.ui.ok(None, "improver.set", json!({ "enabled": false })).await;
     f.ui.idle(b, &w).await;

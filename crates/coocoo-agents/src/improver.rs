@@ -948,6 +948,7 @@ impl Agents {
         if agent.state.lock().quiet() {
             return;
         }
+        self.hold_outbox(agent).await;
         if let Err(err) = self.end_turn(agent, notice).await {
             tracing::warn!(agent = %agent.id, %err, "could not end a turn while the Improver ends");
         }
