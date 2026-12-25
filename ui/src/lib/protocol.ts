@@ -1525,6 +1525,22 @@ export interface InsightEvent {
   reconstructed?: boolean;
 }
 
+/** Who started an agent; `api`: a program through an interface. */
+export type SwarmStarter = 'user' | 'api' | 'agent' | 'schedule' | 'coordinator';
+
+/** `insights.swarm`: what one host counted for the Swarm view, from its usage log. */
+export interface SwarmPart {
+  /** The period, by the host's clock. */
+  from: number;
+  to: number;
+  logSince?: number;
+  logEnabled: boolean;
+  /** The host's agents with activity in the period, also deleted ones. */
+  agents: { id: string; projectId?: string; turns: number; api?: number; last?: number; startedBy?: SwarmStarter; parentId?: string }[];
+  /** Messages its agents received; no `from`: the user's. */
+  messages: { from?: string; to: string; count: number }[];
+}
+
 /** A client event for `insights.track` (`kind` starts with `ui.`). */
 export interface TrackEvent {
   ts: number;
@@ -1600,6 +1616,8 @@ export interface Methods {
   'insights.workflows': [InsightsQuery, WorkflowReport];
   /** Content-free usage-log events of every host, oldest first. */
   'insights.events': [InsightsQuery & { limit?: number }, { events: InsightEvent[]; truncated: boolean; hosts: InsightHostSource[] }];
+  /** The asked host's own part: the client asks each host and puts the parts together. */
+  'insights.swarm': [{ days: number }, SwarmPart];
   'insights.track': [{ clientId: string; device: Device; events: TrackEvent[] }, Ok];
   'insights.settings': [{ enabled?: boolean; retentionDays?: number } | undefined, InsightsSettings];
   'insights.clear': [Empty | undefined, InsightsSettings];
