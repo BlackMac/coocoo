@@ -96,7 +96,7 @@ pub struct Insights {
     data_dir: PathBuf,
     log: Arc<EventLog>,
     ledger: Ledger,
-    stats: OmpStats,
+    stats: Arc<OmpStats>,
     analyze: Mutex<Option<AnalyzeRecord>>,
     handle: Handle,
 }
@@ -110,7 +110,7 @@ impl Insights {
             data_dir: data_dir.to_owned(),
             log: EventLog::new(data_dir.join("events"), config.enabled, config.retention_days, handle.clone()),
             ledger: Ledger::open(data_dir.join("insights").join("ledger.jsonl")),
-            stats: OmpStats::new(omp),
+            stats: Arc::new(OmpStats::new(omp)),
             analyze: Mutex::new(analyze),
             handle,
         })

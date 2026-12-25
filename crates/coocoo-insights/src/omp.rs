@@ -1,16 +1,24 @@
 //! omp's statistics database (`~/.omp/stats.db`), read-only.
 //!
 //! omp fills it lazily from its session files, so a query first runs `omp stats --summary`
-//! (at most once per [`SYNC_EVERY`], only when asked). Only the columns Coocoo needs are read; a
+//! (at most once per [`SYNC_EVERY`], only when asked). omp saves what it read in batches,
+//! and on a busy host the first one can take most of a minute: a run stopped before it saved
+//! nothing. So a query waits at most [`SYNC_WAIT`], but the run goes on in the background. Only the columns Coocoo needs are read; a
 //! database without them is reported as an unknown schema instead of guessed at.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, params};
+use tokio::sync::watch;
 
 const SYNC_EVERY: Duration = Duration::from_secs(60);
-const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a query waits for a run before it answers with what the database holds.
+const SYNC_WAIT: Duration = Duration::from_secs(60);
+/// A run that takes longer hangs and is killed.
+const SYNC_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// Columns read per table; checked before every query.
 const NEEDED: &[(&str, &[&str])] = &[
@@ -46,9 +54,21 @@ const NEEDED: &[(&str, &[&str])] = &[
 pub struct OmpStats {
     pub path: PathBuf,
     omp: PathBuf,
-    /// Last sync: when (monotonic + wall clock) and its error.
-    synced: tokio::sync::Mutex<Option<(Instant, i64, Option<String>)>>,
+    wait: Duration,
+    limit: Duration,
+    sync: Mutex<SyncState>,
 }
+
+#[derive(Default)]
+struct SyncState {
+    /// The last finished run: when it ended (monotonic + wall clock) and its error.
+    last: Option<(Instant, i64, Option<String>)>,
+    /// The run in progress; its result follows on the channel.
+    running: Option<watch::Receiver<Option<Finished>>>,
+}
+
+/// End of a run (wall clock) and its error.
+type Finished = (i64, Option<String>);
 
 /// Result of a sync attempt.
 pub struct Synced {
@@ -59,37 +79,70 @@ pub struct Synced {
 impl OmpStats {
     pub fn new(omp: PathBuf) -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        Self { path: home.join(".omp").join("stats.db"), omp, synced: tokio::sync::Mutex::new(None) }
+        Self { path: home.join(".omp").join("stats.db"), omp, wait: SYNC_WAIT, limit: SYNC_LIMIT, sync: Mutex::default() }
     }
 
-    /// Bring the database up to date unless that happened in the last minute. Concurrent
-    /// callers share one run.
-    pub async fn sync(&self, force: bool) -> Synced {
-        let mut last = self.synced.lock().await;
-        if let Some((at, wall, error)) = last.as_ref()
-            && !force
-            && at.elapsed() < SYNC_EVERY
-        {
-            return Synced { at: Some(*wall), error: error.clone() };
+    /// Bring the database up to date unless that happened in the last minute. Concurrent callers
+    /// share one run, also one that an earlier caller stopped waiting for.
+    pub async fn sync(self: &Arc<Self>, force: bool) -> Synced {
+        let (mut running, before) = {
+            let mut st = self.sync.lock();
+            let before = st.last.as_ref().map(|(_, wall, _)| *wall);
+            if st.running.is_none()
+                && !force
+                && let Some((at, wall, error)) = &st.last
+                && at.elapsed() < SYNC_EVERY
+            {
+                return Synced { at: Some(*wall), error: error.clone() };
+            }
+            (st.running.get_or_insert_with(|| self.start()).clone(), before)
+        };
+        // Bound first: the borrow of the channel's value must not outlive the match.
+        let waited = tokio::time::timeout(self.wait, running.wait_for(Option::is_some)).await.map(|r| r.ok().and_then(|v| v.clone()));
+        match waited {
+            Ok(Some((wall, error))) => Synced { at: Some(wall), error },
+            Ok(None) => Synced { at: before, error: Some("`omp stats` was interrupted".to_owned()) },
+            Err(_) => Synced {
+                at: before,
+                error: Some(format!("`omp stats` is still running after {} s and goes on in the background", self.wait.as_secs())),
+            },
         }
+    }
+
+    /// Start a run in a task of its own, so it does not end with the query that asked for it.
+    fn start(self: &Arc<Self>) -> watch::Receiver<Option<Finished>> {
+        let (tx, rx) = watch::channel(None);
+        let me = self.clone();
+        tokio::spawn(async move {
+            let error = me.run().await;
+            let wall = coocoo_proto::util::now_ms();
+            {
+                let mut st = me.sync.lock();
+                st.last = Some((Instant::now(), wall, error.clone()));
+                st.running = None;
+            }
+            let _ = tx.send(Some((wall, error)));
+        });
+        rx
+    }
+
+    /// One `omp stats --summary`; its error, if any.
+    async fn run(&self) -> Option<String> {
         let mut cmd = tokio::process::Command::new(&self.omp);
         cmd.args(["stats", "--summary"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let error = match tokio::time::timeout(SYNC_TIMEOUT, cmd.output()).await {
+        match tokio::time::timeout(self.limit, cmd.output()).await {
             Ok(Ok(out)) if out.status.success() => None,
             Ok(Ok(out)) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 Some(format!("`omp stats` failed: {}", stderr.lines().last().unwrap_or("").trim()))
             }
             Ok(Err(err)) => Some(format!("cannot run `{}`: {err}", self.omp.display())),
-            Err(_) => Some(format!("`omp stats` did not finish within {} s", SYNC_TIMEOUT.as_secs())),
-        };
-        let wall = coocoo_proto::util::now_ms();
-        *last = Some((Instant::now(), wall, error.clone()));
-        Synced { at: Some(wall), error }
+            Err(_) => Some(format!("`omp stats` was stopped after {} min", self.limit.as_secs() / 60)),
+        }
     }
 
     /// Open the database read-only and check its schema.
@@ -259,5 +312,52 @@ impl Db {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A fake omp that notes its start and, after `secs`, its end in files next to it.
+    fn fake(secs: f32, wait: Duration, limit: Duration) -> (PathBuf, Arc<OmpStats>) {
+        let dir = std::env::temp_dir().join(format!("coocoo-omp-{}", coocoo_proto::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let omp = dir.join("omp");
+        let d = dir.display();
+        std::fs::write(&omp, format!("#!/bin/sh\necho x >> {d}/started\nsleep {secs}\necho x >> {d}/ended\n")).unwrap();
+        std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir.clone(), Arc::new(OmpStats { path: dir.join("stats.db"), omp, wait, limit, sync: Mutex::default() }))
+    }
+
+    fn count(dir: &Path, name: &str) -> usize {
+        std::fs::read_to_string(dir.join(name)).map_or(0, |s| s.lines().count())
+    }
+
+    #[tokio::test]
+    async fn a_slow_run_goes_on_and_is_shared() {
+        let (dir, stats) = fake(1.5, Duration::from_millis(300), Duration::from_secs(60));
+        let first = stats.sync(false).await;
+        assert!(first.at.is_none() && first.error.unwrap().contains("goes on in the background"));
+        // A query that is dropped while it waits does not end the run either.
+        let _ = tokio::time::timeout(Duration::from_millis(50), stats.sync(true)).await;
+        let running = stats.sync.lock().running.clone();
+        running.unwrap().wait_for(Option::is_some).await.unwrap();
+        assert_eq!((count(&dir, "started"), count(&dir, "ended")), (1, 1));
+        let done = stats.sync(false).await;
+        assert!(done.at.is_some() && done.error.is_none());
+        assert_eq!(count(&dir, "started"), 1, "fresh enough");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hanging_run_is_cut_off_and_the_next_one_starts_anew() {
+        let (dir, stats) = fake(30.0, Duration::from_secs(10), Duration::from_millis(500));
+        assert!(stats.sync(false).await.error.unwrap().contains("was stopped"));
+        assert!(stats.sync(true).await.error.unwrap().contains("was stopped"));
+        assert_eq!((count(&dir, "started"), count(&dir, "ended")), (2, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

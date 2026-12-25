@@ -816,7 +816,9 @@ compare? (default true: also the equally long period before `from`) }`.
 
 **Sources.** Tokens, cost, requests, tool calls and prompts come from omp's `~/.omp/stats.db`,
 opened read-only after `omp stats --summary` brought it up to date (at most once per minute, only
-when queried, 60 s limit). Only the columns Coocoo reads are checked; a missing one is reported as
+when queried). A query waits up to 60 s for that; then it answers with what the database holds and
+says so in `statsError`, while the run goes on in the background (omp saves in batches, and
+on a busy host a run stopped early may not have reached the first); one that takes over 30 min is stopped. Only the columns Coocoo reads are checked; a missing one is reported as
 `statsError` instead of guessed. Rows belong to an agent by `session_file`: its main session files
 (every one it had, from the agent ledger) and everything under `<file without .jsonl>/`
 (subagents, advisor). Cost is omp's `cost_total` at API prices — the API equivalent, not what a
