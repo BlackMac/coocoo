@@ -224,7 +224,7 @@ fails, nothing hibernates in that round.
 | `agents.timeline` | `{ id, before?: seq, limit? (200) }` | `TimelinePage` — a `user` item's `images` (`TimelineImage[]`: `name`, `mime`, `size`, `width?`, `height?`) are the message's images as the agent got them (omp scales them to at most 1568 px and usually re-encodes them as WebP); a `tool` item's `images` are the images of its result (browser screenshots, image files the agent read), likewise as the agent got them. A tool item that started subagents also carries the images their tool calls returned (`subagent`: its id, `toolCall`: the call's item id in `agents.subagentTimeline`, `title`: the call's intent or tool name), read from their session files (omp's blob store for `blob:sha256:` data) on each update of the item, so they arrive while the subagents run. Fetch each with `agents.image`. Items from before images were stored end in `[N image(s)]` (tool output: `[image]`) instead |
 | `agents.output` | `{ id }` | `{ status: AgentStatus, text: String?, requests: UiRequest[] }` — full last assistant text and the agent's open dialogs |
 | `agents.markRead` | `{ id }` | `{}` |
-| `agents.rename` | `{ id, title }` | `AgentSummary`; a coordinator then keeps the title until the user wants another (see `coordinators`, “Its name”), and learns it at once in a turn, else in front of its next prompt (not shown in the chat) |
+| `agents.rename` | `{ id, title }` | `AgentSummary`; the agent no longer titles itself (“Titles” below); a coordinator then keeps the title until the user wants another (see `coordinators`, “Its name”), and learns it at once in a turn, else in front of its next prompt (not shown in the chat) |
 | `agents.pin` | `{ id, pinned: bool }` | `AgentSummary` — `pinnedAt` (Unix ms) set when pinned, cleared when unpinned; pinning a pinned agent keeps its `pinnedAt`. Clients list pinned agents first, oldest pin on top |
 | `agents.setModel` | `{ id, model: "provider/id" }` | `AgentSummary` |
 | `agents.setThinking` | `{ id, level }` | `AgentSummary` — `thinking` is the level omp really uses: one the model lacks becomes another (also after `agents.setModel`). Without a process it is taken as given until the next start |
@@ -240,6 +240,23 @@ fails, nothing hibernates in that round.
 | `agents.keepContext` | `{ id }` | `AgentSummary` — takes the latest fresh start back (`AgentSummary.freshUndo`), see “Fresh context”; `conflict` when there is none |
 | `agents.archive` | `{ id }` | `AgentSummary` (status `stopped`, process gone, read-only) |
 | `agents.delete` | `{ id, removeWorktree?: bool, deleteBranch?: bool }` | `{}` — `deleteBranch` (with `removeWorktree`) also deletes the worktree's branch |
+
+**Titles.** `AgentSummary.title` is one line. Coocoo remembers where it comes from (`titleFrom` in
+`meta.json`, not on the wire):
+
+- `provisional`: nobody chose it. Without a `title`, `agents.create` takes the first line of the prompt
+  (at most 60 characters), or `Agent <id>` until the first message; a coordinator without a name is
+  called after its project (see `coordinators`, “Its name”).
+- `given`: by `agents.create` (user, agent, card, schedule; at most 120 characters), `agents.rename` or
+  omp's `/rename`.
+- `own`: by the agent itself, with `title` in `coocoo_task_summary`. Only a provisional title is
+  replaced, so it does that once; later tasks change `task`, not the title. The tool refuses more than
+  60 characters and a title that could pass for the user, Coocoo or a coordinator, and says so in its
+  result; the summary counts all the same. Coordinators do not have the parameter.
+
+Titles that are too long are shortened after a whole word with “…” (also cards, 300 characters, and
+schedules, 100); only a single longer word is cut. For agents from 0.25 or earlier `titleFrom` is absent:
+their title counts as provisional only if it is exactly what their first message made it.
 
 **Fresh context.** A session re-reads its whole context on every request, and after a pause
 writes it into the provider's prompt cache again, although a new task rarely needs the earlier
@@ -441,7 +458,7 @@ and does not fail `projects.add`.
 | Method | Params | Result |
 |---|---|---|
 | `coordinators.list` | `{ projectId? }` | `Coordinator[]` (also switched-off ones; all of the host without `projectId`) |
-| `coordinators.set` | `{ projectId, enabled?, time? (HH:MM), timezone?, model?, thinking?, maxAgents? (1–10) }` | `Coordinator` — sets one up (defaults: on, `07:30` in the host's zone, 3 agents), changes it, or switches it off/on. Switching on creates an agent titled “Coordinator” (`model`/`thinking` as for `agents.create`), or gives the role back to the agent it had while that is neither archived nor deleted; `model`/`thinking` are otherwise applied to the agent (`agents.setModel`/`agents.setThinking`). An idle agent whose role changes is hibernated, so its next start has the role's tools and instructions. `not_found` when switching off a project that has none |
+| `coordinators.set` | `{ projectId, enabled?, time? (HH:MM), timezone?, model?, thinking?, maxAgents? (1–10) }` | `Coordinator` — sets one up (defaults: on, `07:30` in the host's zone, 3 agents), changes it, or switches it off/on. Switching on creates an agent titled after the project (“Webshop coordinator”, `model`/`thinking` as for `agents.create`), or gives the role back to the agent it had while that is neither archived nor deleted; `model`/`thinking` are otherwise applied to the agent (`agents.setModel`/`agents.setThinking`). An idle agent whose role changes is hibernated, so its next start has the role's tools and instructions. `not_found` when switching off a project that has none |
 | `coordinators.run` | `{ projectId }` | `Coordinator` — makes the round now (even if nothing happened since the last one) and returns it with the new `lastRound`; `conflict` while switched off |
 | `coordinators.rules` | `{ projectId }` | `{ path: ".coocoo/coordinator.md", text, exists }` — the project's rules for its coordinator |
 | `coordinators.rulesSave` | `{ projectId, text (≤ 64 KiB) }` | the same, after writing the file |
@@ -563,11 +580,14 @@ and does not fail `projects.add`.
   calling agent's own `AgentSummary`, which `agent.updated` announces; there is no second name field. A
   name is one line of at most 40 Latin letters (at least one), digits, spaces, `-`, `'` and `.`, and none
   that could pass for the user, Coocoo or the Fleet Coordinator. It picks one once: a title given by
-  `agents.rename` or by itself (`named` in the agent's `meta.json`; absent in older records, where any
+  `agents.rename` or by itself (`titleFrom` in the agent's `meta.json`, see “Titles” under `agents`; absent in older records, where any
   title but “Coordinator” counts as given) changes only with `userAsked`, and never on a round. Without
   `userAsked` a name another coordinator of the host has is refused. The role instructions of every
-  start, so also of a fresh session, say its name or that it may pick one. Titles carry no rights and
-  identify nobody: `role`, `fleet` and the agent id do.
+  start, so also of a fresh session, say its name or that it may pick one. Until it has one, its title is
+  `<project name> coordinator` and follows `projects.update`; at startup those that earlier versions
+  titled “Coordinator” get it too. A host up to 0.25 still sends “Coordinator”: clients put the
+  project in front, as `coocoo_agents` does. Titles carry no rights and identify nobody: `role`,
+  `fleet` and the agent id do.
 - **Confirmation.** An agent is archived or deleted right away only when nothing is lost and
   nobody relies on it. Otherwise the daemon opens a `UiRequest` with `method: "confirm"` at the
   coordinator (`payload`: `title`, `message` with the facts, `yesLabel`, `noLabel`, `danger`),
@@ -1155,12 +1175,12 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   `coocoo_insights` (read-only: the Stats/Workflows numbers by section — usage, workflows,
   friction, features, sequences, events — for a period, project and host),
   `coocoo_actions` (read-only: the project's parsed `.coocoo/actions.toml` and its problems; the tool description carries the file format),
-  `coocoo_task_summary` (sets `AgentSummary.task` = `{ text, since? }`: one or two sentences on the agent's current task, single line, ≤ 400 bytes, and the time of the newest user message, so the UI pins it above the transcript and jumps to that message),
+  `coocoo_task_summary` (`title?` in an agent's first call names the agent, see “Titles” under `agents`; `summary` sets `AgentSummary.task` = `{ text, since? }`: one or two sentences on the agent's current task, single line, ≤ 400 bytes, and the time of the newest user message, so the UI pins it above the transcript and jumps to that message),
   `kanban_list`, `kanban_add` (suggestions go to the inbox, work the user asked for to todo; also problems with the task or environment in unattended runs; `topic` for recurring cards, see `boards.cardAdd`), `kanban_edit` (title and/or body of a card), `kanban_move`, `kanban_delete` (inbox cards only), `kanban_done`, `kanban_refine` (attach a refinement with mocks, see `boards.refinementSave`) for the board of the agent's project, `kanban_importers`, `kanban_importer_save` (create/change a script or feed importer; runs it once and reports the result), `kanban_importer_delete` for its inbox importers (agents cannot create or change `command` importers),
   `coocoo_schedules`, `coocoo_schedule_save` (create/change a scheduled run of the agent's project: `cron` or `at` as an ISO 8601 date-time, read in `timezone` without an offset; `agentId: "self"` targets the agent itself) and `coocoo_schedule_delete`,
   `coocoo_forum` (search, list and read the host's Forum) and `coocoo_forum_post` (`action`: post, reply, claim, release, close), unless the Forum is off for the project (see `forum`), and
   `coocoo_secret_request` (ask the user for a secret without seeing it, see `secrets`);
-- passes `--append-system-prompt` telling the agent it runs in Coocoo, to call `coocoo_task_summary` first whenever it starts a new task, to get secrets only through `coocoo_secret_request` and never print or re-encode them, and to note what later work needs to know about the project (build, test, deploy, conventions, the user's preferences) briefly in `AGENTS.md` in the project root, which omp loads into every session, since a later task may start in a fresh session (“Fresh context”); while the Forum is on for the project, when to use it (see `forum`); when other agents (not archived) work in the same working copy (the same directory, or within one project's checkout one inside the other; worktrees are separate), it also lists them (title, id, status, task; at most 10) with the rules for shared work (don't revert, stash, reset or reformat their changes, commit only your own, don't switch the branch, coordinate with `coocoo_send`). Agents already in that working copy are told when a new one is created (except the one that started it, its `parentId`: its `coocoo_spawn` result says so): as an `aside` while in a turn, else at the start of their next turn (never woken for it); a process that starts gets the current list instead;
+- passes `--append-system-prompt` telling the agent it runs in Coocoo, to call `coocoo_task_summary` first whenever it starts a new task (the first time with a `title`, except coordinators), to get secrets only through `coocoo_secret_request` and never print or re-encode them, and to note what later work needs to know about the project (build, test, deploy, conventions, the user's preferences) briefly in `AGENTS.md` in the project root, which omp loads into every session, since a later task may start in a fresh session (“Fresh context”); while the Forum is on for the project, when to use it (see `forum`); when other agents (not archived) work in the same working copy (the same directory, or within one project's checkout one inside the other; worktrees are separate), it also lists them (title, id, status, task; at most 10) with the rules for shared work (don't revert, stash, reset or reformat their changes, commit only your own, don't switch the branch, coordinate with `coocoo_send`). Agents already in that working copy are told when a new one is created (except the one that started it, its `parentId`: its `coocoo_spawn` result says so): as an `aside` while in a turn, else at the start of their next turn (never woken for it); a process that starts gets the current list instead;
 - enables `set_ask_dialog` and surfaces omp `extension_ui_request`s as `UiRequest`s. omp ≥ 19's `ask` tool sends `method: "form"` with the agent's HTML `<form>` (`payload.html`); clients render it from an allowlist (no scripts, styles or event handlers), add the "Other" answer omp promises for radio and checkbox groups, and answer with `{ data }` by control name (string, number for `type=number`, string array for checkbox groups and multi-selects; unchecked radios and lone checkboxes omitted) or `{ cancelled: true }`. A `<booldeck>` of yes/no `<card name>`s (omp ≥ 19.4) is rendered as one block per card with its two answers (the deck's or card's `yes`/`no` labels) and answered with a boolean per card name, skipped cards omitted. A `select` that is a tool approval carries `approval: true` (omp ≥ 19.5.1);
 - starts every process of a project with its secrets in the env and omp's secret obfuscation on;
 - hibernates idle agents (process exit, session kept) and resumes them with `--resume <sessionFile>`.

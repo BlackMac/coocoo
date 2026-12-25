@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { fleet } from '../lib/fleet.svelte';
   import { ago, modelName } from '../lib/format';
   import { href } from '../lib/router.svelte';
-  import { agentState, namedRole, STATE_LABEL } from '../lib/status';
+  import { agentState, STATE_LABEL } from '../lib/status';
   import { now } from '../lib/clock.svelte';
   import { ui } from '../lib/ui.svelte';
   import type { AgentSummary } from '../lib/protocol';
@@ -23,7 +24,7 @@
   <span class="st"><StatusDot state={st} size={7} agent={a} /></span>
   <span class="main">
     <span class="line">
-      <span class="name ellipsis" class:unread={a.unread}>{namedRole(a).name}</span>
+      <span class="name ellipsis" class:unread={a.unread} title={fleet.nameOf(a)}>{fleet.nameOf(a)}</span>
       <RoleChip agent={a} />
       {#if a.pendingRequests}<span class="badge">{a.pendingRequests}</span>{/if}
       {#if reports}<span class="reports" title="It reports back when it is done">reports back</span>{/if}

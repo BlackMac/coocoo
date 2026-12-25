@@ -11,6 +11,8 @@ use coocoo_proto::util::{preview, truncate};
 use coocoo_proto::{TimelineItem, ToolStatus, ToolWait, WaitKind, WaitTarget};
 use serde_json::Value;
 
+use crate::title::shorten;
+
 /// omp's tool that blocks until a background job, a service or a reply is there.
 pub(crate) const WAIT: &str = "wait";
 const COOCOO_WAIT: &str = "coocoo_wait";
@@ -309,7 +311,7 @@ pub(crate) fn brief(item: &TimelineItem) -> Option<ToolWait> {
             host: t.host.clone(),
             title: t.title.as_deref().map(|title| preview(title, SUMMARY_LABEL)),
             started_at: t.started_at,
-            ..WaitTarget::new(t.kind, truncate(&t.id, SUMMARY_LABEL), preview(&t.label, SUMMARY_LABEL))
+            ..WaitTarget::new(t.kind, truncate(&t.id, SUMMARY_LABEL), if t.kind == WaitKind::Agent { shorten(&t.label, SUMMARY_LABEL) } else { preview(&t.label, SUMMARY_LABEL) })
         })
         .collect();
     Some(ToolWait { reason: wait.reason.clone(), since: wait.since, targets })

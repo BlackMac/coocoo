@@ -1,6 +1,7 @@
 <script lang="ts">
   import { fleet } from '../lib/fleet.svelte';
-  import { fullName } from '../lib/status';
+  import type { AgentSummary } from '../lib/protocol';
+  import { fullName, unnamed } from '../lib/status';
   import { X } from '../lib/icons';
 
   // The agents a Forum post of the user is addressed to: they are woken with it.
@@ -13,12 +14,17 @@
       // The thread's project first, then the latest.
       .sort((a, b) => Number(b.projectId === projectId) - Number(a.projectId === projectId) || b.lastActivityAt - a.lastActivityAt),
   );
+
+  function label(a: AgentSummary): string {
+    const project = fleet.project(host, a.projectId)?.name;
+    return [fullName(a, project), unnamed(a, project) ? '' : project].filter(Boolean).join(' · ');
+  }
 </script>
 
 <div class="mentions">
   {#each mentions as id (id)}
     <span class="chip">
-      <span class="ellipsis">@ {fleet.agent(host, id)?.title ?? id}</span>
+      <span class="ellipsis">@ {fleet.agent(host, id) ? fleet.nameOf(fleet.agent(host, id)!) : id}</span>
       <button type="button" aria-label="Remove the mention" onclick={() => (mentions = mentions.filter((m) => m !== id))}><X size={11} /></button>
     </span>
   {/each}
@@ -33,7 +39,7 @@
       }}
     >
       <option value="">Mention an agent…</option>
-      {#each agents as a (a.id)}<option value={a.id}>{fullName(a)}{fleet.project(host, a.projectId) ? ` · ${fleet.project(host, a.projectId)?.name}` : ''}</option>{/each}
+      {#each agents as a (a.id)}<option value={a.id}>{label(a)}</option>{/each}
     </select>
   {/if}
   {#if mentions.length}<span class="hint">Mentioned agents start working on your post.</span>{/if}

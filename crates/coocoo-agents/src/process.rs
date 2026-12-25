@@ -28,6 +28,7 @@ use crate::mapper::{Effect, Mapper, Sink};
 use crate::transcript::{FoundImage, ImageScan};
 use crate::secret::Redactor;
 use crate::state::{Agent, Delivery, Life, PendingPrompt, Proc, State, Turn};
+use crate::title::TitleFrom;
 
 /// Session events the supervisor consumes; everything else (`agent_end` with the whole
 /// transcript, turn markers) stays inside omp.
@@ -446,11 +447,9 @@ impl Agents {
             Ok(url) => url,
             Err(message) => return Err(self.spawn_failed(agent, message).await),
         };
-        // Who else works here as of this start: a resumed agent gets the current list, so notices
-        // queued while it slept are covered.
-        let mut appendix = crate::tools::SYSTEM_APPENDIX.to_owned();
         let summary = agent.summary();
         let coordinator = summary.role == Some(AgentRole::Coordinator);
+        let mut appendix = crate::tools::system_appendix(!coordinator);
         let fleet = self.is_fleet_coordinator(&agent.id);
         let improver = self.improver_allowed(&agent.id);
         let knows_orders = coordinator && improver.is_none() && self.improver_orders();
@@ -466,6 +465,8 @@ impl Agents {
             }),
             fleet.then(|| crate::fleet::ROLE_APPENDIX.to_owned()),
             self.forum_on(summary.project_id.as_deref()).then(|| crate::forum::SYSTEM_APPENDIX.to_owned()),
+            // As of this start: a resumed agent gets the current list, so notices queued while it
+            // slept are covered.
             self.coworker_prompt(agent),
         ].into_iter().flatten() {
             appendix.push_str("\n\n");
@@ -567,6 +568,7 @@ impl Agents {
         let offer = crate::tools::Offer {
             done_action,
             manages,
+            titles: summary.role.is_none(),
             fleet: self.is_fleet_coordinator(&agent.id),
             improver: self.improver_allowed(&agent.id),
             forum: self.forum_on(summary.project_id.as_deref()),
@@ -1173,7 +1175,7 @@ impl Sink for LiveSink<'_> {
                     let changed = st.past_sessions.is_empty() && st.summary.title != title;
                     if changed {
                         st.summary.title = title;
-                        st.named = true;
+                        st.title_from = Some(TitleFrom::Given);
                     }
                     changed
                 }) {

@@ -106,7 +106,7 @@
           <span class="sep faint">·</span>
           {#if s.agentId}
             {#if live}
-              <a class="agent ellipsis" href={href({ name: 'agent', host, id: s.agentId })}>{live.title}</a>
+              <a class="agent ellipsis" href={href({ name: 'agent', host, id: s.agentId })}>{fleet.nameOf(live)}</a>
             {:else}
               <span class="faint ellipsis" title="The agent is deleted">{s.agentTitle ?? 'Deleted agent'}</span>
             {/if}
@@ -131,7 +131,7 @@
             {OUTCOME[last.outcome]} {agoLabel(last.at)}{last.manual ? ' (run now)' : ''}
             {#if last.outcome === 'started' && last.agentId}
               {#if lastAgent}
-                → <a class="agent" href={href({ name: 'agent', host, id: last.agentId })}>{lastAgent.title}</a>
+                → <a class="agent" href={href({ name: 'agent', host, id: last.agentId })}>{fleet.nameOf(lastAgent)}</a>
               {:else if last.agentTitle}
                 → {last.agentTitle}
               {/if}

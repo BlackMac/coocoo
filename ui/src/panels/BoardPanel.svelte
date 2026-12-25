@@ -529,7 +529,7 @@
   {@const live = fleet.agents[key(from, id)]}
   {#if live}
     {@const failed = live.status === 'error' || (live.status === 'hibernated' && !!live.error)}
-    <a class="agent" href={href({ name: 'agent', host: from, id: live.id })} title={failed && live.error ? `Open agent · stopped with an error: ${live.error}` : 'Open agent'}><StatusDot state={failed ? 'error' : agentState(live)} size={6} />{fullName(live)}</a>
+    <a class="agent" href={href({ name: 'agent', host: from, id: live.id })} title={failed && live.error ? `Open agent · stopped with an error: ${live.error}` : 'Open agent'}><StatusDot state={failed ? 'error' : agentState(live)} size={6} />{fullName(live, fleet.project(from, live.projectId)?.name)}</a>
   {:else if from !== host}
     <span class="agent gone" title="An agent on another host">{title}</span>
   {:else}

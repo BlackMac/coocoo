@@ -35,12 +35,11 @@ use tokio::sync::oneshot;
 use crate::Agents;
 use crate::cron::{self, Cron};
 use crate::state::{Agent, Life};
+use crate::title::TitleFrom;
 
 pub(crate) const DEFAULT_TIME: &str = "07:30";
 const DEFAULT_MAX_AGENTS: u32 = 3;
 const MAX_AGENTS_LIMIT: u32 = 10;
-/// Title of a new coordinator, until it has a name ([`crate::own_name`]). Never tells who is one: the role does.
-pub(crate) const TITLE: &str = "Coordinator";
 /// The coordinator's rules, relative to the project directory.
 pub(crate) const RULES_PATH: &str = ".coocoo/coordinator.md";
 const MAX_RULES: usize = 64 * 1024;
@@ -94,7 +93,7 @@ pub(crate) struct SetParams {
     /// Title of a new agent and the notice that opens its chat, instead of the usual ones; not a
     /// request parameter.
     #[serde(skip)]
-    pub opening: Option<(String, String)>,
+    pub opening: Option<(String, TitleFrom, String)>,
 }
 
 #[derive(Deserialize)]
@@ -401,14 +400,15 @@ impl Agents {
                     Box::pin(self.handle_method("agents.setThinking", json!({ "id": agent.id, "level": level }))).await?;
                 }
                 self.set_role(&agent, enabled).await;
+                self.name_after_project(&agent, &project);
                 Some(agent)
             }
             None if enabled => {
-                let (title, notice) = p.opening.unwrap_or_else(|| {
-                    (TITLE.to_owned(), "This is the project's coordinator: tell it what should happen, and it hands the work to other agents and tidies up after them.".to_owned())
+                let (title, title_from, notice) = p.opening.unwrap_or_else(|| {
+                    (crate::own_name::unnamed(&project.name), TitleFrom::Provisional, "This is the project's coordinator: tell it what should happen, and it hands the work to other agents and tidies up after them.".to_owned())
                 });
                 let summary =
-                    self.create_with_role(&p.project_id, &title, AgentRole::Coordinator, model, thinking, notice, auto).await?;
+                    self.create_with_role(&p.project_id, (title, title_from), AgentRole::Coordinator, model, thinking, notice, auto).await?;
                 Some(self.get(&summary.id)?)
             }
             None => None,

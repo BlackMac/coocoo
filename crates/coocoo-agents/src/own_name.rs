@@ -1,21 +1,31 @@
 //! A coordinator's name for itself (`coocoo_rename_self`): its agent's title, there is no second
 //! name. It picks one once; a name somebody gave it, the user above all, then stays until the
-//! user asks for another ([`State::named`]). The name is only shown: what an agent may do hangs
-//! on its role, never on what it is called.
+//! user asks for another ([`State::title_from`]). Until then it is called after its project
+//! ([`unnamed`]). The name is only shown: what an agent may do hangs on its role, never on what it
+//! is called.
 
 use std::sync::Arc;
 
-use coocoo_proto::{AgentRole, ApiError, ApiResult};
+use coocoo_proto::{AgentRole, ApiError, ApiResult, Project};
 
 use crate::Agents;
-use crate::coordinator::TITLE;
 use crate::state::{Agent, Life, State};
+use crate::title::TitleFrom;
+
+/// What versions up to 0.25 called every coordinator without a name.
+pub(crate) const TITLE_BEFORE: &str = "Coordinator";
 
 /// Longest name a coordinator gives itself, in characters.
 const MAX_NAME: usize = 40;
 /// Words that make a name pass for somebody else (the user, their admin, the Fleet Coordinator);
 /// for all but the Improver also its own ([`Agents::rename_self`]).
-const RESERVED: &[&str] = &["user", "nutzer", "benutzer", "human", "mensch", "you", "owner", "admin", "administrator", "system", "fleet", "flotte"];
+pub(crate) const RESERVED: &[&str] = &["user", "nutzer", "benutzer", "human", "mensch", "you", "owner", "admin", "administrator", "system", "fleet", "flotte"];
+
+/// Title of a coordinator without a name of its own: it follows the project's name. Never tells who
+/// is one: the role does.
+pub(crate) fn unnamed(project: &str) -> String {
+    format!("{project} coordinator")
+}
 
 /// A name a coordinator may give itself: one short line of Latin letters, digits and a few signs.
 /// Other scripts are left out because their look-alikes would get past the check for misleading
@@ -65,8 +75,10 @@ impl State {
     /// Whether this coordinator has a name already: one that was given (also if that is the title
     /// it was created with), or, from before Coocoo recorded that, any other title.
     fn has_name(&self) -> bool {
-        let first = if self.summary.improver { crate::improver::PROJECT_NAME } else { TITLE };
-        self.named || self.summary.title != first
+        match self.title_from {
+            Some(from) => from != TitleFrom::Provisional,
+            None => self.summary.title != if self.summary.improver { crate::improver::PROJECT_NAME } else { TITLE_BEFORE },
+        }
     }
 }
 
@@ -81,11 +93,51 @@ impl Agents {
         }
     }
 
+    /// Call the coordinator `agent` after `project` while it has no name of its own. The Improver
+    /// keeps its own title.
+    pub(crate) fn name_after_project(&self, agent: &Arc<Agent>, project: &Project) {
+        if self.is_improver_home(&project.id) {
+            return;
+        }
+        {
+            let mut st = agent.state.lock();
+            let title = unnamed(&project.name);
+            if st.summary.role != Some(AgentRole::Coordinator) || st.has_name() || st.summary.title == title {
+                return;
+            }
+            st.title_from = Some(TitleFrom::Provisional);
+            st.summary.title = title;
+        }
+        self.changed(agent);
+    }
+
+    /// At startup: the coordinators without a name, which earlier versions all called the same.
+    pub(crate) fn name_coordinators(self: &Arc<Self>) {
+        let me = self.clone();
+        self.handle().spawn(async move {
+            let list: Vec<_> = me.coordinators.lock().iter().map(|c| (c.project_id.clone(), c.agent_id.clone())).collect();
+            for (project_id, agent_id) in list {
+                if let (Ok(project), Ok(agent)) = (me.project(&project_id).await, me.get(&agent_id)) {
+                    me.name_after_project(&agent, &project);
+                }
+            }
+        });
+    }
+
+    /// The project was changed (`projects.update`): its coordinator, while it has no name of its
+    /// own, and the roles of the whole fleet say what it is called now.
+    pub fn project_changed(self: &Arc<Self>, project: &Project) -> ApiResult<()> {
+        if let Some(agent) = self.coordinator_agent(&project.id).and_then(|id| self.get(&id).ok()) {
+            self.name_after_project(&agent, project);
+        }
+        self.fleet_project_renamed(&project.id, &project.name)
+    }
+
     /// `agents.rename`: the user (or the Fleet Coordinator for them) names the agent.
     pub(crate) async fn rename(&self, agent: &Arc<Agent>, title: &str) {
         {
             let mut st = agent.state.lock();
-            st.named = true;
+            st.title_from = Some(TitleFrom::Given);
             let changed = std::mem::replace(&mut st.summary.title, title.to_owned()) != title;
             // Its conversation knows the old name: it is told in the turn it is in, else in front
             // of its next prompt. A new session reads the name in its instructions.
@@ -135,7 +187,7 @@ impl Agents {
                     return kept(" on your daily round: nobody is there who could ask for another one");
                 }
             }
-            (st.named, st.renamed) = (true, false);
+            (st.title_from, st.renamed) = (Some(TitleFrom::Own), false);
             std::mem::replace(&mut st.summary.title, name.clone())
         };
         self.changed(&agent);
@@ -174,7 +226,7 @@ mod tests {
     fn setup() -> (Arc<Agents>, Arc<Agent>, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("coocoo-own-name-{}", new_id()));
         let agents = start(&root);
-        let c = add(&agents, "c", TITLE, Some(AgentRole::Coordinator));
+        let c = add(&agents, "c", TITLE_BEFORE, Some(AgentRole::Coordinator));
         (agents, c, root)
     }
 
@@ -198,7 +250,7 @@ mod tests {
         let (agents, c, root) = setup();
         assert!(agents.name_prompt(&c).contains("no name of your own"));
         assert!(agents.rename_self("c", "Coocoo", true).is_err());
-        assert_eq!(c.summary().title, TITLE);
+        assert_eq!(c.summary().title, TITLE_BEFORE);
         agents.rename_self("c", " Ada ", false).unwrap();
         assert_eq!(c.summary().title, "Ada");
         assert!(agents.name_prompt(&c).contains("Your name is “Ada”"));
@@ -210,7 +262,7 @@ mod tests {
         agents.rename_self("c", "Bob", true).unwrap();
         assert_eq!(c.summary().title, "Bob");
         // A second one looks for a name of its own.
-        add(&agents, "d", TITLE, Some(AgentRole::Coordinator));
+        add(&agents, "d", TITLE_BEFORE, Some(AgentRole::Coordinator));
         assert!(agents.rename_self("d", "bob", false).unwrap_err().message.contains("another coordinator"));
         agents.rename_self("d", "Cleo", false).unwrap();
         let _ = std::fs::remove_dir_all(root);
@@ -220,19 +272,19 @@ mod tests {
     async fn an_agent_without_the_role_cannot_name_itself() {
         let (agents, c, root) = setup();
         // Its title does not make it one.
-        let w = add(&agents, "w", TITLE, None);
+        let w = add(&agents, "w", TITLE_BEFORE, None);
         assert!(agents.rename_self("w", "Ada", true).is_err());
-        assert_eq!(w.summary().title, TITLE);
+        assert_eq!(w.summary().title, TITLE_BEFORE);
         agents.coordinators.lock()[0].enabled = false;
         assert!(agents.rename_self("c", "Ada", true).is_err(), "switched off");
-        assert_eq!(c.summary().title, TITLE);
+        assert_eq!(c.summary().title, TITLE_BEFORE);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
     async fn a_name_the_user_gave_stays_also_after_a_restart() {
         // Also when the user went back to the title it was created with.
-        for given in ["Grace", TITLE] {
+        for given in ["Grace", TITLE_BEFORE] {
             let (agents, c, root) = setup();
             agents.handle_method("agents.rename", json!({ "id": "c", "title": given })).await.unwrap();
             assert!(agents.rename_self("c", "Ada", false).is_err() && c.summary().title == given);
@@ -282,16 +334,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    fn project(id: &str, name: &str) -> Project {
+        serde_json::from_value(json!({ "id": id, "hostId": "h", "name": name, "path": "/p", "addedAt": 0 })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn without_a_name_it_is_called_after_its_project() {
+        let (agents, c, root) = setup();
+        agents.project_changed(&project("c", "Webshop")).unwrap();
+        assert_eq!(c.summary().title, "Webshop coordinator");
+        agents.project_changed(&project("c", "Volt")).unwrap();
+        assert_eq!(c.summary().title, "Volt coordinator");
+        assert!(agents.name_prompt(&c).contains("no name of your own"));
+        // Also after a restart it may still pick one, which the project's name does not touch.
+        crate::write_meta(&c);
+        let agents = start(&root);
+        agents.project_changed(&project("c", "Watt")).unwrap();
+        let c = agents.get("c").unwrap();
+        assert_eq!(c.summary().title, "Watt coordinator");
+        agents.rename_self("c", "Ada", false).unwrap();
+        agents.project_changed(&project("c", "Ohm")).unwrap();
+        assert_eq!(c.summary().title, "Ada");
+        // A worker of that title is none, and one of an earlier version that was named 0.25's way has a name.
+        let w = add(&agents, "w", TITLE_BEFORE, None);
+        agents.name_after_project(&w, &project("w", "Shop"));
+        assert_eq!(w.summary().title, TITLE_BEFORE);
+        crate::write_meta(&c);
+        let file = c.dir.join("meta.json");
+        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("titleFrom");
+        (old["named"], old["summary"]["title"]) = (json!(true), json!(TITLE_BEFORE));
+        std::fs::write(&file, old.to_string()).unwrap();
+        let agents = start(&root);
+        agents.project_changed(&project("c", "Ohm")).unwrap();
+        assert_eq!(agents.get("c").unwrap().summary().title, TITLE_BEFORE);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn records_from_before_names_still_load() {
-        for (title, named) in [("Grace", true), (TITLE, false)] {
+        for (title, named) in [("Grace", true), (TITLE_BEFORE, false)] {
             let (agents, c, root) = setup();
             c.state.lock().summary.title = title.to_owned();
             crate::write_meta(&c);
             drop(agents);
             let file = c.dir.join("meta.json");
             let old: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-            assert!(old.get("named").is_none(), "as an older daemon wrote it");
+            assert!(old.get("named").is_none() && old.get("titleFrom").is_none(), "as an older daemon wrote it");
             let agents = start(&root);
             assert_eq!(agents.get("c").unwrap().state.lock().has_name(), named);
             assert_eq!(agents.rename_self("c", "Ada", false).is_ok(), !named);

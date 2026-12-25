@@ -38,10 +38,10 @@ export function deleteAgent(a: AgentSummary, removeWorktree: boolean, deleteBran
     kind: 'confirm',
     title: deleteBranch ? 'Clean up worktree' : 'Delete agent',
     message: deleteBranch
-      ? `Delete “${a.title}”, its session, the worktree ${a.worktree?.path} and the branch ${a.worktree?.branch}? Everything on it is merged.`
+      ? `Delete “${fleet.nameOf(a)}”, its session, the worktree ${a.worktree?.path} and the branch ${a.worktree?.branch}? Everything on it is merged.`
       : removeWorktree
-        ? `Delete “${a.title}”, its session and the worktree ${a.worktree?.path}? Uncommitted work in the worktree is lost.`
-        : `Delete “${a.title}” and its session? The working directory is kept.`,
+        ? `Delete “${fleet.nameOf(a)}”, its session and the worktree ${a.worktree?.path}? Uncommitted work in the worktree is lost.`
+        : `Delete “${fleet.nameOf(a)}” and its session? The working directory is kept.`,
     action: 'Delete',
     danger: true,
     run: async () => {

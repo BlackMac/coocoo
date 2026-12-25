@@ -868,6 +868,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "unicode-segmentation",
 ]
 
 [[package]]

@@ -375,7 +375,7 @@
           <option value="">New agent for each run</option>
           {#if agents.length || missingTarget}
             <optgroup label="Prompt an existing agent">
-              {#each agents as a (a.id)}<option value={a.id}>{fullName(a)}</option>{/each}
+              {#each agents as a (a.id)}<option value={a.id}>{fullName(a, fleet.project(hostId, a.projectId)?.name)}</option>{/each}
               {#if missingTarget}<option value={missingTarget.agentId}>{fleet.agent(hostId, missingTarget.agentId!)?.title ?? missingTarget.agentTitle ?? 'Deleted agent'} (archived or deleted)</option>{/if}
             </optgroup>
           {/if}

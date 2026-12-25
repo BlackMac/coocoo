@@ -43,7 +43,7 @@
       {@const f = facts(t)}
       {#if named || f.length}
         <div class="t">
-          {#if named}<span class="label ellipsis" class:mono={t.kind === 'command' && !t.title} title={t.command ?? t.label}>{KIND[t.kind] ?? ''}{targetLabel(t, (x) => fleet.awaited(host, x))}</span>{/if}
+          {#if named}<span class="label ellipsis" class:mono={t.kind === 'command' && !t.title} title={t.command ?? t.label}>{KIND[t.kind] ?? ''}{targetLabel(t, (x) => fleet.awaitedName(host, x))}</span>{/if}
           <span class="facts num">
             {f.join(' · ')}{#if t.kind === 'agent' && fleet.awaited(host, t)}{f.length ? ' · ' : ''}<a href={href({ name: 'agent', host: t.host ?? host ?? '', id: t.id })}>open</a>{/if}
           </span>

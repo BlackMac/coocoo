@@ -6,7 +6,7 @@
   import { ago, dateTime, until } from '../lib/format';
   import { now } from '../lib/clock.svelte';
   import { renderMarkdown } from '../lib/markdown';
-  import { namedRole } from '../lib/status';
+  import { unnamed } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import type { ForumPost, ForumThread } from '../lib/protocol';
   import { ArrowLeft, Check, Trash2 } from '../lib/icons';
@@ -109,13 +109,14 @@
 </script>
 
 {#snippet post(p: ForumPost)}
+  {@const by = (p.author.agentId && fleet.agent(host, p.author.agentId)) || p.author}
   <article>
     <div class="by">
       <ForumAuthor {host} post={p} />
-      {#if p.author.role && namedRole({ title: (p.author.agentId && fleet.agent(host, p.author.agentId)?.title) || p.author.title, role: p.author.role }).role}<span class="chip">coordinator</span>{/if}
-      {#if p.author.projectName && p.author.projectId !== thread?.projectId}<span class="faint">{p.author.projectName}</span>{/if}
+      {#if p.author.role}<span class="chip">coordinator</span>{/if}
+      {#if p.author.projectName && p.author.projectId !== thread?.projectId && !unnamed({ title: by.title, role: p.author.role }, p.author.projectName)}<span class="faint">{p.author.projectName}</span>{/if}
       <span class="faint" title={new Date(p.at).toLocaleString()}>{ago(p.at, now.value) === 'now' ? 'just now' : `${ago(p.at, now.value)} ago`}</span>
-      {#each p.mentions ?? [] as m (m.id)}<span class="chip" title="Mentioned">@ {fleet.agent(host, m.id)?.title ?? m.title}</span>{/each}
+      {#each p.mentions ?? [] as m (m.id)}<span class="chip" title="Mentioned">@ {fleet.agent(host, m.id) ? fleet.nameOf(fleet.agent(host, m.id)!) : m.title}</span>{/each}
     </div>
     <div class="md">{@html renderMarkdown(p.text, `forum:${p.id}`)}</div>
     {#if p.evidence}

@@ -2,7 +2,7 @@
   import type { Component } from 'svelte';
   import { fleet } from '../lib/fleet.svelte';
   import { router } from '../lib/router.svelte';
-  import { agentState, namedRole, type AgentState } from '../lib/status';
+  import { agentState, namedRole, unnamed, type AgentState } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import { actionDisabled, actionIcon, actionRun, actionsFor, type ActionContext, showRun, startAction } from '../lib/actions';
@@ -46,7 +46,7 @@
     const project = agent ? fleet.project(agent.hostId, agent.projectId) : route.name === 'project' ? fleet.project(route.host, route.id) : undefined;
     const contexts: ActionContext[] = project ? (agent ? [{ project, agent }, { project }] : [{ project }]) : [];
     for (const ctx of contexts) {
-      const where = ctx.agent ? [ctx.agent.title, worktreeOf(ctx.project, ctx.agent.cwd)?.branch].filter(Boolean).join(' · ') : `${ctx.project.name} · project`;
+      const where = ctx.agent ? [fleet.nameOf(ctx.agent), worktreeOf(ctx.project, ctx.agent.cwd)?.branch].filter(Boolean).join(' · ') : `${ctx.project.name} · project`;
       for (const a of actionsFor(ctx)) {
         if (actionDisabled(a, ctx)) continue;
         const r = actionRun(ctx, a);
@@ -66,8 +66,8 @@
       out.push({
         id: `ag:${a.hostId}:${a.id}`,
         group: 'Agents',
-        label: namedRole(a).name,
-        hint: [namedRole(a).role, p?.name, fleet.host(a.hostId)?.name].filter(Boolean).join(' · '),
+        label: fleet.nameOf(a),
+        hint: [namedRole(a, p?.name).role, unnamed(a, p?.name) ? '' : p?.name, fleet.host(a.hostId)?.name].filter(Boolean).join(' · '),
         state: agentState(a),
         icon: Bot,
         run: () => router.go({ name: 'agent', host: a.hostId, id: a.id }),

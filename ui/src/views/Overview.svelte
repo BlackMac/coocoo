@@ -5,7 +5,7 @@
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
   import { href, router } from '../lib/router.svelte';
-  import { agentState, GROUPS, namedRole } from '../lib/status';
+  import { agentState, GROUPS } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import { parseError } from '../lib/providerError';
@@ -113,7 +113,7 @@
                 <span class="qicon">
                   {#if item.kind === 'request'}<span class="pulse"></span>{:else if item.kind === 'error'}<CircleAlert size={14} />{:else}<CircleCheck size={14} />{/if}
                 </span>
-                <a class="qtitle ellipsis" href={href({ name: 'agent', host: item.agent.hostId, id: item.agent.id })} tabindex="-1">{namedRole(item.agent).name}</a>
+                <a class="qtitle ellipsis" href={href({ name: 'agent', host: item.agent.hostId, id: item.agent.id })} tabindex="-1" title={fleet.nameOf(item.agent)}>{fleet.nameOf(item.agent)}</a>
                 <RoleChip agent={item.agent} />
                 <span class="chip"><HostDot online={host?.online ?? false} size={5} />{host?.name}</span>
                 {#if item.kind === 'review' && item.agent.diff}

@@ -2,7 +2,7 @@
   import { fleet } from '../lib/fleet.svelte';
   import { ago, cost, modelName } from '../lib/format';
   import { href } from '../lib/router.svelte';
-  import { agentState, namedRole } from '../lib/status';
+  import { agentState, unnamed } from '../lib/status';
   import { now } from '../lib/clock.svelte';
   import type { AgentSummary } from '../lib/protocol';
   import { GitBranch, Network, Users } from '../lib/icons';
@@ -45,7 +45,7 @@
   <span class="c-main">
     <span class="title" class:unread={a.unread}>
       {#if coordinator}<StatusDot state={st} size={7} agent={a} />{/if}
-      <span class="ellipsis">{namedRole(a).name}</span>
+      <span class="ellipsis" title={fleet.nameOf(a)}>{fleet.nameOf(a)}</span>
       <RoleChip agent={a} />
       {#if a.pendingRequests}<span class="badge">{a.pendingRequests}</span>{/if}
     </span>
@@ -62,7 +62,8 @@
           <PersonaAvatar {project} size={14} /><span class="ellipsis">{project.persona.name}</span>
         </span>
       {:else}
-        <span class="ellipsis proj">{project?.name ?? a.cwd.split('/').pop()}</span>
+        <!-- A coordinator without a name of its own is called after the project already. -->
+        {#if !unnamed(a, project?.name)}<span class="ellipsis proj">{project?.name ?? a.cwd.split('/').pop()}</span>{/if}
       {/if}
     {/if}
     <span class="chip host"><HostDot online={host?.online ?? false} size={5} />{host?.name ?? a.hostId}</span>

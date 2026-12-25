@@ -16,6 +16,7 @@ use omp_rpc::{Client, ImageContent, PromptStatus};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::title::TitleFrom;
 use crate::relay::RelayAgain;
 use crate::report::{Awaited, Report, Trail};
 use crate::timeline::Timeline;
@@ -190,7 +191,11 @@ pub(crate) struct Meta {
     pub mentions: Vec<String>,
     #[serde(default)]
     pub forum_seen: i64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Absent in files of versions up to 0.25.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_from: Option<TitleFrom>,
+    /// What 0.25 wrote instead of `title_from` when the title was given on purpose (read only).
+    #[serde(default, skip_serializing)]
     pub named: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renamed: bool,
@@ -233,9 +238,8 @@ pub(crate) struct State {
     pub mentions: Vec<String>,
     /// Up to when its current session knows what is new in the Forum.
     pub forum_seen: i64,
-    /// Its title was given on purpose (by the user, or by a coordinator to itself, see
-    /// [`crate::own_name`]).
-    pub named: bool,
+    /// Where its title comes from ([`crate::title`]); `None`: not known, from an earlier version.
+    pub title_from: Option<TitleFrom>,
     /// It was renamed since its last prompt: the next one says so.
     pub renamed: bool,
     /// Its process was told that the Improver may give it orders ([`crate::improver`]).
@@ -305,7 +309,7 @@ impl State {
             notices: Vec::new(),
             mentions: Vec::new(),
             forum_seen: 0,
-            named: false,
+            title_from: None,
             renamed: false,
             knows_orders: false,
             requests: Vec::new(),
@@ -367,7 +371,7 @@ impl State {
         state.relay_again = meta.relay_again;
         state.mentions = meta.mentions;
         state.forum_seen = meta.forum_seen;
-        state.named = meta.named;
+        state.title_from = meta.title_from.or(meta.named.then_some(TitleFrom::Given));
         state.renamed = meta.renamed;
         if state.summary.context_tokens.is_none()
             && let (Some(percent), Some(window)) = (state.summary.context_percent, state.context_window)
@@ -401,7 +405,8 @@ impl State {
             relay_again: self.relay_again.clone(),
             mentions: self.mentions.clone(),
             forum_seen: self.forum_seen,
-            named: self.named,
+            title_from: self.title_from,
+            named: false,
             renamed: self.renamed,
         }
     }
@@ -789,6 +794,7 @@ pub(crate) mod tests {
             relay_again: Vec::new(),
             mentions: Vec::new(),
             forum_seen: 0,
+            title_from: None,
             named: false,
             renamed: false,
         }

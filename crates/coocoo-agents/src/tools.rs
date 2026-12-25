@@ -298,10 +298,16 @@ impl ToolEnv {
             .filter(|a| archived || a["status"] != "stopped")
             .map(|a| {
                 let last_activity = a["lastActivityAt"].as_i64().and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()).map(|t| t.to_string());
+                // A host of an earlier version calls all its coordinators the same.
+                let project = || projects.as_array()?.iter().find(|p| p["id"] == a["projectId"])?["name"].as_str();
+                let title = match project().filter(|_| host.is_some() && a["role"] == "coordinator" && a["title"] == crate::own_name::TITLE_BEFORE) {
+                    Some(project) => json!(crate::own_name::unnamed(project)),
+                    None => a["title"].clone(),
+                };
                 let mut entry = json!({
                     "id": a["id"],
                     "host": a["hostId"],
-                    "title": a["title"],
+                    "title": title,
                     "status": a["status"],
                     "projectId": a.get("projectId"),
                     "cwd": a["cwd"],
@@ -1057,8 +1063,16 @@ impl ToolEnv {
         let hint = agents.forum_hint(&agent, &text);
         agent.state.lock().summary.task = Some(TaskSummary { text, since });
         agents.changed(&agent);
-        let shown = "Shown at the top of the chat.";
-        Ok(HostToolOutput::Text(hint.map_or_else(|| shown.to_owned(), |hint| format!("{shown}\n\n{hint}"))))
+        let mut shown = "Shown at the top of the chat.".to_owned();
+        if let Some(title) = str_arg(&args, "title") {
+            shown.push(' ');
+            shown.push_str(&agents.title_self(&agent, &title));
+        }
+        if let Some(hint) = hint {
+            shown.push_str("\n\n");
+            shown.push_str(&hint);
+        }
+        Ok(HostToolOutput::Text(shown))
     }
 
     // ─── Forum (this host) ────────────────────────────────────────────────────────────────
@@ -1155,6 +1169,11 @@ impl ToolEnv {
         }
         let board = self.call(None, "boards.get", json!({ "projectId": self.project_id()? }))?;
         let agents = self.agents.upgrade();
+        // As it is called now, else as the card recorded it.
+        let title = |id: &str, then: Option<&Value>| {
+            let now = agents.as_ref().and_then(|agents| agents.summary(id)).map(|s| json!(s.title));
+            now.or_else(|| then.cloned()).unwrap_or_else(|| json!(id))
+        };
         let mut columns = Map::new();
         for column in COLUMNS {
             let cards: Vec<Value> = board["cards"]
@@ -1168,10 +1187,10 @@ impl ToolEnv {
                         card["topic"] = topic.clone();
                     }
                     if let Some(agent) = c.get("agentId").and_then(Value::as_str) {
-                        card["agent"] = if agent == self.agent_id { json!("you") } else { c.get("agentTitle").cloned().unwrap_or(json!(agent)) };
+                        card["agent"] = if agent == self.agent_id { json!("you") } else { title(agent, c.get("agentTitle")) };
                     }
                     if let Some(by) = c.pointer("/addedBy/id").and_then(Value::as_str) {
-                        card["addedBy"] = if by == self.agent_id { json!("you") } else { c.pointer("/addedBy/title").cloned().unwrap_or(json!(by)) };
+                        card["addedBy"] = if by == self.agent_id { json!("you") } else { title(by, c.pointer("/addedBy/title")) };
                     }
                     if let Some(change) = c.get("lastChange") {
                         card["lastChange"] = json!(format!("{} by {}", change["what"].as_str().unwrap_or("?"), change["by"]["title"].as_str().unwrap_or("?")));
@@ -1931,11 +1950,13 @@ pub(crate) struct Offer {
     pub improver: Option<ImproverMode>,
     /// Its project uses the Forum.
     pub forum: bool,
+    /// It may give itself a title ([`crate::title`]); a coordinator picks a name instead.
+    pub titles: bool,
 }
 
 /// The orchestration tools for agent `agent_id`. Every tool checks the role again when it is called.
 pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc<dyn Orchestrator>, offer: Offer) -> Vec<HostTool> {
-    let Offer { done_action, manages, fleet, improver, forum } = offer;
+    let Offer { done_action, manages, fleet, improver, forum, titles } = offer;
     let env = Arc::new(ToolEnv {
         agents: Arc::downgrade(agents),
         orchestrator,
@@ -1944,6 +1965,15 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
         agent_id: agent_id.to_owned(),
         manages,
     });
+    let mut task_summary = json!({
+        "type": "object",
+        "properties": { "summary": { "type": "string", "description": "One or two sentences, at most about 250 characters." } },
+        "required": ["summary"],
+        "additionalProperties": false
+    });
+    if titles {
+        task_summary["properties"]["title"] = json!({ "type": "string", "description": TITLE_PROP });
+    }
     // An agent that manages others hands work out and ends its turn; the report comes by itself.
     let reports = manages != Manages::Nothing;
     let spawn_doc = if reports {
@@ -2044,7 +2074,7 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
                     "host": { "type": "string", "description": HOST_PROP },
                     "projectId": { "type": "string", "description": "Project id from coocoo_projects." },
                     "cwd": { "type": "string", "description": "Absolute working directory on the target host (alternative to projectId)." },
-                    "title": { "type": "string", "description": "Short title shown in the UI." },
+                    "title": { "type": "string", "description": "Short title shown in the UI; without one the agent picks its own." },
                     "worktree": { "type": "boolean", "description": "Run in a fresh git worktree on its own branch (requires a project)." },
                     "model": { "type": "string", "description": "provider/modelId; default is the host's default model." },
                     "thinking": { "type": "string", "description": "Thinking level (off, minimal, low, medium, high, xhigh); default is the host's." }
@@ -2106,12 +2136,7 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
             "coocoo_task_summary",
             "Task summary",
             TASK_SUMMARY_DOC,
-            json!({
-                "type": "object",
-                "properties": { "summary": { "type": "string", "description": "One or two sentences, at most about 250 characters." } },
-                "required": ["summary"],
-                "additionalProperties": false
-            }),
+            task_summary,
             |env, args, _| env.task_summary(args),
         ),
         tool(
@@ -2738,17 +2763,23 @@ Without a column the card goes to the bottom of todo: use that only for work the
 }
 
 /// Appended to every agent's system prompt: the tool description alone does not get the summary
-/// written before the work starts.
-pub(crate) const SYSTEM_APPENDIX: &str = "You run inside Coocoo, which shows this session to the user as a chat. \
-Whenever you start on a new task (a new request from the user or a Kanban card), call `coocoo_task_summary` first with one or two sentences describing it; Coocoo pins them at the top of the chat. \
+/// written before the work starts, nor a title given. `titles`: [`Offer::titles`].
+pub(crate) fn system_appendix(titles: bool) -> String {
+    let title = if titles { " (in the first call of a chat also a `title` for yourself)" } else { "" };
+    format!("You run inside Coocoo, which shows this session to the user as a chat. \
+Whenever you start on a new task (a new request from the user or a Kanban card), call `coocoo_task_summary` first with one or two sentences describing it{title}; Coocoo pins them at the top of the chat. \
 The `reason` of `wait` and `coocoo_wait` is what the user sees while you wait: name the result and its purpose in the user's language (\"test run, then the merge\"), not a command or an id. Do not call `wait` when only services that run until stopped are left. \
 When you need a secret (API key, token, password, private key), never ask for it in the chat or with `ask`: call `coocoo_secret_request`, which hands it to you as an env var without showing you the value. \
 Never print, echo, log or re-encode (base64, hex, substrings) a secret's value, also not from env vars or .env files. \
-A later task in this chat may start in a fresh session that does not see this conversation: when you learn something about the project that later work needs (how to build, test and deploy it, conventions, what the user prefers), add it in a few words to `AGENTS.md` in the project root, which every session reads, and keep that file short.";
+A later task in this chat may start in a fresh session that does not see this conversation: when you learn something about the project that later work needs (how to build, test and deploy it, conventions, what the user prefers), add it in a few words to `AGENTS.md` in the project root, which every session reads, and keep that file short.")
+}
 
 const SECRET_REQUEST_DOC: &str = "Ask the user for a secret (API key, token, password, private key) without seeing it: the user types it into a Coocoo dialog, and Coocoo stores it for your project and gives it to every agent of the project as the env var $NAME (optionally also written into a file in your directory, kept out of git). \
 You never get the value: omp shows a placeholder wherever it appears in output, and commands you write with that placeholder or $NAME run with the real value. Never ask for secrets in the chat or with `ask`, and never print, echo or re-encode (base64, hex, substrings) the value. \
 If the project has the secret already, it returns at once. After the user saved a new one, end your turn as the result says: Coocoo restarts your session so it has the variable, then tells you to continue.";
+
+/// In every agent's context, so short. The limit is [`crate::title::MAX_OWN`].
+const TITLE_PROP: &str = "In your first call in a chat: your title in lists, in the language the user writes to you, at most 60 characters. Name the task (not the project) for somebody who does not know the chat. Counts once, and only if nobody titled you.";
 
 const TASK_SUMMARY_DOC: &str = "Set the short summary of your current task that Coocoo pins at the top of your chat, so the user sees at a glance what you are working on, even far down a long transcript. \
 Call it whenever you start on a new task (a new request from the user or a Kanban card), before the actual work, and again only when the task itself changes substantially; not for progress, the plan shows that. \

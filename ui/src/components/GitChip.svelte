@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { key } from '../lib/fleet.svelte';
+  import { fleet, key } from '../lib/fleet.svelte';
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
   import { ui } from '../lib/ui.svelte';
@@ -402,7 +402,7 @@
           <dt>Shared with</dt>
           <dd class="shared">
             {#each g.shared as x (x.id)}
-              <span><StatusDot state={agentState(x)} size={6} /><span class="ellipsis">{x.title}</span>{#if x.id === a.id}<span class="faint">(this)</span>{/if}</span>
+              <span><StatusDot state={agentState(x)} size={6} /><span class="ellipsis">{fleet.nameOf(x)}</span>{#if x.id === a.id}<span class="faint">(this)</span>{/if}</span>
             {/each}
           </dd>
         {/if}

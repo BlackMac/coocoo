@@ -22,6 +22,7 @@ use crate::process::{OmpStamp, call, client_error};
 use crate::relay::{By, End};
 use crate::state::{Agent, ContextMode, Delivery, Life, PendingPrompt, State};
 use crate::timeline;
+use crate::title::{self, TitleFrom};
 use crate::{Agents, branch, transcript, usage, write_meta};
 
 /// `agents.models` cache lifetime.
@@ -37,7 +38,6 @@ pub(crate) struct CachedModels {
 /// [`PromptParams::trigger`] of the message that a restart is over.
 const RESTART: &str = "restart";
 
-const TITLE_CHARS: usize = 60;
 const DEFAULT_PAGE: usize = 200;
 const MAX_PAGE: usize = 2000;
 
@@ -106,6 +106,9 @@ struct CreateParams {
     project_id: Option<String>,
     cwd: Option<String>,
     title: Option<String>,
+    /// Default: given, or provisional without a `title`; not a request parameter.
+    #[serde(skip)]
+    title_from: Option<TitleFrom>,
     prompt: Option<String>,
     /// Attached to the first prompt; without `prompt` they are sent alone.
     #[serde(default)]
@@ -250,20 +253,6 @@ struct NameParams {
     id: String,
     /// `TimelineImage.name` (`agents.image`), or the attached file's name (`agents.attachmentPath`).
     name: String,
-}
-
-/// Default title: first non-empty prompt line, at most [`TITLE_CHARS`] characters.
-fn default_title(prompt: Option<&str>, id: &str) -> String {
-    let line = prompt.and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()));
-    match line {
-        Some(line) if line.chars().count() > TITLE_CHARS => {
-            let mut title: String = line.chars().take(TITLE_CHARS - 1).collect();
-            title.push('…');
-            title
-        }
-        Some(line) => line.to_owned(),
-        None => format!("Agent {}", &id[..id.len().min(6)]),
-    }
 }
 
 fn image_content(image: ImageInput) -> ImageContent {
@@ -427,7 +416,8 @@ impl Agents {
         self.create(CreateParams {
             project_id: Some(project_id.to_owned()),
             cwd: None,
-            title: Some(title.chars().take(TITLE_CHARS).collect()),
+            title: Some(title.to_owned()),
+            title_from: None,
             prompt: Some(prompt),
             worktree: start.worktree.then_some(WorktreeParam::Enabled(true)),
             model: start.model,
@@ -449,7 +439,7 @@ impl Agents {
     pub(crate) async fn create_with_role(
         self: &Arc<Self>,
         project_id: &str,
-        title: &str,
+        (title, title_from): (String, TitleFrom),
         role: AgentRole,
         model: Option<String>,
         thinking: Option<String>,
@@ -459,7 +449,8 @@ impl Agents {
         self.create(CreateParams {
             project_id: Some(project_id.to_owned()),
             cwd: None,
-            title: Some(title.to_owned()),
+            title: Some(title),
+            title_from: Some(title_from),
             prompt: None,
             worktree: None,
             model,
@@ -508,8 +499,9 @@ impl Agents {
         self.improver_may_start(project_id.as_deref())?;
         let id = new_id();
         let prompt = p.prompt.filter(|s| !s.trim().is_empty());
-        let given_title = p.title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
-        let title = given_title.clone().unwrap_or_else(|| default_title(prompt.as_deref(), &id));
+        let given_title = p.title.map(|t| title::shorten(&t, title::MAX_GIVEN)).filter(|t| !t.is_empty());
+        let title_from = p.title_from.unwrap_or(if given_title.is_some() { TitleFrom::Given } else { TitleFrom::Provisional });
+        let title = given_title.clone().unwrap_or_else(|| title::provisional(prompt.as_deref(), &id));
         let worktree = match p.worktree {
             None | Some(WorktreeParam::Enabled(false)) => None,
             Some(WorktreeParam::Enabled(true)) => Some((None, None)),
@@ -582,6 +574,7 @@ impl Agents {
             wait: None,
         };
         let mut state = State::new(summary, if p.dormant { Life::Hibernated } else { Life::Starting });
+        state.title_from = Some(title_from);
         if prompt.is_some() || !p.images.is_empty() {
             let images = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
             state.pending.push(PendingPrompt { message: prompt.unwrap_or_default(), images, delivery: Delivery::FollowUp });
@@ -697,6 +690,7 @@ impl Agents {
                 if st.life == Life::Stopped {
                     return Err(ApiError::conflict("the agent is archived"));
                 }
+                st.title_from_first(&p.message);
                 let had_session = st.summary.session_file.is_some();
                 let fresh = st.fresh_start(context, slash, now_ms())?;
                 if !matches!(p.trigger, Some("report" | RESTART)) {
@@ -1182,16 +1176,6 @@ impl Agents {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn titles() {
-        assert_eq!(default_title(Some("\n  Fix the login bug\nmore"), "abcdef123456"), "Fix the login bug");
-        assert_eq!(default_title(None, "abcdef123456"), "Agent abcdef");
-        let long = "x".repeat(100);
-        let title = default_title(Some(&long), "abcdef123456");
-        assert_eq!(title.chars().count(), TITLE_CHARS);
-        assert!(title.ends_with('…'));
-    }
 
     #[test]
     fn image_names_cannot_leave_the_image_directory() {

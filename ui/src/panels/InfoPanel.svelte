@@ -82,12 +82,12 @@
     <div class="rel">
       {#if parent}
         <a class="ra" href={href({ name: 'agent', host: a.hostId, id: parent.id })}>
-          <span class="faint">Parent</span><StatusDot state={agentState(parent)} size={7} agent={parent} /><span class="ellipsis">{parent.title}</span>
+          <span class="faint">Parent</span><StatusDot state={agentState(parent)} size={7} agent={parent} /><span class="ellipsis">{fleet.nameOf(parent)}</span>
         </a>
       {/if}
       {#each children as c (c.id)}
         <a class="ra" href={href({ name: 'agent', host: a.hostId, id: c.id })}>
-          <span class="faint">Child</span><StatusDot state={agentState(c)} size={7} agent={c} /><span class="ellipsis">{c.title}</span>
+          <span class="faint">Child</span><StatusDot state={agentState(c)} size={7} agent={c} /><span class="ellipsis">{fleet.nameOf(c)}</span>
         </a>
       {/each}
     </div>

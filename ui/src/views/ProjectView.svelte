@@ -245,7 +245,7 @@
                   {/if}
                   {#if w.upstreamGone}<span class="faint" title="{w.upstream} was deleted on the remote">remote deleted</span>{/if}
                   <span class="grow"></span>
-                  {#if user}<a class="agent-link ellipsis" href={href({ name: 'agent', host, id: user.id })}>{user.title}</a>{/if}
+                  {#if user}<a class="agent-link ellipsis" href={href({ name: 'agent', host, id: user.id })}>{fleet.nameOf(user)}</a>{/if}
                   {#if !w.isMain}
                     <button class="btn ghost icon sm" title="Remove worktree" aria-label="Remove worktree" onclick={() => removeWorktree(w.path, w.branch)}><Trash2 size={13} /></button>
                   {/if}

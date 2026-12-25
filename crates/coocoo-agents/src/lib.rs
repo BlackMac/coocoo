@@ -40,6 +40,7 @@ mod secret;
 mod slash;
 mod state;
 mod timeline;
+mod title;
 mod tools;
 mod transcript;
 mod usage;
@@ -265,6 +266,7 @@ impl Agents {
         if let Ok(handle) = Handle::try_current() {
             let _ = self.runtime.set(handle);
             self.start_board_poller();
+            self.name_coordinators();
             self.start_scheduler();
             self.start_fleet();
             self.start_improver();

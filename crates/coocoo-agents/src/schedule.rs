@@ -96,11 +96,11 @@ fn non_empty(s: &impl AsRef<str>) -> bool {
 }
 
 fn clean_name(name: &str) -> ApiResult<String> {
-    let name = name.trim();
+    let name = crate::title::shorten(name, MAX_NAME);
     if name.is_empty() {
         return Err(ApiError::invalid("`name` must not be empty"));
     }
-    Ok(name.chars().take(MAX_NAME).collect())
+    Ok(name)
 }
 
 fn clean_prompt(prompt: &str) -> ApiResult<String> {

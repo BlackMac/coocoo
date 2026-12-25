@@ -38,7 +38,7 @@
     }}
   />
 {:else}
-  <button class="ie" title="Click to rename" onclick={start}>{value}</button>
+  <button class="ie" title={`${value}\nClick to rename`} onclick={start}>{value}</button>
 {/if}
 
 <style>

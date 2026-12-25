@@ -735,7 +735,7 @@ impl Agents {
     /// The project got the name `name`: if its coordinator is the Fleet Coordinator or the Improver,
     /// the role says so here at once and on the linked hosts as soon as they can be told (offline
     /// ones when they join again).
-    pub fn fleet_project_renamed(self: &Arc<Self>, project_id: &str, name: &str) -> ApiResult<()> {
+    pub(crate) fn fleet_project_renamed(self: &Arc<Self>, project_id: &str, name: &str) -> ApiResult<()> {
         for lead in [Lead::Fleet, Lead::Improver] {
             {
                 let mut fleet = self.lead(lead).lock();

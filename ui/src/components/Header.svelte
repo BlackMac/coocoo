@@ -1,5 +1,6 @@
 <script lang="ts">
   import { fleet } from '../lib/fleet.svelte';
+  import { unnamed } from '../lib/status';
   import { href, router } from '../lib/router.svelte';
   import { ui } from '../lib/ui.svelte';
   import { ChevronRight, Menu, Plus, Search } from '../lib/icons';
@@ -32,7 +33,7 @@
     const p = a?.projectId ? fleet.project(r.host, a.projectId) : undefined;
     const out = [hostCrumb];
     if (p) out.push({ label: p.name, href: href({ name: 'project', host: r.host, id: p.id }) });
-    out.push({ label: a?.title ?? r.id });
+    out.push({ label: !a ? r.id : p && unnamed(a, p.name) ? 'Coordinator' : fleet.nameOf(a) });
     return out;
   });
 </script>
@@ -104,7 +105,10 @@
     background: var(--bg-hover);
     color: var(--text);
   }
+  /* A long title gives way before the host and the project do. */
   .crumb.current {
+    display: block;
+    flex-shrink: 1000;
     font-weight: 500;
   }
   .search {

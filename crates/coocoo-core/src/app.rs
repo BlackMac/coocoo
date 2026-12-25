@@ -320,10 +320,10 @@ impl App {
         Ok(added)
     }
 
-    /// `projects.update`; the Fleet Coordinator's role names its project.
+    /// `projects.update`; a coordinator without a name and the Fleet Coordinator's role name their project.
     async fn update_project(&self, params: Value) -> ApiResult<Project> {
         let project: Project = serde_json::from_value(self.workspace.dispatch("projects.update", params).await?)?;
-        if let Err(err) = self.agents.fleet_project_renamed(&project.id, &project.name) {
+        if let Err(err) = self.agents.project_changed(&project) {
             tracing::warn!(project = %project.id, %err, "could not save the Fleet Coordinator's new project name");
         }
         Ok(project)

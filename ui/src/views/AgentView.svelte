@@ -88,9 +88,8 @@
   ];
   /** Coocoo agents this one started or handed work to that are working right now: they count in the Subagents badge. */
   const childrenWorking = $derived(a ? fleet.delegatesOf(host, id).filter((c) => c.status === 'running' || c.status === 'starting').length : 0);
-  /** The role beside the title. The title stays as it is (a click edits it), so a Fleet
-   *  Coordinator without a name of its own is "Coordinator" and "Fleet"; so with the Improver. */
-  const role = $derived(a ? (namedRole(a).role ?? (a.fleet ? 'Fleet' : a.improver ? 'Improver' : undefined)) : undefined);
+  /** The role beside the title; an Improver without a name of its own is called by it already. */
+  const role = $derived(a ? (namedRole(a, project?.name).role ?? (a.fleet ? 'Fleet' : a.improver ? 'Improver' : undefined)) : undefined);
   /** Agents working for this one (it is owed their reports); the Subagents tab lists them. */
   const delegated = $derived(a ? fleet.delegation(a) : undefined);
   /** The board belongs to the project: agents without one have none. */
@@ -155,7 +154,7 @@
     <section class="chat">
       <header class="ahead">
         <StatusDot state={st} agent={a} />
-        <h1><InlineEdit value={a.title} label="Agent title" onsave={(title) => renameAgent(a, title)} /></h1>
+        <h1><InlineEdit value={fleet.nameOf(a)} label="Agent title" onsave={(title) => renameAgent(a, title)} /></h1>
         {#if a.wait && st === 'working'}
           <span class="state waits" data-state={st} title={fleet.waitLine(a)}><WaitText wait={a.wait} {host} /></span>
         {:else}
@@ -353,6 +352,19 @@
     }
     .hacts {
       margin-left: auto;
+    }
+    .ahead {
+      height: auto;
+      min-height: 44px;
+    }
+    /* Little width: a title gets a second line before it is cut. */
+    h1 :global(.ie) {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+      white-space: normal;
+      line-height: 1.25;
     }
   }
   .hot {

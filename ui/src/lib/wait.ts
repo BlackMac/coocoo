@@ -1,6 +1,6 @@
 // What an agent waits for in a running `wait` or `coocoo_wait` call, in plain words.
 
-import type { AgentSummary, ToolWait, WaitKind, WaitTarget } from './protocol';
+import type { ToolWait, WaitKind, WaitTarget } from './protocol';
 import { clock } from './format';
 
 const NOUN: Record<WaitKind, string> = {
@@ -12,12 +12,12 @@ const NOUN: Record<WaitKind, string> = {
   job: 'job',
 };
 
-/** Resolves an awaited Coocoo agent (its title may be newer than the one in the target, and
+/** What an awaited Coocoo agent is called (its title may be newer than the one in the target, and
  *  the daemon does not know the titles of another host's agents). */
-export type AgentLookup = (t: WaitTarget) => AgentSummary | undefined;
+export type AgentLookup = (t: WaitTarget) => string | undefined;
 
 export const targetLabel = (t: WaitTarget, lookup: AgentLookup): string =>
-  t.kind === 'agent' ? `“${lookup(t)?.title ?? t.label}”` : (t.title ?? t.label).replace(/\s+/g, ' ');
+  t.kind === 'agent' ? `“${lookup(t) ?? t.label}”` : (t.title ?? t.label).replace(/\s+/g, ' ');
 
 /** Only services are left: they normally never end by themselves, so nothing may come of it. */
 export const onlyServices = (w: ToolWait): boolean => !!w.targets?.length && w.targets.every((t) => t.kind === 'service');

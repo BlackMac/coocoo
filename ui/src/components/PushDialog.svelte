@@ -80,14 +80,14 @@
   {#if answering}
     <div class="warnbox">
       <TriangleAlert size={13} />
-      <span><b>{a?.title}</b> is answering right now. Push once it is done.</span>
+      <span><b>{a && fleet.nameOf(a)}</b> is answering right now. Push once it is done.</span>
     </div>
   {/if}
   {#if others.length}
     <div class="warnbox">
       <TriangleAlert size={13} />
       <span>
-        {#each others as x, i (x.id)}{i ? (i === others.length - 1 ? ' and ' : ', ') : ''}<b>{x.title}</b>{/each}
+        {#each others as x, i (x.id)}{i ? (i === others.length - 1 ? ' and ' : ', ') : ''}<b>{fleet.nameOf(x)}</b>{/each}
         {others.length === 1 ? 'is' : 'are'} working in this checkout right now. {others.length === 1 ? 'Its' : 'Their'} later commits are not included,
         but uncommitted work in progress might be committed by {others.length === 1 ? 'it' : 'them'} after the push.
       </span>

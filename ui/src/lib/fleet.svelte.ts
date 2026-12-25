@@ -33,7 +33,7 @@ import type {
 } from './protocol';
 import { href } from './router.svelte';
 import { seconds } from './clock.svelte';
-import { agentState, delegation, type Delegation } from './status';
+import { agentState, delegation, namedRole, type Delegation } from './status';
 import { waitLine } from './wait';
 import { parseError } from './providerError';
 import { clientId, device } from './track';
@@ -350,6 +350,11 @@ export class Fleet {
     return this.agents[key(host, id)];
   }
 
+  /** What `a` is called wherever one name has to do. */
+  nameOf(a: AgentSummary): string {
+    return namedRole(a, this.project(a.hostId, a.projectId)?.name).name;
+  }
+
   /** A project's agents, latest activity first; its coordinator leads. */
   agentsOf(host: string, projectId: string): AgentSummary[] {
     return coordinatorFirst(this.agentList.filter((a) => a.hostId === host && a.projectId === projectId));
@@ -391,10 +396,15 @@ export class Fleet {
     return t.kind === 'agent' ? this.agents[key(t.host ?? host ?? '', t.id)] : undefined;
   }
 
+  awaitedName(host: string | undefined, t: WaitTarget): string | undefined {
+    const a = this.awaited(host, t);
+    return a && this.nameOf(a);
+  }
+
   /** "Waiting for cargo test · 2:14" (ticking) while `a` works and waits for something. */
   waitLine(a: AgentSummary): string | undefined {
     if (!a.wait || agentState(a) !== 'working') return undefined;
-    return waitLine(a.wait, (t) => this.awaited(a.hostId, t), seconds.value);
+    return waitLine(a.wait, (t) => this.awaitedName(a.hostId, t), seconds.value);
   }
 
   /** The Coocoo agents an agent started (`parentId`) and those it handed work to (`awaiting`). */
@@ -963,7 +973,7 @@ export class Fleet {
       this.agents[k] = a;
       if (prev && (prev.status === 'running' || prev.status === 'starting') && a.unread && !prev.unread) {
         const ok = a.status !== 'error';
-        notify(ok ? 'Ready for review' : 'Agent failed', `${a.title}${a.preview ? ` — ${a.preview}` : ''}`, href({ name: 'agent', host: h, id: a.id }), k);
+        notify(ok ? 'Ready for review' : 'Agent failed', `${this.nameOf(a)}${a.preview ? ` — ${a.preview}` : ''}`, href({ name: 'agent', host: h, id: a.id }), k);
       }
       if (a.pendingRequests === 0 && this.requests[k]?.length) delete this.requests[k];
       if (a.status === 'error' && prev?.status !== 'error') this.#failOpen(k, a.error);
@@ -997,7 +1007,7 @@ export class Fleet {
       if (!list) this.requests[k] = [r];
       else if (!list.some((x) => x.id === r.id)) list.push(r);
       const a = this.agents[k];
-      notify('Agent needs you', a ? a.title : 'An agent is waiting for input', href({ name: 'agent', host, id: r.agentId }), `req:${r.id}`);
+      notify('Agent needs you', a ? this.nameOf(a) : 'An agent is waiting for input', href({ name: 'agent', host, id: r.agentId }), `req:${r.id}`);
     });
     c.on('agent.requestResolved', ({ agentId, requestId }, host) => {
       const k = key(host, agentId);

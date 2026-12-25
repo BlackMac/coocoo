@@ -5,6 +5,7 @@
   import { ago, until } from '../lib/format';
   import { now } from '../lib/clock.svelte';
   import { excerptText, markdownText } from '../lib/markdown';
+  import { unnamed } from '../lib/status';
   import { track } from '../lib/track';
   import { ui } from '../lib/ui.svelte';
   import type { ForumHit, ForumKind, ForumThread } from '../lib/protocol';
@@ -136,6 +137,14 @@
     const text = markdownText(t.post.text, `forum:${t.post.id}`);
     return text.length > 240 ? `${text.slice(0, 240)}…` : text;
   }
+
+  /** Its author is called after the thread's project: a coordinator without a name of its own. */
+  function saysProject(t: ForumHit): boolean {
+    const a = t.post.author;
+    if (!t.projectId || t.projectId !== a.projectId) return false;
+    const live = a.agentId ? fleet.agent(host, a.agentId) : undefined;
+    return unnamed({ title: live?.title ?? a.title, role: a.role }, fleet.project(host, t.projectId)?.name ?? a.projectName);
+  }
 </script>
 
 {#if selected}
@@ -203,7 +212,7 @@
           <div class="meta">
             <ForumAuthor {host} post={t.post} />
             <span>·</span><span title={new Date(t.updatedAt).toLocaleString()}>{when(t.updatedAt)}</span>
-            {#if !projectId || !t.projectId}<span>·</span><span>{t.projectId ? (fleet.project(host, t.projectId)?.name ?? t.projectName) : 'Whole host'}</span>{/if}
+            {#if (!projectId || !t.projectId) && !saysProject(t)}<span>·</span><span>{t.projectId ? (fleet.project(host, t.projectId)?.name ?? t.projectName) : 'Whole host'}</span>{/if}
             {#if t.replyCount}<span>·</span><span>{t.replyCount} {t.replyCount === 1 ? 'reply' : 'replies'}</span>{/if}
             {#if st}<span>·</span><span class:held={t.kind === 'claim' && !t.closed}>{st}</span>{/if}
           </div>

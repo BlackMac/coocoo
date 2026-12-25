@@ -73,6 +73,7 @@
   let selKey = $state<string | null>(null);
   const selIdx = $derived(agents.findIndex((a) => akey(a) === selKey));
   const sel = $derived<AgentSummary | undefined>(agents[selIdx]);
+  const name = (a: AgentSummary) => fullName(a, fleet.project(a.hostId, a.projectId)?.name);
   const selState = $derived<AgentState>(sel ? agentState(sel) : 'idle');
   const req = $derived(sel ? fleet.requests[akey(sel)]?.[0] : undefined);
 
@@ -437,7 +438,7 @@
               }}
             >
               <span class="pill"><i></i>{LABEL[s]}</span>
-              <span class="title ellipsis">{fullName(a)}</span>
+              <span class="title ellipsis">{name(a)}</span>
               <span class="when num">{ago(a.lastActivityAt, now.value)}</span>
             </button>
           {:else}
@@ -446,7 +447,7 @@
         </div>
       {:else}
         <div class="head" data-state={selState}>
-          <i></i><span class="ellipsis">{fullName(sel)}</span>
+          <i></i><span class="ellipsis">{name(sel)}</span>
           {#if screen === 'options' && opts?.step}<span class="step num">{opts.step}</span>{/if}
         </div>
         {#if screen === 'detail'}
@@ -512,7 +513,7 @@
           <div class="sh-head">
             <span class="led" class:live={dictation.listening}></span>
             <span class="ellipsis">
-              {#if dictation.listening}Listening…{:else if sheet.purpose === 'answer'}Your answer{:else}To {fleet.agents[sheet.agentKey]?.title ?? 'agent'}{/if}
+              {#if dictation.listening}Listening…{:else if sheet.purpose === 'answer'}Your answer{:else}To {fleet.agents[sheet.agentKey] ? fleet.nameOf(fleet.agents[sheet.agentKey]) : 'agent'}{/if}
             </span>
           </div>
           <textarea

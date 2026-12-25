@@ -393,7 +393,8 @@ fn kind_name(kind: ForumKind) -> &'static str {
 fn by(author: &ForumAuthor) -> String {
     match &author.agent_id {
         Some(id) => {
-            let project = author.project_name.as_ref().map(|p| format!(", project {p}")).unwrap_or_default();
+            // A coordinator without a name is called after its project.
+            let project = author.project_name.as_ref().filter(|p| author.title != crate::own_name::unnamed(p)).map(|p| format!(", project {p}")).unwrap_or_default();
             let role = if author.role.is_some() { "coordinator" } else { "agent" };
             format!("{role} “{}” (agentId {id}{project})", crate::report::title(&author.title))
         }

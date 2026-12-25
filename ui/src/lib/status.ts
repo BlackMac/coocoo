@@ -14,21 +14,32 @@ export function agentState(a: AgentSummary): AgentState {
   return a.status === 'hibernated' ? 'hibernated' : 'idle';
 }
 
+type Named = Pick<AgentSummary, 'title' | 'role' | 'fleet' | 'improver'>;
+
+/** Whether a coordinator has no name of its own: it is called after its project then, or, by
+ *  hosts up to 0.25, "Coordinator". */
+export function unnamed(a: Named, project?: string): boolean {
+  if (a.role !== 'coordinator' || a.improver) return false;
+  const title = a.title.trim().toLowerCase();
+  return title === 'coordinator' || (!!project && title === `${project} coordinator`.toLowerCase());
+}
+
 /**
- * What an agent is called, and its role when the name does not say it: a coordinator without a
- * name of its own is called by its role alone.
+ * What an agent is called, and its role when the name is not just that. `project` is its
+ * project's name.
  */
-export function namedRole(a: Pick<AgentSummary, 'title' | 'role' | 'fleet' | 'improver'>): { name: string; role?: string } {
+export function namedRole(a: Named, project?: string): { name: string; role?: string } {
   if (a.role !== 'coordinator') return { name: a.title };
   const role = a.fleet ? 'Fleet Coordinator' : a.improver ? 'Improver' : 'Coordinator';
+  if (project && unnamed(a, project)) return { name: `${project} coordinator`, role };
   const title = a.title.trim().toLowerCase();
   return title === 'coordinator' || title === role.toLowerCase() ? { name: role } : { name: a.title, role };
 }
 
-/** `namedRole` as one text: "Ada · Coordinator". */
-export function fullName(a: Parameters<typeof namedRole>[0]): string {
-  const { name, role } = namedRole(a);
-  return role ? `${name} · ${role}` : name;
+/** `namedRole` as one text: "Ada · Coordinator", "Webshop coordinator". */
+export function fullName(a: Named, project?: string): string {
+  const { name, role } = namedRole(a, project);
+  return role && !(role === 'Coordinator' && unnamed(a, project)) ? `${name} · ${role}` : name;
 }
 
 /** Agents an agent handed work to and is still owed a report by (`awaiting`), e.g. a coordinator's. */

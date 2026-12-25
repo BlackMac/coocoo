@@ -63,7 +63,7 @@ function stored<T>(key: string, fallback: T): T {
 
 const liveAgent = (a: AgentSummary): LiveAgent => ({
   id: a.id,
-  name: fullName(a),
+  name: fullName(a, fleet.project(a.hostId, a.projectId)?.name),
   coordinator: a.role === 'coordinator',
   projectId: a.projectId,
   parentId: a.parentId,

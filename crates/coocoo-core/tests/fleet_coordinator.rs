@@ -914,6 +914,106 @@ async fn coordinators_name_themselves_and_nobody_else() {
     f.stop().await;
 }
 
+/// Where a title comes from decides who may replace it, for agents of every origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_title_themselves_unless_somebody_did() {
+    let mut f = Fleet::new("title").await;
+    let (b, x) = (Some(f.b_id.clone()), f.x.clone());
+    let b = b.as_deref();
+    let own = |title: &str| json!([{ "tool": "coocoo_task_summary", "args": { "summary": "Repair it", "title": title } }]);
+    let id = |v: &Value, key: &str| v[key].as_str().unwrap().to_owned();
+    let long = "Webshop, part 3: shopping cart, delivery and größere Bilder on every page of the shop 🎉";
+    let title = async |ui: &mut Client, host: Option<&str>, agent: &str| ui.ok(host, "agents.get", json!({ "id": agent })).await["summary"]["title"].clone();
+
+    let user = f.ui.ok(None, "agents.create", json!({ "projectId": f.hq, "prompt": "The menu has to work better on a phone and on every page that has a long list" })).await;
+    assert_eq!(user["title"], "The menu has to work better on a phone and on every page…");
+    let empty = f.ui.ok(None, "agents.create", json!({ "projectId": f.hq })).await;
+    let given = f.ui.ok(None, "agents.create", json!({ "projectId": f.hq, "title": long, "prompt": "hi" })).await;
+    let card = f.ui.ok(None, "boards.cardAdd", json!({ "projectId": f.hq, "title": long })).await;
+    let card = f.ui.ok(None, "boards.cardStart", json!({ "projectId": f.hq, "cardId": card["id"] })).await;
+    let schedule = f.ui.ok(None, "schedules.add", json!({ "projectId": f.hq, "name": "Nachtlauf", "prompt": "hi", "cron": "@daily" })).await;
+    let run = f.ui.ok(None, "schedules.run", json!({ "projectId": f.hq, "scheduleId": schedule["id"] })).await;
+    let spawn = |args: Value| json!([{ "tool": "coocoo_spawn", "args": args }]);
+    let there = parsed(&f.ui.result(None, &x, spawn(json!({ "prompt": "hi", "title": "Handed out" }))).await);
+    let untitled = parsed(&f.ui.result(None, &x, spawn(json!({ "prompt": "hi there" }))).await);
+
+    let cases = [
+        (id(&user, "id"), None),
+        (id(&empty, "id"), None),
+        (id(&untitled, "agentId"), None),
+        (id(&given, "id"), Some(long)),
+        (id(&card, "agentId"), Some(long)),
+        (id(&run["lastRun"], "agentId"), Some("Nachtlauf")),
+        (id(&there, "agentId"), Some("Handed out")),
+    ];
+    for (n, (agent, stays)) in cases.iter().enumerate() {
+        f.ui.idle(None, agent).await;
+        let wanted = format!("Menü für Gäste reparieren {n}");
+        let answer = f.ui.result(None, agent, own(&wanted)).await;
+        assert_eq!(title(&mut f.ui, None, agent).await, stays.unwrap_or(&wanted), "{answer}");
+        assert_eq!(answer.contains("now called"), stays.is_none(), "{answer}");
+        // Once: the next task does not change it.
+        f.ui.result(None, agent, own("Etwas anderes")).await;
+        assert_eq!(title(&mut f.ui, None, agent).await, stays.unwrap_or(&wanted));
+    }
+    // A refused one leaves the summary and the provisional title.
+    let w = f.ui.ok(b, "agents.create", json!({ "projectId": f.p, "prompt": "Fix the build" })).await["id"].as_str().unwrap().to_owned();
+    f.ui.idle(b, &w).await;
+    for bad in ["Fleet Coordinator", "Coocoo", "p coordinator", long] {
+        let answer = f.ui.result(b, &w, own(bad)).await;
+        assert!(answer.contains("Shown at the top") && answer.contains("Title not taken"), "{answer}");
+    }
+    assert_eq!(title(&mut f.ui, b, &w).await, "Fix the build");
+
+    // After a restart: titles stay, and who has none may still pick one.
+    f.a.shutdown().await;
+    f.a = f.home_a.start("127.0.0.1:0").await;
+    f.ui = Client::connect(&f.a).await;
+    f.ui.online(&f.b_id).await;
+    for (agent, stays) in &cases[2..4] {
+        f.ui.result(None, agent, own("Etwas anderes")).await;
+        assert_eq!(title(&mut f.ui, None, agent).await, stays.unwrap_or("Menü für Gäste reparieren 2"));
+    }
+    f.stop().await;
+}
+
+/// Coordinators an earlier version left without a name, here and on a linked host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unnamed_coordinators_of_an_earlier_version_are_called_after_their_project() {
+    let home = Home::new("before");
+    let mut a = home.start("127.0.0.1:0").await;
+    let mut ui = Client::connect(&a).await;
+    let (_, x) = ui.project(None, &home, "hq").await;
+    let coordinator = |a: &Value| a["summary"]["title"].clone();
+    assert_eq!(coordinator(&ui.ok(None, "agents.get", json!({ "id": x })).await), "hq coordinator");
+    a.shutdown().await;
+    let meta = find(&home.0, &format!("{x}/meta.json")).expect("the agent's record");
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("titleFrom");
+    old["summary"]["title"] = json!("Coordinator");
+    std::fs::write(&meta, old.to_string()).unwrap();
+    a = home.start("127.0.0.1:0").await;
+    ui = Client::connect(&a).await;
+    ui.until(None, "agents.get", json!({ "id": x }), |a| a["summary"]["title"] == "hq coordinator").await;
+
+    const OLD: &[Answer] = &[
+        ("projects.list", || Ok(json!([{ "id": "v", "hostId": "old", "name": "Webshop", "path": "/v", "addedAt": 0 }]))),
+        ("agents.list", || {
+            Ok(json!([{ "id": "o", "hostId": "old", "projectId": "v", "title": "Coordinator", "role": "coordinator", "cwd": "/v", "status": "idle",
+                "createdAt": 0, "lastActivityAt": 0, "unread": false, "pendingRequests": 0, "subagents": 0 }]))
+        }),
+    ];
+    ui.link(&daemon_with(OLD).await, "token").await;
+    let list = ui.result(None, &x, json!([{ "tool": "coocoo_agents", "args": { "host": "old" } }])).await;
+    assert_eq!(parsed(&list)[0]["title"], "Webshop coordinator", "{list}");
+    a.shutdown().await;
+}
+
+/// The file below `dir` whose path ends in `end`.
+fn find(dir: &std::path::Path, end: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find_map(|path| if path.is_dir() { find(&path, end) } else { path.ends_with(end).then_some(path) })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn it_stops_agents_on_every_host_but_never_itself() {
     let mut f = Fleet::new("stop").await;
@@ -1016,7 +1116,7 @@ async fn it_reads_whole_chats_on_every_host() {
     }
     // On its round without any rule.
     let said = f.round(read(json!({ "host": f.b_id, "agentId": f.c }))).await;
-    assert!(said.starts_with("Chat of agent “Coordinator”"), "{said}");
+    assert!(said.starts_with("Chat of agent “p coordinator”"), "{said}");
     f.stop().await;
 }
 
@@ -1431,6 +1531,9 @@ async fn every_host_learns_the_new_name_of_its_project() {
     // Other projects and other changes leave it alone.
     f.ui.ok(b, "projects.update", json!({ "id": f.p, "name": "Shop" })).await;
     f.ui.ok(None, "projects.update", json!({ "id": f.hq, "devUrls": ["http://a"] })).await;
+    // Coordinators without a name of their own go with it, seen from here too.
+    f.ui.until(None, "agents.get", json!({ "id": f.x }), |a| a["summary"]["title"] == "Bridge coordinator").await;
+    f.ui.until(b, "agents.get", json!({ "id": f.c }), |a| a["summary"]["title"] == "Shop coordinator").await;
 
     // A host that is away learns it when it is back, also after a restart in between.
     f.link.send_replace(false);
@@ -1532,7 +1635,7 @@ async fn only_the_user_grants_the_role_and_only_its_agent_has_it() {
     forbidden(f.ui.call(Some(&f.b_id), "fleet.agentSet", json!({ "agentId": f.c, "title": "mine" })).await);
     forbidden(f.ui.call(Some(&f.b_id), "fleet.agentStop", json!({ "agentId": f.c })).await);
     forbidden(f.ui.call(Some(&f.b_id), "fleet.agentChat", json!({ "agentId": f.c })).await);
-    assert_eq!(f.ui.ok(Some(&f.b_id), "agents.get", json!({ "id": f.c })).await["summary"]["title"], json!("Coordinator"));
+    assert_eq!(f.ui.ok(Some(&f.b_id), "agents.get", json!({ "id": f.c })).await["summary"]["title"], json!("p coordinator"));
     let projects = f.ui.ok(Some(&f.b_id), "projects.list", json!({})).await;
     assert_eq!((projects.as_array().unwrap().len(), &projects[0]["name"]), (1, &json!("p")));
     // A daemon names only its own, does not replace another one, and reads only its own mail.

@@ -9,7 +9,7 @@
   // on one line. Too little room shortens the words, never the time or that only services are left. `total`: the wait is over and took this long (ms).
   let { wait, host, total }: { wait: ToolWait; host: string | undefined; total?: number } = $props();
 
-  const d = $derived(describeWait(wait, (t) => fleet.awaited(host, t), total != null));
+  const d = $derived(describeWait(wait, (t) => fleet.awaitedName(host, t), total != null));
 </script>
 
 <span class="wt">

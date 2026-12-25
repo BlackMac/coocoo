@@ -41,6 +41,7 @@ use crate::coordinator::{SetParams, clean_time, local_day};
 use crate::cron;
 use crate::fleet::{Lead, forbidden};
 use crate::state::{Agent, Life};
+use crate::title::TitleFrom;
 
 mod choice;
 mod moving;
@@ -662,7 +663,10 @@ impl Agents {
         }
         let had = self.coordinator(&project.id).ok();
         let mut times = times.or_else(|| had.is_none().then(|| DEFAULT_TIMES.map(str::to_owned).to_vec())).map(Vec::into_iter);
-        let title = came.as_ref().and_then(|a| a.name.clone());
+        let (title, title_from) = match came.as_ref().and_then(|a| a.name.clone()) {
+            Some(name) => (name, TitleFrom::Given),
+            None => (PROJECT_NAME.to_owned(), TitleFrom::Provisional),
+        };
         let c = self
             .coordinator_set_up(SetParams {
                 project_id: project.id.clone(),
@@ -672,7 +676,7 @@ impl Agents {
                 timezone: p.timezone,
                 model: p.model,
                 thinking: p.thinking,
-                opening: Some((title.unwrap_or_else(|| PROJECT_NAME.to_owned()), "This is the Improver: it watches the agents on this and the linked hosts, measures, and reports briefly. Its rules, on top of the built-in ones, are in `.coocoo/coordinator.md`.".to_owned())),
+                opening: Some((title, title_from, "This is the Improver: it watches the agents on this and the linked hosts, measures, and reports briefly. Its rules, on top of the built-in ones, are in `.coocoo/coordinator.md`.".to_owned())),
                 ..SetParams::default()
             })
             .await?;

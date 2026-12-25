@@ -41,13 +41,13 @@
   /** A card is a new task: never queue it behind a running answer. */
   const isBusy = (x: AgentSummary) => x.status === 'starting' || x.status === 'running' || x.status === 'waiting';
   const inAgent = (x: AgentSummary): MenuItem => ({
-    label: isBusy(x) ? `In ${x.title} (busy)` : `In ${x.title}`,
+    label: isBusy(x) ? `In ${fleet.nameOf(x)} (busy)` : `In ${fleet.nameOf(x)}`,
     icon: Bot,
     disabled: isBusy(x),
     run: () => start({ agentId: x.id }),
   });
   const refineIn = (x: AgentSummary): MenuItem => ({
-    label: isBusy(x) ? `Refine in ${x.title} (busy)` : `Refine in ${x.title}`,
+    label: isBusy(x) ? `Refine in ${fleet.nameOf(x)} (busy)` : `Refine in ${fleet.nameOf(x)}`,
     icon: NotebookPen,
     disabled: isBusy(x),
     run: () => start({ agentId: x.id }, true),
@@ -71,11 +71,11 @@
     class:primary
     disabled={busy || hereBusy}
     title={hereBusy
-      ? `${here!.title} is still answering`
+      ? `${fleet.nameOf(here!)} is still answering`
       : refine
-        ? `Have ${here ? here.title : 'a new agent'} refine it first: research, questions, a plan and mocks`
+        ? `Have ${here ? fleet.nameOf(here) : 'a new agent'} refine it first: research, questions, a plan and mocks`
         : here
-          ? `Hand it to ${here.title}`
+          ? `Hand it to ${fleet.nameOf(here)}`
           : 'Start a new agent for it'}
     onclick={() => start(here ? { agentId: here.id } : {})}
   >

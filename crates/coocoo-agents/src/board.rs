@@ -255,11 +255,11 @@ struct Entry {
 }
 
 pub(crate) fn clean_title(title: &str) -> ApiResult<String> {
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = crate::title::shorten(title, MAX_TITLE);
     if title.is_empty() {
         return Err(ApiError::invalid("title must not be empty"));
     }
-    Ok(truncate(&title, MAX_TITLE))
+    Ok(title)
 }
 
 pub(crate) fn clean_body(body: Option<String>) -> Option<String> {

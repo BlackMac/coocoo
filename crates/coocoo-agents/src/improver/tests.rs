@@ -141,7 +141,7 @@ async fn its_tools_are_its_own_and_cannot_delete_or_schedule() {
     let root = temp();
     let agents = agents(&root);
     let offered = |manages, improver| {
-        let offer = crate::tools::Offer { done_action: Default::default(), manages, fleet: false, improver, forum: true };
+        let offer = crate::tools::Offer { done_action: Default::default(), manages, fleet: false, improver, forum: true, titles: true };
         crate::tools::host_tools(&agents, "i", Arc::new(Nobody), offer)
     };
     let weigh = |tools: &[omp_rpc::HostTool]| tools.iter().map(|t| serde_json::to_string(t.definition()).unwrap().len()).sum::<usize>();

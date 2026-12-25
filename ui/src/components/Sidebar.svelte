@@ -3,7 +3,7 @@
    import { fleet, key, splitKey } from '../lib/fleet.svelte';
   import { desktopUpdate } from '../lib/desktop-update.svelte';
    import { href, router } from '../lib/router.svelte';
-  import { agentState, namedRole, STATE_RANK, type AgentState } from '../lib/status';
+  import { agentState, namedRole, STATE_RANK, unnamed, type AgentState } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import type { AgentSummary, Project } from '../lib/protocol';
   import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, MessagesSquare, Moon, Plus, Search, Server, Sun, Bot, Waypoints } from '../lib/icons';
@@ -147,7 +147,7 @@
 
 <!-- A coordinator is listed by its project; its own name, if it has one, and its host are small beside it. -->
 {#snippet coordinatorRow(a: AgentSummary, p: Project, name: string, host: string)}
-  {@const own = namedRole(a).role ? a.title : undefined}
+  {@const own = namedRole(a, p.name).role && !unnamed(a, p.name) ? a.title : undefined}
   <div class="row agent coordinator" class:active={activeAgent === key(a.hostId, a.id)} style:--depth={0}>
     <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={`${own ? `${own} · ` : ''}${a.fleet ? `Fleet Coordinator · ${name}` : a.improver ? 'Improver' : `Coordinator of ${name}`} · ${host}`}>
       <span class="cicon">{@render projectIcon(p)}</span>
@@ -173,7 +173,7 @@
       <StatusDot state={agentState(a)} size={7} agent={a} />
       {@render renameInput(a.title, 'Agent title', (title) => renameAgent(a, title))}
     {:else}
-      <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={[context && `${a.title} · ${context}`, fleet.waitLine(a)].filter(Boolean).join('\n') || undefined}>
+      <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={[context ? `${a.title} · ${context}` : a.title, fleet.waitLine(a)].filter(Boolean).join('\n')}>
         <StatusDot state={agentState(a)} size={7} agent={a} />
         <span class="ellipsis" class:unread={a.unread}>{a.title}</span>
         {#if context}<span class="ctx ellipsis">{context}</span>{/if}
