@@ -14,14 +14,17 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
+mod circles;
+
 const STEP: Duration = Duration::from_secs(20);
 
 /// An omp whose “model” does what a line `RUN [steps]` of the prompt says, in order:
 /// `{"tool", "args"}` calls a host tool, `{"ask": {select payload}}` opens a dialog, `{"sleep"}`
-/// waits. Its answer is what the steps returned, one per line, or `ok`. Told that a restart cut it
-/// off, it does the steps again. Its models think at low or high only; `medium` becomes `low`.
+/// waits. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
+/// or `ok`. Told that a restart cut it off, it does the steps again. Its models think at low or high
+/// only; `medium` becomes `low`.
 const SCRIPTED_OMP: &str = r#"#!/usr/bin/env python3
-import json, os, queue as lines_queue, sys, threading, time
+import json, os, queue as lines_queue, re, sys, threading, time
 class Aborted(Exception):
     pass
 lines, later = lines_queue.Queue(), []
@@ -130,7 +133,7 @@ while True:
             if status == "aborted":
                 break
     in_turn = False
-    text = "\n".join(said) or "ok"
+    text = "\n".join(said) or " ".join(sorted(set(re.findall(r"NEWS-\d+", msg["message"])))) or "ok"
     final = {"role": "assistant", "content": [{"type": "text", "text": text}]}
     send({"type": "message_start", "message": {"role": "assistant", "content": []}, "messageId": mid})
     send({"type": "message_end", "message": final, "messageId": mid})

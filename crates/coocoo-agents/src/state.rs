@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::relay::RelayAgain;
-use crate::report::{Awaited, Report};
+use crate::report::{Awaited, Report, Trail};
 use crate::timeline::Timeline;
 
 /// Process lifecycle of an agent.
@@ -176,6 +176,9 @@ pub(crate) struct Meta {
     /// Reports due to this agent that it has not got yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<Report>,
+    /// [`State::news`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news: Option<Vec<Trail>>,
     /// Other agents' requests this one passed on to the user ([`crate::relay`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<UiRequest>,
@@ -276,6 +279,9 @@ pub(crate) struct State {
     pub awaiting: Vec<Awaited>,
     /// Reports due to this agent, delivered once it is between turns.
     pub reports: Vec<Report>,
+    /// What its current (or last) turn works on when only intermediate reports started it, else
+    /// `None`: news of its own ([`crate::report`]).
+    pub news: Option<Vec<Trail>>,
     /// Copies of other agents' requests this one passed on to the user: shown in its chat
     /// (`AgentDetail.requests`, counted in `pendingRequests`) but not its own dialogs, so they
     /// neither block its turns nor go with its process ([`crate::relay`]).
@@ -323,6 +329,7 @@ impl State {
             handoff: None,
             awaiting: Vec::new(),
             reports: Vec::new(),
+            news: None,
             relays: Vec::new(),
             relay_again: Vec::new(),
         };
@@ -352,6 +359,7 @@ impl State {
         state.handoff = meta.handoff;
         state.awaiting = meta.awaiting;
         state.reports = meta.reports;
+        state.news = meta.news;
         state.relays = meta.relays;
         state.relay_again = meta.relay_again;
         state.mentions = meta.mentions;
@@ -385,6 +393,7 @@ impl State {
             handoff: self.handoff.clone(),
             awaiting: self.awaiting.clone(),
             reports: self.reports.clone(),
+            news: self.news.clone(),
             relays: self.relays.clone(),
             relay_again: self.relay_again.clone(),
             mentions: self.mentions.clone(),
@@ -771,6 +780,7 @@ pub(crate) mod tests {
             handoff: None,
             awaiting: Vec::new(),
             reports: Vec::new(),
+            news: None,
             relays: Vec::new(),
             relay_again: Vec::new(),
             mentions: Vec::new(),

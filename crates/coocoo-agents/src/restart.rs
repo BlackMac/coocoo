@@ -117,7 +117,7 @@ impl Agents {
                     RestartMark::Paused => RESUMED_PAUSED,
                     RestartMark::Interrupted => RESUMED_INTERRUPTED,
                 };
-                if let Err(err) = me.prompt_text(&agent.id, message.to_owned()).await {
+                if let Err(err) = me.prompt_resumed(&agent.id, message.to_owned()).await {
                     tracing::warn!(agent = %agent.id, %err, "cannot tell the agent that the restart is done");
                 }
             });

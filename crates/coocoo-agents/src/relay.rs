@@ -341,6 +341,7 @@ impl Agents {
             request_id: Some(request.id.clone()),
             host: None,
             more: false,
+            trails: Vec::new(),
             foreign: false,
         };
         self.mail_closed(&agent.id, &request.id, |owner| {

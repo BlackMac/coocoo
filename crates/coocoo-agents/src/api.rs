@@ -34,6 +34,9 @@ pub(crate) struct CachedModels {
     models: Vec<ModelInfo>,
 }
 
+/// [`PromptParams::trigger`] of the message that a restart is over.
+const RESTART: &str = "restart";
+
 const TITLE_CHARS: usize = 60;
 const DEFAULT_PAGE: usize = 200;
 const MAX_PAGE: usize = 2000;
@@ -680,6 +683,9 @@ impl Agents {
                 }
                 let had_session = st.summary.session_file.is_some();
                 let fresh = st.fresh_start(context, slash, now_ms())?;
+                if !matches!(p.trigger, Some("report" | RESTART)) {
+                    st.news = None;
+                }
                 if !fresh {
                     // Going on in the fresh session settles it: no way back from here.
                     if st.cut.take().is_some() {
@@ -691,7 +697,7 @@ impl Agents {
                 (fresh, had_session)
             };
             if fresh {
-                let trigger = p.trigger.unwrap_or(match context {
+                let trigger = p.trigger.filter(|t| *t != RESTART).unwrap_or(match context {
                     ContextMode::Auto => "auto",
                     ContextMode::NewDay => "day",
                     _ => "user",
@@ -735,6 +741,12 @@ impl Agents {
     pub(crate) async fn prompt_text(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
         self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: None }).await
+    }
+
+    /// Tell agent `id` that a restart is over: it goes on with the turn that ended for it.
+    pub(crate) async fn prompt_resumed(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+        self.record_own_prompt(id, &message);
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: Some(RESTART) }).await
     }
 
     /// Tell agent `id` something from the user at its next step, or in a new turn when it is idle.

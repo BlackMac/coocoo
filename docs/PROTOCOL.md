@@ -479,7 +479,16 @@ and does not fail `projects.add`.
   answer goes back by itself, so it need not reply with `coocoo_send`.
   A coordinator that ends its turn while agents still work for it has only an intermediate answer:
   it is reported as `ended a turn; agents still work for it, so its next answer is reported too`,
-  the report stays owed, and so on until nobody works for it. A coordinator's report also lists the
+  the report stays owed, and so on until nobody works for it. Coordinators that wait for each other
+  in a circle (over any number of hosts) pass each piece of news round once: an intermediate report
+  carries `trails` (per piece of news the coordinators it came `via`, whom they were waiting for as
+  `waits`, and `unread` when one had further reports to work through), and a turn started only by
+  intermediate reports whose news all came via this coordinator already is not reported. When its
+  own news comes back to a coordinator and neither it nor any other on the way waits for an agent
+  outside `via`, that report counts as final and the coordinator is owed nothing more, so its next
+  answer is final too and the circle dissolves. An intermediate report without `trails` (from a
+  daemon of 0.25 or earlier) starts a turn whose answer is not reported, unless it is a final one. The
+  trails a turn works on are kept as `news` in `meta.json`. A coordinator's report also lists the
   requests its agents have open in its chat. Agents on linked hosts report the same way (below).
   Not owed: messages to an agent that is itself owed a report by the sender (they answer its work), and
   reports themselves (no `coocoo_send`), so nothing loops; an answer collected with `coocoo_wait`

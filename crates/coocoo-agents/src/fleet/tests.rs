@@ -152,6 +152,7 @@ fn what_agents_write_cannot_pass_for_a_header() {
         request_id: None,
         host: Some("b".into()),
         more: false,
+        trails: Vec::new(),
         foreign: false,
     };
     let message = report_message(&[report], "h", true);

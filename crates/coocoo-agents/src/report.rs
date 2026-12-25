@@ -16,6 +16,12 @@
 //! - A coordinator that ends its turn while agents still work for it has not finished: its answer
 //!   is reported as an intermediate one ([`Report::more`]), and so is every further one until
 //!   nobody works for it any more.
+//! - Coordinators may wait for each other in a circle, across hosts. Every intermediate report
+//!   names the coordinators whose answers led to it ([`Trail`]), and one whose turn only brought
+//!   its own news back passes nothing on: each piece of news goes round once. When it comes back
+//!   and nobody in the circle waits for anyone outside it, nothing is left to wait for: the
+//!   coordinator it came back to is owed nothing more ([`State::take_news`]), so its next answer
+//!   is a final one, and so on around the circle.
 //! - Agents on linked hosts report the same way through [`crate::mailbox`].
 //! - Collecting the answer with `coocoo_wait` drops the report ([`Agents::report_collected`]).
 //! - A message to an agent that is itself owed a report by the sender is the answer to that
@@ -79,6 +85,20 @@ pub(crate) enum Outcome {
     Closed,
 }
 
+/// The way of one piece of news (a result, a user's message, a question) through coordinators
+/// that wait for each other.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Trail {
+    /// The coordinators that passed it on, by agent id.
+    via: Vec<String>,
+    /// Whom they were waiting for when they did.
+    waits: Vec<String>,
+    /// One of them had further reports to work through.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unread: bool,
+}
+
 /// A report due to the owner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +124,10 @@ pub(crate) struct Report {
     /// Agents still work for the reporting coordinator: its next answer is reported too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
+    /// What an intermediate report passes on, never nothing. Empty from a Coocoo that does not
+    /// say (0.25 and earlier): such a report is not passed on, as it may go round for ever.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trails: Vec<Trail>,
     /// The owner cannot act on what a [`Outcome::Waiting`] report asks: on a linked host only the
     /// Fleet Coordinator can, and only in coordinators' chats and where no coordinator is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -120,8 +144,57 @@ impl State {
         std::mem::take(&mut self.reports)
     }
 
+    /// This agent (`id`) starts a turn with `reports`: note what news its answer will pass on.
+    /// When its own news came back from a circle in which nobody works any more, `reports` are
+    /// final and nothing is owed to it.
+    fn take_news(&mut self, id: &str, reports: &mut [Report]) {
+        if reports.iter().any(|r| !r.more) {
+            self.news = None;
+            return;
+        }
+        let mut news: Vec<Trail> = Vec::new();
+        for trail in reports.iter_mut().flat_map(|r| std::mem::take(&mut r.trails)) {
+            if !news.contains(&trail) {
+                news.push(trail);
+            }
+        }
+        let at_rest = |t: &Trail| {
+            let within = |id: &String| t.via.contains(id);
+            !t.unread && t.via.iter().any(|v| v == id) && t.waits.iter().all(within) && self.awaiting.iter().all(|a| within(&a.agent_id))
+        };
+        if self.reports.is_empty() && news.iter().any(at_rest) {
+            self.awaiting.clear();
+            self.sync_awaiting();
+            reports.iter_mut().for_each(|r| r.more = false);
+            self.news = None;
+        } else {
+            self.news = Some(news);
+        }
+    }
+
+    /// The trails of an intermediate answer: of the news behind its turn, all that did not pass
+    /// through this agent before.
+    fn trails(&self, id: &str) -> Vec<Trail> {
+        let own = [Trail::default()];
+        let news = self.news.as_deref().unwrap_or(&own);
+        news.iter()
+            .filter(|t| !t.via.iter().any(|v| v == id))
+            .map(|t| {
+                let mut trail = t.clone();
+                trail.via.push(id.to_owned());
+                for a in &self.awaiting {
+                    if !trail.waits.contains(&a.agent_id) {
+                        trail.waits.push(a.agent_id.clone());
+                    }
+                }
+                trail.unread |= !self.reports.is_empty();
+                trail
+            })
+            .collect()
+    }
+
     /// The report of this agent's turn that just ended; `None` when it is not between turns
-    /// (another one started meanwhile).
+    /// (another one started meanwhile) or has nothing new to say ([`State::trails`]).
     fn turn_report(&self, agent_id: &str, stop: Option<PromptStatus>) -> Option<Report> {
         let outcome = match self.summary.status {
             AgentStatus::Error => Outcome::Error,
@@ -132,6 +205,10 @@ impl State {
         let more = self.summary.role == Some(AgentRole::Coordinator)
             && outcome == Outcome::Finished
             && (!self.awaiting.is_empty() || !self.reports.is_empty());
+        let trails = if more { self.trails(agent_id) } else { Vec::new() };
+        if more && trails.is_empty() {
+            return None;
+        }
         let mut text = self.last_output.clone();
         if self.summary.role == Some(AgentRole::Coordinator) && !self.relays.is_empty() {
             // What it passed on to the user, for a Fleet Coordinator to see.
@@ -151,6 +228,7 @@ impl State {
             request_id: None,
             host: None,
             more,
+            trails,
             foreign: false,
         })
     }
@@ -350,6 +428,7 @@ impl Agents {
             request_id: Some(request.id.clone()),
             host: None,
             more: false,
+            trails: Vec::new(),
             foreign: false,
         };
         if remote {
@@ -386,8 +465,7 @@ impl Agents {
         if taken.is_empty() {
             return None;
         }
-        self.changed(owner);
-        let reports: Vec<Report> = taken
+        let mut reports: Vec<Report> = taken
             .into_iter()
             .filter(|r| match (r.outcome, &r.request_id) {
                 // Dropped by `remote_request_resolved` when it closes.
@@ -397,6 +475,14 @@ impl Agents {
                 _ => true,
             })
             .collect();
+        if !reports.is_empty() {
+            let mut st = owner.state.lock();
+            // A turn that started meanwhile has news of its own.
+            if !st.busy() {
+                st.take_news(&owner.id, &mut reports);
+            }
+        }
+        self.changed(owner);
         if reports.is_empty() {
             return None;
         }
@@ -483,6 +569,9 @@ impl Agents {
         due
     }
 }
+
+#[cfg(test)]
+mod circles;
 
 #[cfg(test)]
 mod tests {
