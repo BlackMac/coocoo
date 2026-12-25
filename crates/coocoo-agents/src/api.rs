@@ -324,7 +324,7 @@ impl Agents {
                     return Err(ApiError::invalid("title must not be empty"));
                 }
                 let agent = self.get(&id)?;
-                self.rename(&agent, title);
+                self.rename(&agent, title).await;
                 ok(agent.summary())
             }
             "agents.pin" => {

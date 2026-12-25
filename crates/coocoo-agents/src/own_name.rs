@@ -61,19 +61,32 @@ impl Agents {
     }
 
     /// `agents.rename`: the user (or the Fleet Coordinator for them) names the agent.
-    pub(crate) fn rename(&self, agent: &Arc<Agent>, title: &str) {
-        {
+    pub(crate) async fn rename(&self, agent: &Arc<Agent>, title: &str) {
+        let outdated = {
             let mut st = agent.state.lock();
             st.named = true;
-            if st.summary.title != title {
-                st.summary.title = title.to_owned();
-                // Its process was told the old name; a later one gets the new one from the start.
-                if st.summary.role == Some(AgentRole::Coordinator) && st.is_live() {
-                    st.notices.push(format!("You were renamed for the user: your name is now “{}”. No reply needed; continue your task.", crate::report::title(title)));
-                }
-            }
-        }
+            let changed = std::mem::replace(&mut st.summary.title, title.to_owned()) != title;
+            changed && st.summary.role == Some(AgentRole::Coordinator) && st.is_live()
+        };
         self.changed(agent);
+        // At once: a shutdown writes only agents with a process, and a given name must not get lost.
+        let persisted = agent.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::write_meta(&persisted)).await;
+        if !outdated {
+            return;
+        }
+        // Its process was told the old name. An idle one is stopped and starts anew with the next
+        // message; one in a turn is told now. No prompt lands in between.
+        let _gate = agent.prompt_gate.lock().await;
+        self.restart_for_role(agent).await;
+        {
+            let mut st = agent.state.lock();
+            if !st.is_live() {
+                return;
+            }
+            let name = crate::report::title(&st.summary.title);
+            st.notices.push(format!("You were renamed for the user: your name is now “{name}”. No reply needed; continue your task."));
+        }
         self.deliver_notices(agent);
     }
 
@@ -203,8 +216,7 @@ mod tests {
         for given in ["Grace", TITLE] {
             let (agents, c, root) = setup();
             agents.handle_method("agents.rename", json!({ "id": "c", "title": given })).await.unwrap();
-            assert!(agents.rename_self("c", "Ada", false).is_err());
-            crate::write_meta(&c);
+            assert!(agents.rename_self("c", "Ada", false).is_err() && c.summary().title == given);
             let agents = start(&root);
             let c = agents.get("c").unwrap();
             assert!(agents.name_prompt(&c).contains(&format!("Your name is “{given}”")));

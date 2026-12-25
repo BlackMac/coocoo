@@ -112,7 +112,9 @@ impl Agents {
 
     async fn apply(self: &Arc<Self>, agent: &Arc<Agent>, p: &AgentSetParams, who: &str, notes: &mut Vec<String>) -> ApiResult<()> {
         let set = |method: &'static str, params: Value| Box::pin(self.handle_method(method, params));
-        if let Some(title) = &p.title {
+        if let Some(title) = p.title.as_deref().filter(|_| self.is_fleet_coordinator(&agent.id)) {
+            self.rename_self(&agent.id, title, true)?;
+        } else if let Some(title) = &p.title {
             set("agents.rename", json!({ "id": agent.id, "title": title })).await?;
         }
         if let Some(pinned) = p.pinned {
