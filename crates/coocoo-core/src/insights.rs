@@ -297,6 +297,11 @@ struct EventsParams {
 }
 
 #[derive(Deserialize)]
+struct SwarmParams {
+    days: u32,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AnalyzeParams {
     project_id: String,
@@ -343,6 +348,11 @@ impl App {
             "insights.events" => {
                 let EventsParams { query, limit } = params(p)?;
                 ok(self.events(query, limit.unwrap_or(10_000).clamp(1, 200_000)).await)
+            }
+            "insights.swarm" => {
+                let SwarmParams { days } = params(p)?;
+                let (insights, agents) = (self.insights.clone(), self.agents.summaries());
+                ok(tokio::task::spawn_blocking(move || insights.swarm(days, &agents)).await.map_err(ApiError::internal)?)
             }
             "insights.track" => {
                 let TrackParams { client_id, device: raw, events } = params(p)?;

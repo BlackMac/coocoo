@@ -7,6 +7,7 @@
 //! - [`git`]: commits per project, attributed to agents by [`usage`].
 //! - [`prompts`]: which of omp's user messages a person wrote.
 //! - [`usage`]: one host's part of the Stats tab ([`UsageReport`]).
+//! - [`swarm`]: one host's part of the Swarm view.
 //! - [`reconstruct`], [`workflows`]: the Workflows tab, mined once over every host's raw facts.
 //!
 //! Every host answers for its own data; the home daemon merges ([`UsageReport::merge`],
@@ -19,6 +20,7 @@ pub mod omp;
 pub mod prompts;
 pub mod reconstruct;
 pub mod report;
+pub mod swarm;
 pub mod time;
 pub mod tools;
 pub mod usage;
@@ -175,6 +177,16 @@ impl Insights {
             events.drain(..events.len() - limit);
         }
         (events, truncated)
+    }
+
+    /// This host's part of the Swarm view for the last `days` days. Blocking.
+    pub fn swarm(&self, days: u32, live: &[AgentSummary]) -> swarm::SwarmPart {
+        // Events logged in this very millisecond are part of it.
+        let to = coocoo_proto::util::now_ms() + 1;
+        let from = to - i64::from(days.clamp(1, swarm::MAX_DAYS)) * 86_400_000;
+        let events = self.log.read_kinds(swarm::read_from(from, to), to, Some(swarm::KINDS));
+        let part = swarm::count(&events, &self.ledger.agents(), live, from, to);
+        swarm::SwarmPart { log_since: self.log.since(), log_enabled: self.log.enabled(), ..part }
     }
 
     pub fn set_analyze(&self, record: AnalyzeRecord) {

@@ -123,6 +123,14 @@ impl EventLog {
 
     /// Events with `from <= ts < to`, oldest first (including buffered ones).
     pub fn read(&self, from: i64, to: i64) -> Vec<InsightEvent> {
+        self.read_kinds(from, to, None)
+    }
+
+    /// [`EventLog::read`] of these kinds only (`None`: all). Other lines are not even parsed.
+    pub fn read_kinds(&self, from: i64, to: i64, kinds: Option<&[&str]>) -> Vec<InsightEvent> {
+        // As `flush` writes it.
+        let marks: Option<Vec<String>> = kinds.map(|kinds| kinds.iter().map(|kind| format!("\"kind\":\"{kind}\"")).collect());
+        let wanted = |e: &InsightEvent| e.ts >= from && e.ts < to && kinds.is_none_or(|kinds| kinds.contains(&e.kind.as_str()));
         let mut events = Vec::new();
         {
             let _files = self.files.lock();
@@ -132,15 +140,18 @@ impl EventLog {
                 }
                 let Ok(file) = std::fs::File::open(&path) else { continue };
                 for line in BufReader::new(file).lines().map_while(Result::ok) {
+                    if marks.as_ref().is_some_and(|marks| !marks.iter().any(|mark| line.contains(mark.as_str()))) {
+                        continue;
+                    }
                     match serde_json::from_str::<InsightEvent>(&line) {
-                        Ok(e) if e.ts >= from && e.ts < to => events.push(e),
+                        Ok(e) if wanted(&e) => events.push(e),
                         Ok(_) => {}
                         Err(err) => tracing::debug!(%err, "skipping unreadable usage log line"),
                     }
                 }
             }
         }
-        events.extend(self.buffer.lock().iter().filter(|e| e.ts >= from && e.ts < to).cloned());
+        events.extend(self.buffer.lock().iter().filter(|e| wanted(e)).cloned());
         events.sort_by_key(|e| e.ts);
         events
     }
@@ -242,6 +253,9 @@ mod tests {
         assert!(dir.join("2026-09.jsonl").exists() && dir.join("2026-10.jsonl").exists());
         assert_eq!(log.read(1_790_812_800_000, i64::MAX).iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["b"]);
         assert_eq!(log.since(), Some(1_790_809_200_000));
+        log.record(event(1_790_816_400_000, "a.b"));
+        assert_eq!(log.read_kinds(0, i64::MAX, Some(&["a", "x"])).len(), 1, "from the files, whole names only");
+        assert_eq!(log.read_kinds(0, i64::MAX, Some(&["a.b"])).len(), 1, "from the buffer");
 
         log.set_enabled(false);
         log.record(event(1_790_816_400_001, "c"));
