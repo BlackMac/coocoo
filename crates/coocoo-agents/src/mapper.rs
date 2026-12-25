@@ -99,7 +99,9 @@ pub(crate) enum Effect {
     /// A run started (`agent_start`).
     AgentStart,
     /// One prompt completed (`prompt_result`).
-    PromptResult { status: PromptStatus, settled: bool, error: Option<String> },
+    PromptResult { request: Option<String>, status: PromptStatus, settled: bool, error: Option<String> },
+    /// The agent read a user message, here as omp has it.
+    Read(String),
     /// Nothing can wake the session any more (`session_settled`).
     Settled,
     /// A dialog the user has to answer.
@@ -289,7 +291,7 @@ impl Mapper {
                     PromptStatus::Aborted => notice(sink, ItemKind::Notice, "Aborted".to_owned()),
                     _ => {}
                 }
-                sink.effect(Effect::PromptResult { status: result.status, settled: result.session_settled, error });
+                sink.effect(Effect::PromptResult { request: result.id, status: result.status, settled: result.session_settled, error });
             }
             RpcNotification::SessionSettled(_) => {
                 self.flush(sink);
@@ -742,6 +744,14 @@ impl Mapper {
                 if user.synthetic == Some(true) {
                     return;
                 }
+                let read = match &user.content {
+                    Some(MessageContent::UserContentList(parts)) => {
+                        parts.iter().filter_map(|part| if let UserContent::Text(t) = part { t.text.as_deref() } else { None }).collect()
+                    }
+                    Some(MessageContent::String(text)) => text.clone(),
+                    None => String::new(),
+                };
+                sink.effect(Effect::Read(read));
                 let (text, images) = match user.content {
                     Some(MessageContent::UserContentList(parts)) => user_parts(parts),
                     Some(MessageContent::String(text)) => (text, Vec::new()),
@@ -1024,7 +1034,7 @@ mod tests {
             vec![
                 &Effect::AgentStart,
                 &Effect::Output("pong".into()),
-                &Effect::PromptResult { status: PromptStatus::Completed, settled: true, error: None },
+                &Effect::PromptResult { request: Some("p1".into()), status: PromptStatus::Completed, settled: true, error: None },
                 &Effect::Settled,
             ]
         );
@@ -1092,6 +1102,7 @@ mod tests {
         assert!(rec.effects.contains(&Effect::RetryStart { attempt: 1 }));
         assert!(rec.effects.contains(&Effect::RetryEnd { ok: false }));
         assert!(rec.effects.contains(&Effect::PromptResult {
+            request: Some("req_1".into()),
             status: PromptStatus::Error,
             settled: true,
             error: Some("overloaded".into())
@@ -1213,7 +1224,7 @@ mod tests {
                 other => format!("{other:?}"),
             })
             .collect();
-        assert_eq!(order, ["save 1-0.png 29", "upsert 1", "save 2-0.png 29", "upsert 2"]);
+        assert_eq!(order, ["Read(\"Look at this\")", "save 1-0.png 29", "upsert 1", "Read(\"\")", "save 2-0.png 29", "upsert 2"]);
         let items = rec.items();
         // The SVG is not stored and stays summarized in the text.
         assert_eq!(items[0].text.as_deref(), Some("Look at this\n[1 image]"));

@@ -27,6 +27,7 @@ mod image;
 mod long_message;
 mod mailbox;
 mod mapper;
+mod outbox;
 mod own_name;
 mod process;
 mod relay;
@@ -545,6 +546,7 @@ impl Agents {
     /// Returns `false` when the agent was in that state already.
     async fn stop_process(&self, agent: &Arc<Agent>, life: Life, note: Option<String>) -> ApiResult<bool> {
         let _lifecycle = agent.lifecycle.lock().await;
+        self.hold_outbox(agent).await;
         let (proc, requests) = {
             let mut st = agent.state.lock();
             if st.deleted {
@@ -597,7 +599,8 @@ fn load_agents(root: &Path) -> HashMap<String, Arc<Agent>> {
             }
         };
         let before = meta.summary.status;
-        let state = State::from_meta(meta);
+        let mut state = State::from_meta(meta);
+        state.outbox = outbox::load(&dir);
         let rewrite = state.summary.status != before;
         let agent = Arc::new(Agent::new(dir, state));
         if rewrite {

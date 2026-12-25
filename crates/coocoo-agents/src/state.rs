@@ -16,6 +16,7 @@ use omp_rpc::{Client, ImageContent, PromptStatus};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::outbox::Outbox;
 use crate::relay::RelayAgain;
 use crate::report::{Awaited, Report, Trail};
 use crate::timeline::Timeline;
@@ -46,7 +47,7 @@ pub(crate) struct Proc {
 }
 
 /// How a prompt reaches an agent that is in a turn; an idle agent starts a turn either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Delivery {
     /// After the current turn ends.
     #[serde(rename = "followUp")]
@@ -61,7 +62,7 @@ pub(crate) enum Delivery {
     Aside,
 }
 
-/// A prompt accepted before the process was ready.
+/// A prompt for an agent.
 pub(crate) struct PendingPrompt {
     pub message: String,
     pub images: Option<Vec<ImageContent>>,
@@ -253,7 +254,8 @@ pub(crate) struct State {
     /// Running wait calls by timeline item id, short ([`crate::wait::brief`]).
     pub waits: BTreeMap<String, ToolWait>,
     pub idle_since: Instant,
-    pub pending: Vec<PendingPrompt>,
+    /// Messages accepted for the agent that it has not read yet.
+    pub outbox: Outbox,
     pub deleted: bool,
     pub restart: Option<RestartMark>,
     pub turn: Option<Turn>,
@@ -316,7 +318,7 @@ impl State {
             subagents: HashSet::new(),
             waits: BTreeMap::new(),
             idle_since: Instant::now(),
-            pending: Vec::new(),
+            outbox: Outbox::default(),
             deleted: false,
             restart: None,
             turn: None,
@@ -411,7 +413,12 @@ impl State {
 
     /// Between turns: no prompt on its way, no dialog open, no subagent running.
     pub fn quiet(&self) -> bool {
-        !self.busy() && self.requests.is_empty() && self.subagents.is_empty() && self.pending.is_empty() && self.life != Life::Starting
+        !self.busy() && self.requests.is_empty() && self.subagents.is_empty() && self.life != Life::Starting
+    }
+
+    /// Where a message sent to the agent may have ended up: its session, and the one before.
+    pub fn session_files(&self) -> Vec<PathBuf> {
+        self.summary.session_file.iter().chain(self.past_sessions.last().map(|s| &s.file)).map(PathBuf::from).collect()
     }
 
     /// Whether a prompt asking for `mode` starts a fresh session now. Never while the agent is
@@ -477,11 +484,18 @@ impl State {
     }
 
     pub fn detail(&self) -> AgentDetail {
+        // What omp has queued, and what waits here: for a turn to begin, or for the next process.
+        let (mut queued_steering, mut queued_follow_up) = (self.queued_steering.clone(), self.queued_follow_up.clone());
+        if self.life != Life::Starting {
+            let (steering, follow_up) = self.outbox.waiting(self.is_live());
+            queued_steering.extend(steering);
+            queued_follow_up.extend(follow_up);
+        }
         AgentDetail {
             summary: self.summary.clone(),
             todos: self.todos.clone(),
-            queued_steering: self.queued_steering.clone(),
-            queued_follow_up: self.queued_follow_up.clone(),
+            queued_steering,
+            queued_follow_up,
             queued_live_steered: self.queued_live_steered,
             requests: self.requests.iter().chain(&self.relays).cloned().collect(),
             context_window: self.context_window,
@@ -649,7 +663,7 @@ impl State {
         self.turn = None;
         self.fallback_pending = false;
         self.spawn_versions.clear();
-        self.pending.clear();
+        self.outbox.landed();
         self.queued_steering.clear();
         self.queued_follow_up.clear();
         self.queued_live_steered = 0;
@@ -688,10 +702,15 @@ pub(crate) struct Agent {
     /// Held while a prompt is accepted, and through a switch to a fresh session, so no other
     /// prompt lands between the sessions.
     pub prompt_gate: tokio::sync::Mutex<()>,
+    /// Held from accepting a prompt until omp has it (taken before `prompt_gate`), so prompts
+    /// reach omp in the order they were accepted.
+    pub sending: tokio::sync::Mutex<()>,
     /// An `agent.updated` emit + `meta.json` write is scheduled.
     pub flush_scheduled: AtomicBool,
     /// Serializes `meta.json` writes against each other and against deletion.
     pub meta_write: Mutex<()>,
+    /// The same for `outbox.json`.
+    pub outbox_write: Mutex<()>,
     /// A state refresh task is running.
     pub refresh_running: AtomicBool,
     /// Requested refresh kinds (`process::REFRESH_*` bits) not yet picked up by that task.
@@ -707,8 +726,10 @@ impl Agent {
             state: Mutex::new(state),
             lifecycle: tokio::sync::Mutex::new(()),
             prompt_gate: tokio::sync::Mutex::new(()),
+            sending: tokio::sync::Mutex::new(()),
             flush_scheduled: AtomicBool::new(false),
             meta_write: Mutex::new(()),
+            outbox_write: Mutex::new(()),
             refresh_running: AtomicBool::new(false),
             refresh_pending: AtomicU8::new(0),
         }

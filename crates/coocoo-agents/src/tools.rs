@@ -178,6 +178,8 @@ impl ToolEnv {
     ) -> Result<(Value, String), HostToolError> {
         const REPORTS: &str = "Coocoo reports to you by itself (a message with its status and final answer) when it ends the turn this caused. Tell the user what you handed out and end your turn; do not block in coocoo_wait.";
         const ANSWER: &str = "It handed work to you, so this message is your answer to it: no report comes back.";
+        const QUEUED: &str = "It is in a turn and reads the message when that ends.";
+        let queued = |result: &Value, next: &str| if result["queued"] == true { format!("{QUEUED} {next}") } else { next.to_owned() };
         let agents = self.agents.upgrade().filter(|agents| self.gets_reports(agents));
         let find = |result: &Value| target.or_else(|| result[created].as_str()).map(str::to_owned);
         let (Some(agents), Some(host)) = (&agents, host) else {
@@ -187,13 +189,15 @@ impl ToolEnv {
                 (Some(_), _) => ANSWER,
                 (None, _) => wait_hint,
             };
-            return Ok((result, next.to_owned()));
+            let next = queued(&result, next);
+            return Ok((result, next));
         };
         // Asked first: a daemon without reports would ignore `report` silently.
         match self.handle.block_on(agents.fetch_mail(host)) {
             Ok(()) => {}
             Err(err) if err.code == "unknown_method" => {
                 let result = self.call(Some(host.to_owned()), method, params)?;
+                // An older Coocoo does not say `queued`.
                 return Ok((result, format!("Its host runs an older Coocoo that sends no reports to other hosts. {wait_hint}")));
             }
             Err(err) => return Err(Box::new(err)),
@@ -225,7 +229,9 @@ impl ToolEnv {
         self.handle.spawn(async move {
             let _ = me.fetch_mail(&host).await;
         });
-        Ok((result?, next.to_owned()))
+        let result = result?;
+        let next = queued(&result, next);
+        Ok((result, next))
     }
 
     fn hosts(&self) -> ToolResult {
@@ -2602,7 +2608,9 @@ Without a column the card goes to the bottom of todo: use that only for work the
             ),
         ]);
     }
-    tools
+    // Several messages to an agent arrive in the order they were sent.
+    let receiver = |args: &Map<String, Value>| Some(format!("{} {}", args.get("host").and_then(Value::as_str).unwrap_or_default(), args.get("agentId")?.as_str()?));
+    tools.into_iter().map(|tool| if tool.definition().name == "coocoo_send" { tool.in_order(receiver) } else { tool }).collect()
 }
 
 /// Appended to every agent's system prompt: the tool description alone does not get the summary

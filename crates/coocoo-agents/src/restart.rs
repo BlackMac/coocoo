@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use coocoo_proto::ApiResult;
 
-use crate::state::{Agent, Delivery, PendingPrompt, RestartMark};
+use crate::state::{Agent, Delivery, Life, PendingPrompt, RestartMark};
 use crate::{Agents, write_meta};
 
 /// How often the drain re-checks whether the asked agents ended their turns.
@@ -92,7 +92,7 @@ impl Agents {
         self.changed(agent);
         self.record_own_prompt(&agent.id, PAUSE);
         let prompt = PendingPrompt { message: PAUSE.to_owned(), images: None, delivery: Delivery::Steer };
-        self.send_prompt(agent, client, prompt).await
+        self.send_prompt(agent, client, prompt, None).await
     }
 
     /// After a start: tell every agent the previous daemon paused or interrupted that the restart
@@ -102,6 +102,19 @@ impl Agents {
         self.relays_after_restart();
         // Before the marks are taken: what a resumed agent is due goes out at its turn end.
         self.reports_after_restart();
+        // What an agent had not read when the last daemon ended; a marked one gets it below.
+        let agents: Vec<Arc<Agent>> = self.agents.read().values().cloned().collect();
+        for agent in agents {
+            let waiting = {
+                let mut st = agent.state.lock();
+                // Told anew, if so.
+                st.outbox.retain(|e| e.message != RESUMED_PAUSED && e.message != RESUMED_INTERRUPTED);
+                st.restart.is_none() && st.life != Life::Stopped && st.outbox.due()
+            };
+            if waiting {
+                self.wake_waiting(&agent, false);
+            }
+        }
         let marked: Vec<(Arc<Agent>, RestartMark)> = self
             .agents
             .read()
