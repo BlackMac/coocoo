@@ -845,7 +845,7 @@ a text that begins like one of Coocoo's own messages (header of a message or rep
 restart, secret, daily round, card …) is not a person's, and neither is one whose nearest cause in
 the 10 minutes before is a schedule, a card or the start by another agent. What is left counts as a
 person's: prompts older than the log and text typed in a terminal outside Coocoo. omp checks a
-handoff note or Forum notice in front of a prompt with it, so such a prompt counts but is never
+handoff note, Forum notice or the news of a coordinator's name in front of a prompt with it, so such a prompt counts but is never
 `flagged`.
 
 **Tool errors.** `insights.tools` counts the calls in omp's `tool_calls` over all omp sessions of a

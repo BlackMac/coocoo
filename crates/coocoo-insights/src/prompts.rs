@@ -107,16 +107,21 @@ pub fn by_person(prompts: &[Prompt], causes: &[Cause]) -> Vec<bool> {
         .collect()
 }
 
+/// How Coocoo tells a coordinator its new name (`own_name.rs` in `coocoo-agents`).
+const RENAMED: &str = "[Coocoo: you were renamed for the user, your name is now “";
+
 fn utf16(text: &str) -> u64 {
     text.chars().map(|c| c.len_utf16() as u64).sum()
 }
 
 /// `text` without the notes Coocoo puts in front of a message: the handoff of a fresh session
-/// (outermost) and mentions in the Forum.
+/// (outermost), mentions in the Forum and a coordinator's new name.
 pub fn without_notes(text: &str) -> &str {
-    const NOTES: [(&str, &str); 2] = [
+    const NOTES: [(&str, &str); 3] = [
         ("[Coocoo handoff: ", "[End of the handoff; the user's message follows.]"),
         ("[Coocoo Forum: ", "[End of the Forum notice; the message to you follows.]"),
+        // Not what a coordinator is told in a turn, which goes on behind it on the same line.
+        (RENAMED, "”.]\n\n"),
     ];
     NOTES.iter().fold(text, |text, (open, close)| match text.find(close) {
         Some(at) if text.starts_with(open) => text[at + close.len()..].trim_start(),
@@ -133,9 +138,10 @@ fn is_automatic(text: &str) -> bool {
         ("(Coocoo did not verify the sender named here.) [Message from the Fleet Coordinator", "]"),
         ("[Report from agent “", "]"),
     ];
-    const OPENINGS: [&str; 10] = [
+    const OPENINGS: [&str; 11] = [
         "[Coocoo daily round]",
         "[Coocoo Forum: ",
+        RENAMED,
         "Coocoo is restarting (its daemon is being redeployed)",
         "Coocoo has restarted and is back. ",
         "Coocoo restarted your session: the secret",
@@ -231,6 +237,12 @@ mod tests {
         assert_eq!(without_notes(&format!("{note}go on")), "go on");
         let events = [prompted(T, Actor::User, "go on"), prompted(T + 5, Actor::Agent, "something else")];
         assert_eq!(check(&events, &[(T + 100, &format!("{note}go on")), (T + 200, &format!("{note}{MESSAGE}"))]), [true, false]);
+        // The news of its name: in front of a prompt, or alone in a turn.
+        let renamed = "[Coocoo: you were renamed for the user, your name is now “Ada”.]";
+        let own = format!("{renamed} No reply needed; continue your task.");
+        assert_eq!(check(&events, &[(T + 100, &format!("{note}{renamed}\n\ngo on")), (T + 200, &own)]), [true, false]);
+        let told = event("prompt.daemon", T + 1, Actor::Daemon, json!({ "chars": own.chars().count() }));
+        assert_eq!(check(&[prompted(T, Actor::User, "go on"), told], &[(T + 100, "go on"), (T + 200, &own)]), [true, false]);
         let quoted = "What is [End of the handoff; the user's message follows.] for?";
         assert_eq!(without_notes(quoted), quoted);
     }

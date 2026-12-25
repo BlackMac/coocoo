@@ -41,6 +41,7 @@ pub(crate) fn clean_name(name: &str) -> ApiResult<String> {
     Ok(name)
 }
 
+/// The statistics know these texts too (`prompts.rs` in `coocoo-insights`).
 const NOTE_OPEN: &str = "[Coocoo: you were renamed for the user, your name is now “";
 const NOTE_CLOSE: &str = "”.]";
 
