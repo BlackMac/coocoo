@@ -253,7 +253,7 @@ fn quoted(text: &str) -> String {
 }
 
 /// The message that brings `reports` to their owner; `host` is this host's id. `quote`: what the
-/// agents wrote is quoted line by line (for the Fleet Coordinator, whose word counts everywhere).
+/// agents wrote is quoted line by line (for the Fleet Coordinator and the Improver, whose word counts elsewhere).
 pub(crate) fn report_message(reports: &[Report], host: &str, quote: bool) -> String {
     let theirs = |text: &str| if quote { quoted(text) } else { text.trim().to_owned() };
     let parts: Vec<String> = reports
@@ -435,14 +435,17 @@ impl Agents {
             let foreign = !self.fleet_may_act(&agent.summary());
             self.mail_report(&agent.id, &Report { text: Some(waiting_text(lead.as_deref(), request, !foreign)), foreign, ..report.clone() });
         }
+        let asking = agent.summary();
         for owner in owners {
+            let foreign = !self.may_act_for(&owner.summary(), &asking);
+            let report = if foreign { Report { text: Some(waiting_text(lead.as_deref(), request, false)), foreign, ..report.clone() } } else { report.clone() };
             let told = {
                 let mut st = owner.state.lock();
                 let quiet = st.awaiting.iter().find(|a| a.agent_id == agent.id).map(|a| a.quiet);
                 let known = st.reports.iter().any(|r| r.agent_id == agent.id && r.request_id.as_deref() == Some(request.id.as_str()));
                 match quiet {
                     Some(quiet) if !known => {
-                        st.reports.push(Report { quiet, ..report.clone() });
+                        st.reports.push(Report { quiet, ..report });
                         true
                     }
                     _ => false,
@@ -453,6 +456,15 @@ impl Agents {
                 self.deliver_reports(&owner);
             }
         }
+    }
+
+    /// Whether `owner` may answer or pass on what `asking` asks, which works for it.
+    fn may_act_for(&self, owner: &coocoo_proto::AgentSummary, asking: &coocoo_proto::AgentSummary) -> bool {
+        // A persona's assistant: whoever it started.
+        owner.role != Some(AgentRole::Coordinator)
+            || owner.project_id == asking.project_id
+            || (self.is_fleet_coordinator(&owner.id) && self.fleet_may_act(asking))
+            || self.improver_started(&owner.id, asking)
     }
 
     /// Take the reports due to `owner` now and the message that carries them. A waiting report
@@ -486,7 +498,7 @@ impl Agents {
         if reports.is_empty() {
             return None;
         }
-        let message = report_message(&reports, self.host_id(), self.is_fleet_coordinator(&owner.id));
+        let message = report_message(&reports, self.host_id(), self.is_fleet_coordinator(&owner.id) || self.is_improver(&owner.id));
         Some((reports, message))
     }
 

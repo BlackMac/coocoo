@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use coocoo_proto::insights::TOOL_AGENT;
 use coocoo_proto::util::{now_ms, preview};
-use coocoo_proto::{AgentSummary, ApiError, DoneAction, Emitter, ItemKind, Orchestrator, TaskSummary, UiRequest, Worktree, events};
+use coocoo_proto::{AgentSummary, ApiError, DoneAction, Emitter, ImproverMode, ItemKind, Orchestrator, TaskSummary, UiRequest, Worktree, events};
 use omp_rpc::{HostTool, HostToolContext, HostToolError, HostToolOutput, ToolLoadMode};
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
@@ -373,6 +373,13 @@ impl ToolEnv {
         let project = str_arg(&args, "projectId");
         let cwd = str_arg(&args, "cwd");
         let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
+        let finding = self.finding(&agents, &args, host.as_deref(), true)?;
+        if finding.is_some() {
+            if card_id.is_some() {
+                return Err(err("a card waits for the user or the project's coordinator: give the task in `prompt`"));
+            }
+            params["prompt"] = Value::String(crate::improver::task(&prompt));
+        }
         match (project, cwd) {
             (None, None) => {
                 // Default to the caller's own project/directory on this host.
@@ -437,6 +444,9 @@ impl ToolEnv {
         }
         let (summary, next) =
             self.hand_out(host.as_deref(), "agents.create", params, None, "id", "Call coocoo_wait with this agentId (and host) to get its answer.")?;
+        if let (Some(finding), Some(id)) = (finding, summary["id"].as_str()) {
+            agents.improver_handed_out(&finding, host.as_deref(), id);
+        }
         let mut result = json!({
             "agentId": summary["id"],
             "host": summary["hostId"],
@@ -448,6 +458,24 @@ impl ToolEnv {
         });
         self.note_shared_working_copy(&agents, host.as_deref(), &mut result);
         Ok(text(&result))
+    }
+
+    /// The finding the Improver hands work out for (`finding`), once it may; `needed`: it must name
+    /// one. `None` for every other agent, and for the Improver's plain messages.
+    fn finding(&self, agents: &Agents, args: &Map<String, Value>, host: Option<&str>, needed: bool) -> Result<Option<String>, HostToolError> {
+        let named = str_arg(args, "finding");
+        if named.is_none() && !(needed && agents.is_improver(&self.agent_id)) {
+            return Ok(None);
+        }
+        let finding = agents.improver_may_hand_out(&self.agent_id, named.as_deref()).map_err(|e| Box::new(e) as HostToolError)?;
+        if let Some(host) = host {
+            // An older one would not check who sends it, one that follows another Improver refuses.
+            let state = self.fleet_call(Some(host.to_owned()), "improver.get", json!({}))?;
+            if state.pointer("/role/agentId").and_then(Value::as_str) != Some(self.agent_id.as_str()) {
+                return Err(err(format!("host {host} does not follow you as the Improver, so nothing was handed out there; the user sees why in Settings")));
+            }
+        }
+        Ok(Some(finding))
     }
 
     /// Add `workingCopy` to a `coocoo_spawn` result when the started agent shares this agent's
@@ -473,6 +501,10 @@ impl ToolEnv {
             Some(mode @ ("aside" | "steer")) => mode,
             Some(other) => return Err(err(format!("unknown mode `{other}`; use `followUp`, `aside` or `steer`"))),
         };
+        let finding = match self.agents.upgrade() {
+            Some(agents) => self.finding(&agents, &args, host.as_deref(), false)?,
+            None => None,
+        };
         // The receiver gets it as a user message: say which agent sent it.
         let title = self.agents.upgrade().and_then(|agents| agents.summary(&self.agent_id)).map(|me| me.title);
         let from = match title {
@@ -487,9 +519,15 @@ impl ToolEnv {
             self.agent_id,
             self.orchestrator.local_host_id()
         );
-        let prompt = json!({ "id": id, "message": message, "mode": mode });
+        let mut prompt = json!({ "id": id, "message": message, "mode": mode });
+        if finding.is_some() {
+            prompt["order"] = json!(true);
+        }
         let (_, next) = self.hand_out(host.as_deref(), "agents.prompt", prompt, Some(&id), "", "Call coocoo_wait to get its answer.")?;
-        Ok(HostToolOutput::Text(format!("Message delivered to agent {id}. {next}")))
+        if let (Some(finding), Some(agents)) = (&finding, self.agents.upgrade()) {
+            agents.improver_handed_out(finding, host.as_deref(), &id);
+        }
+        Ok(HostToolOutput::Text(format!("{} delivered to agent {id}. {next}", if finding.is_some() { "Order" } else { "Message" })))
     }
 
     /// `coocoo_models`: what a coordinator may choose from for the agents it starts.
@@ -512,6 +550,31 @@ impl ToolEnv {
             "models": list,
             "thinking": "off, minimal, low, medium, high, xhigh (models with reasoning=false take none; a model may map a level it lacks to its nearest)",
         })))
+    }
+
+    /// `coocoo_improver`: the Improver's findings, posts and orders.
+    fn improver(&self, args: Map<String, Value>) -> ToolResult {
+        let method = match required(&args, "action")?.as_str() {
+            "overview" => "improver.overview",
+            "findings" => "improver.findings",
+            "finding_add" => "improver.findingAdd",
+            "finding_start" => "improver.findingStart",
+            "finding_note" => "improver.findingNote",
+            "finding_close" => "improver.findingClose",
+            "posts" => "improver.posts",
+            "post" => "improver.postAdd",
+            "orders" => "improver.orders",
+            "order_done" => "improver.orderDone",
+            other => return Err(err(format!("unknown action `{other}`"))),
+        };
+        let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
+        let params: Map<String, Value> = args.into_iter().filter(|(key, value)| key != "action" && !value.is_null()).collect();
+        Ok(text(&agents.improver_readable(self.call(None, method, Value::Object(params))?)))
+    }
+
+    /// Whether this agent is the Improver, whose way to other projects' boards is its own.
+    fn is_improver(&self) -> bool {
+        self.agents.upgrade().is_some_and(|agents| agents.is_improver(&self.agent_id))
     }
 
     /// `coocoo_rename_self`: a coordinator names itself.
@@ -621,7 +684,7 @@ impl ToolEnv {
     fn elsewhere(&self, args: &Map<String, Value>) -> Result<Option<Elsewhere>, HostToolError> {
         let host = self.host(args);
         let Some(project) = str_arg(args, "projectId") else {
-            return if host.is_none() { Ok(None) } else { Err(err("`host` needs a `projectId` on it, which coocoo_coordinators lists")) };
+            return if host.is_none() { Ok(None) } else { Err(err("`host` needs a `projectId` on it, which coocoo_projects with `host` lists")) };
         };
         if host.is_none() && self.project_id().is_ok_and(|own| own == project) {
             return Ok(None);
@@ -1085,7 +1148,8 @@ impl ToolEnv {
             at => at,
         };
         if let Some(at) = at {
-            let board = self.fleet_call(at.host.clone(), "fleet.board", at.params(&args, PAGE))?;
+            let method = if self.is_improver() { "improver.board" } else { "fleet.board" };
+            let board = self.fleet_call(at.host.clone(), method, at.params(&args, PAGE))?;
             return Ok(HostToolOutput::Text(crate::fleet::board_text(&board)));
         }
         let board = self.call(None, "boards.get", json!({ "projectId": self.project_id()? }))?;
@@ -1138,7 +1202,8 @@ impl ToolEnv {
     fn kanban_add(&self, args: Map<String, Value>) -> ToolResult {
         if let Some(at) = self.change_elsewhere(&args)? {
             required(&args, "title")?;
-            return Ok(text(&self.set_elsewhere(&at, "Board", "fleet.cardAdd", &args, &["title", "body", "column", "topic"])?));
+            let method = if self.is_improver() { "improver.cardAdd" } else { "fleet.cardAdd" };
+            return Ok(text(&self.set_elsewhere(&at, "Board", method, &args, &["title", "body", "column", "topic"])?));
         }
         let mut params = json!({ "projectId": self.project_id()?, "title": required(&args, "title")?, "agentId": self.agent_id });
         for key in ["body", "column", "topic"] {
@@ -1852,19 +1917,24 @@ const COLUMNS: &[&str] = &["inbox", "todo", "doing", "done"];
 
 const HOST_PROP: &str = "Host id from coocoo_hosts; omit for this machine.";
 
-/// The orchestration tools for agent `agent_id`; `done_action` is its board's current setting.
-/// An agent that manages others (`manages`: a coordinator, a persona's assistant) also gets the
-/// tools to archive and delete them, the Fleet Coordinator (`fleet`) those for the other
-/// coordinators; `forum`: its project uses the Forum. Every tool checks the role again when it is called.
-pub(crate) fn host_tools(
-    agents: &Arc<Agents>,
-    agent_id: &str,
-    orchestrator: Arc<dyn Orchestrator>,
-    done_action: DoneAction,
-    manages: Manages,
-    fleet: bool,
-    forum: bool,
-) -> Vec<HostTool> {
+/// What decides which tools an agent gets.
+pub(crate) struct Offer {
+    /// Its board's current setting.
+    pub done_action: DoneAction,
+    /// An agent that manages others (a coordinator, a persona's assistant) gets the tools to
+    /// archive and delete them.
+    pub manages: Manages,
+    /// The Fleet Coordinator gets those for the other coordinators.
+    pub fleet: bool,
+    /// The Improver gets the one for its data, and fewer of the others.
+    pub improver: Option<ImproverMode>,
+    /// Its project uses the Forum.
+    pub forum: bool,
+}
+
+/// The orchestration tools for agent `agent_id`. Every tool checks the role again when it is called.
+pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc<dyn Orchestrator>, offer: Offer) -> Vec<HostTool> {
+    let Offer { done_action, manages, fleet, improver, forum } = offer;
     let env = Arc::new(ToolEnv {
         agents: Arc::downgrade(agents),
         orchestrator,
@@ -1905,16 +1975,28 @@ pub(crate) fn host_tools(
         parameters
     };
     // Its board and schedule tools reach every project.
-    let across = |parameters: Value, extra: Value| {
-        let mut place = json!({
-            "projectId": { "type": "string", "description": "Another project than yours." },
-            "host": { "type": "string", "description": "Its host, when not this one." }
-        });
-        if let Some(place) = place.as_object_mut() {
-            place.extend(schema(extra));
+    let place = json!({
+        "projectId": { "type": "string", "description": "Another project than yours." },
+        "host": { "type": "string", "description": "Its host, when not this one." }
+    });
+    let across = |parameters: Value, extra: Value| with(with(parameters, place.clone()), extra);
+    // Those the Improver uses for other projects too.
+    let extended = |mut parameters: Value, extra: Value| {
+        if improver.is_some() && let Some(properties) = parameters["properties"].as_object_mut() {
+            properties.extend(schema(extra));
         }
-        with(parameters, place)
+        parameters
     };
+    let arranges = improver == Some(ImproverMode::Arrange);
+    let for_finding = |parameters: Value, description: &str| {
+        if arranges { extended(parameters, json!({ "finding": { "type": "string", "description": description } })) } else { parameters }
+    };
+    let pages = json!({
+        "column": { "type": "string", "enum": COLUMNS },
+        "after": { "type": "string", "description": "Go on behind this card." },
+        "cardId": { "type": "string", "description": "Only this card, in full." },
+        "offset": { "type": "integer", "description": "With cardId: go on after so many characters." }
+    });
     let mut tools = vec![
         tool(
             "coocoo_hosts",
@@ -1953,7 +2035,7 @@ pub(crate) fn host_tools(
             "coocoo_spawn",
             "Spawn agent",
             spawn_doc,
-            with(json!({
+            for_finding(with(json!({
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Complete, self-contained task for the new agent; it does not see your conversation. Not needed with cardId." },
@@ -1967,14 +2049,14 @@ pub(crate) fn host_tools(
                     "thinking": { "type": "string", "description": "Thinking level (off, minimal, low, medium, high, xhigh); default is the host's." }
                 },
                 "additionalProperties": false
-            }), json!({ "rule": rule_prop })),
+            }), json!({ "rule": rule_prop })), "Required: the finding this work is for, whose change is under way."),
             |env, args, _| env.spawn(args),
         ),
         tool(
             "coocoo_send",
             "Message agent",
             send_doc,
-            json!({
+            for_finding(json!({
                 "type": "object",
                 "properties": {
                     "agentId": { "type": "string" },
@@ -1984,7 +2066,7 @@ pub(crate) fn host_tools(
                 },
                 "required": ["agentId", "message"],
                 "additionalProperties": false
-            }),
+            }), "Makes the message an order to a project's coordinator, for this finding, whose change is under way. Without it the message is information."),
             |env, args, _| env.send(args),
         ),
         tool(
@@ -2062,11 +2144,8 @@ pub(crate) fn host_tools(
             "kanban_list",
             "Kanban board",
             "List the cards on your project's Kanban board by column with the agent working on each (inbox: suggestions from external sources the user has not accepted yet; todo: the user's queue, top first; doing; done).",
-            across(json!({ "type": "object", "properties": {}, "additionalProperties": false }), json!({
-                "column": { "type": "string", "enum": COLUMNS },
-                "after": { "type": "string", "description": "Go on behind this card." },
-                "cardId": { "type": "string", "description": "Only this card, in full." },
-                "offset": { "type": "integer", "description": "With cardId: go on after so many characters." }
+            extended(across(json!({ "type": "object", "properties": {}, "additionalProperties": false }), pages.clone()), json!({
+                "projectId": place["projectId"], "host": place["host"], "column": pages["column"], "after": pages["after"], "cardId": pages["cardId"], "offset": pages["offset"]
             })),
             |env, args, _| env.kanban_list(args),
         ),
@@ -2076,7 +2155,7 @@ pub(crate) fn host_tools(
             "Add a card to your project's Kanban board. Suggestions the user did not ask for (follow-ups, ideas, problems you noticed outside your task; in unattended runs also problems with your task or environment, such as a missing file, a credential that does not work or a tool that fails silently) go to the inbox (column: inbox, newest on top), where the user moves them to todo or deletes them. \
 An inbox helps only while someone can still read it: when kanban_list shows a card on the same matter, extend that one with kanban_edit instead. Reports that recur (a weekly scorecard, the latest release, a run's approval request) get a `topic`, so each replaces the previous one instead of piling up. \
 Without a column the card goes to the bottom of todo: use that only for work the user asked you to queue.",
-            across(json!({
+            extended(across(json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
@@ -2086,7 +2165,10 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 },
                 "required": ["title"],
                 "additionalProperties": false
-            }), json!({ "rule": rule_prop })),
+            }), json!({ "rule": rule_prop })), json!({
+                "projectId": { "type": "string", "description": "Another project than yours: the card goes into its inbox." },
+                "host": place["host"]
+            })),
             |env, args, _| env.kanban_add(args),
         ),
         tool(
@@ -2433,6 +2515,55 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 "additionalProperties": false
             }),
             |env, args, _| env.rename_self(args),
+        ));
+    }
+    if let Some(mode) = improver {
+        tools.retain(|tool| !crate::improver::left_out(mode, &tool.definition().name));
+        let measure = json!({
+            "type": "object",
+            "properties": {
+                "value": { "type": "string", "description": "E.g. `30 of 150 calls (20 %)`." },
+                "source": { "type": "string", "description": "How to get it again." },
+                "period": { "type": "string" }
+            },
+            "additionalProperties": false
+        });
+        tools.push(tool(
+            "coocoo_improver",
+            "Findings and posts",
+            "Your findings and posts as the Improver, which Coocoo keeps. Actions: `overview` (what is under way, checks due, open orders, reactions to posts); `findings`, `posts`, `orders` list them, latest first (`offset` goes on); `finding_add` (`text`: what you noticed, `host`, `projectId`, `before`); `finding_start` when a change begins (`id`, `change`, `by`: who carries it out, `checkAt`); `finding_note` (`id`, `text`; `checkAt` puts the check off); `finding_close` (`id`, `result`, `after`; `dropped` with `text`: why); `post` (`kind`, `title`, `text`, `metric`, `details`, `host`, `projectId`, `follows`, `finding`); `order_done` (`id`, `text`: what came of it).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["overview", "findings", "finding_add", "finding_start", "finding_note", "finding_close", "posts", "post", "orders", "order_done"] },
+                    "id": { "type": "string" },
+                    "text": { "type": "string", "description": "In a post at most 240 characters." },
+                    "host": { "type": "string", "description": "Where: a host id, or `all`." },
+                    "projectId": { "type": "string" },
+                    "before": measure,
+                    "after": measure,
+                    "change": { "type": "string" },
+                    "by": { "type": "string" },
+                    "checkAt": { "type": "string", "description": "When you measure again: ISO 8601 date or date-time." },
+                    "result": { "type": "string", "enum": ["helped", "didNotHelp", "takenBack", "dropped"] },
+                    "state": { "type": "string", "enum": ["open", "running", "closed"], "description": "Only findings in this state." },
+                    "kind": { "type": "string", "enum": ["finding", "order", "result", "question"] },
+                    "title": { "type": "string", "description": "At most 60 characters." },
+                    "metric": {
+                        "type": "object",
+                        "properties": { "value": { "type": "string" }, "before": { "type": "string" }, "label": { "type": "string" } },
+                        "required": ["value", "label"],
+                        "additionalProperties": false
+                    },
+                    "details": { "type": "string", "description": "Markdown: the evidence." },
+                    "follows": { "type": "string", "description": "Id of the earlier post this one goes on with." },
+                    "finding": { "type": "string", "description": "Id of the finding the post is about." },
+                    "offset": { "type": "integer" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            |env, args, _| env.improver(args),
         ));
     }
     if fleet {

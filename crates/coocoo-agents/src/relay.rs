@@ -569,7 +569,7 @@ impl Agents {
         let title = agent.summary().title;
         for RelayAgain { owner_id, host, note } in again {
             if let Some(host) = host {
-                if self.follows(&host, &owner_id) {
+                if self.follows(crate::fleet::Lead::Fleet, &host, &owner_id) {
                     self.mail_relay_again(&host, &owner_id, request, &title, note);
                 }
                 continue;

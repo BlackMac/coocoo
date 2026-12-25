@@ -24,6 +24,7 @@ mod forum;
 mod fresh;
 mod handoff;
 mod image;
+mod improver;
 mod long_message;
 mod mailbox;
 mod mapper;
@@ -61,6 +62,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
+pub use crate::improver::descends;
 use crate::state::{Agent, Life, Meta, RestartMark, State};
 
 /// `[agents]` section of `config.toml`.
@@ -148,7 +150,12 @@ pub struct Agents {
     /// The Fleet Coordinator this host follows ([`fleet`]), persisted in `fleet_file`.
     fleet: parking_lot::Mutex<fleet::Fleet>,
     fleet_file: PathBuf,
-    /// Serializes `fleet.set`.
+    /// The Improver this host follows ([`improver`]), persisted in `improver_file`.
+    improver: parking_lot::Mutex<fleet::Fleet>,
+    improver_file: PathBuf,
+    /// What belongs to the Improver of this host, on or off.
+    improver_store: parking_lot::Mutex<improver::Store>,
+    /// Serializes `fleet.set` and `improver.set`.
     fleet_setup: tokio::sync::Mutex<()>,
     /// What waits here for agents of linked hosts ([`mailbox`]), persisted in `mail_file`.
     mail: parking_lot::Mutex<mailbox::Mailbox>,
@@ -186,6 +193,7 @@ impl Agents {
         let coordinators_file = paths.data_dir.join("coordinators.json");
         let coordinators = coordinator::load(&coordinators_file);
         let fleet_file = paths.data_dir.join("fleet.json");
+        let improver_file = paths.data_dir.join("improver.json");
         let mail_file = paths.data_dir.join("fleet-mail.json");
         board::migrate_agent_boards(&root, &boards_dir, |id| {
             let summary = agents.get(id)?.summary();
@@ -223,6 +231,9 @@ impl Agents {
             rules_io: tokio::sync::Mutex::new(()),
             fleet: parking_lot::Mutex::new(fleet::load(&fleet_file)),
             fleet_file,
+            improver: parking_lot::Mutex::new(fleet::load(&improver_file)),
+            improver_file,
+            improver_store: parking_lot::Mutex::new(improver::Store::load(&paths.data_dir)),
             fleet_setup: tokio::sync::Mutex::new(()),
             mail: parking_lot::Mutex::new(mailbox::load(&mail_file)),
             mail_file,
@@ -236,8 +247,9 @@ impl Agents {
             secret_waiters: parking_lot::Mutex::new(HashMap::new()),
         });
         for agent in agents.agents.read().values() {
-            let fleet = agents.is_fleet_coordinator(&agent.id);
-            agent.state.lock().summary.fleet = fleet;
+            let (fleet, improver) = (agents.is_fleet_coordinator(&agent.id), agents.is_improver(&agent.id));
+            let mut st = agent.state.lock();
+            (st.summary.fleet, st.summary.improver) = (fleet, improver);
         }
         agents.forum_after_start();
         agents
@@ -275,7 +287,7 @@ impl Agents {
         self.agents.read().get(id).map(|agent| agent.summary())
     }
 
-    /// `agents.*`, `boards.*`, `schedules.*`, `forum.*`, `coordinators.*`, `fleet.*` and `secrets.*`.
+    /// `agents.*`, `boards.*`, `schedules.*`, `forum.*`, `coordinators.*`, `fleet.*`, `improver.*` and `secrets.*`.
     pub async fn dispatch(self: &Arc<Self>, method: &str, params: Value) -> ApiResult<Value> {
         self.runtime.get_or_init(Handle::current);
         self.handle_method(method, params).await

@@ -88,6 +88,7 @@ impl ConnState {
             client_id: client.map(|(id, _)| id),
             agent_id: None,
             fleet: false,
+            improver: None,
         })
     }
 }
@@ -264,7 +265,8 @@ impl App {
                 let link = self.peer(&host).ok_or_else(|| ApiError::not_found(format_args!("host {host}")))?;
                 let origin = origin.map(|o| {
                     let fleet = o.actor == Actor::Agent && o.agent_id.as_deref().is_some_and(|id| self.agents.is_fleet_coordinator(id));
-                    Origin { fleet, ..o }
+                    let improver = o.agent_id.as_deref().filter(|_| o.actor == Actor::Agent).and_then(|id| self.agents.improver_allowed(id));
+                    Origin { fleet, improver, ..o }
                 });
                 link.forward(&caller.sink, method, params, origin).await
             }
@@ -289,11 +291,15 @@ impl App {
             "projects" if method == "projects.add" => self.add_project(params).await,
             "projects" if method == "projects.update" => ok(self.update_project(params).await?),
             "projects" if method == "projects.setPath" => self.set_project_path(params).await,
+            "projects" if method == "projects.remove" && params["id"].as_str().is_some_and(|id| self.agents.is_improver_project(id)) => {
+                Err(ApiError::conflict("this is the Improver's project: switch the Improver off first (Settings)"))
+            }
+            "improver" if method == "improver.costs" => ok(self.improver_costs().await?),
             "fleet" if method == "fleet.projectAdd" => self.fleet_project_add(params).await,
             "fleet" if method == "fleet.projectSet" => self.fleet_project_set(params).await,
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
-            "agents" | "boards" | "schedules" | "forum" | "secrets" | "coordinators" | "fleet" => self.agents.dispatch(method, params).await,
+            "agents" | "boards" | "schedules" | "forum" | "secrets" | "coordinators" | "fleet" | "improver" => self.agents.dispatch(method, params).await,
             "browser" => self.browser.dispatch(method, params, &caller.sink).await,
             "push" => self.push.dispatch(method, params).await,
             "insights" => self.insights_method(caller, method, params).await,
@@ -543,9 +549,11 @@ impl App {
                     let idx = peers.iter().position(|l| l.id() == id).ok_or_else(|| ApiError::not_found(format_args!("host {id}")))?;
                     peers.remove(idx)
                 };
-                // A Fleet Coordinator of this host no longer leads that one (older daemons know
-                // no such method; an unreachable one is released there by the user).
-                let _ = tokio::time::timeout(Duration::from_secs(3), link.request("fleet.leave", json!({}))).await;
+                // A Fleet Coordinator or Improver of this host has nothing to do there any more
+                // (older daemons know no such method; an unreachable one is released there by the
+                // user).
+                let leave = |method: &'static str| tokio::time::timeout(Duration::from_secs(3), link.request(method, json!({})));
+                let _ = tokio::join!(leave("fleet.leave"), leave("improver.leave"));
                 link.stop();
                 self.save_config();
                 self.emit_fleet(events::HOST_REMOVED, &json!({ "id": id }));

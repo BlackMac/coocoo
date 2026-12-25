@@ -235,11 +235,11 @@ impl Agents {
     }
 
     /// A scheduled prompt reads like one of the user's, so no other agent may set one up (or
-    /// change one) for the Fleet Coordinator.
+    /// change one) for the Fleet Coordinator or the Improver.
     fn may_schedule_for(&self, target: &str) -> ApiResult<()> {
         let by_other = current_origin().is_some_and(|o| o.actor == Actor::Agent && o.agent_id.as_deref() != Some(target));
-        if by_other && self.is_fleet_coordinator(target) {
-            return Err(ApiError::new("forbidden", "only the user and the Fleet Coordinator itself schedule prompts for it; message it instead"));
+        if by_other && (self.is_fleet_coordinator(target) || self.is_improver(target)) {
+            return Err(ApiError::new("forbidden", "only the user and that agent itself schedule prompts for it (it is the Fleet Coordinator or the Improver); message it instead"));
         }
         Ok(())
     }

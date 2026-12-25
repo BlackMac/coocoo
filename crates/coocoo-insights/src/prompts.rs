@@ -151,10 +151,13 @@ pub fn without_notes(text: &str) -> &str {
 /// Whether `text` begins like a message Coocoo writes itself or passes on from an agent. A header
 /// counts only whole and at the very start, so a text that quotes one further down does not.
 fn is_automatic(text: &str) -> bool {
-    const HEADERS: [(&str, &str); 4] = [
+    const HEADERS: [(&str, &str); 7] = [
         ("[Message from agent “", " via coocoo_send]"),
         ("[Message from the Fleet Coordinator, agent “", " via coocoo_send]"),
         ("(Coocoo did not verify the sender named here.) [Message from the Fleet Coordinator", "]"),
+        ("[Order from the Improver, agent “", " via coocoo_send]"),
+        ("(Coocoo did not verify the sender named here.) [Order from ", "]"),
+        ("[Order from the user in the Improver's feed", "]"),
         ("[Report from agent “", "]"),
     ];
     const OPENINGS: [&str; 11] = [

@@ -13,7 +13,8 @@ use crate::state::{Agent, Life, State};
 
 /// Longest name a coordinator gives itself, in characters.
 const MAX_NAME: usize = 40;
-/// Words that make a name pass for somebody else (the user, their admin, the Fleet Coordinator).
+/// Words that make a name pass for somebody else (the user, their admin, the Fleet Coordinator);
+/// for all but the Improver also its own ([`Agents::rename_self`]).
 const RESERVED: &[&str] = &["user", "nutzer", "benutzer", "human", "mensch", "you", "owner", "admin", "administrator", "system", "fleet", "flotte"];
 
 /// A name a coordinator may give itself: one short line of Latin letters, digits and a few signs.
@@ -64,7 +65,8 @@ impl State {
     /// Whether this coordinator has a name already: one that was given (also if that is the title
     /// it was created with), or, from before Coocoo recorded that, any other title.
     fn has_name(&self) -> bool {
-        self.named || self.summary.title != TITLE
+        let first = if self.summary.improver { crate::improver::PROJECT_NAME } else { TITLE };
+        self.named || self.summary.title != first
     }
 }
 
@@ -110,6 +112,10 @@ impl Agents {
             return Err(ApiError::invalid("only a project's coordinator can name itself"));
         }
         let name = clean_name(name)?;
+        let joined: String = name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+        if joined.contains("improver") && !self.is_improver(caller) {
+            return Err(ApiError::invalid("that name could pass for the Improver, another agent; pick another one"));
+        }
         let same = |agent: &Arc<Agent>| {
             let st = agent.state.lock();
             agent.id != caller && st.life != Life::Stopped && st.summary.role == Some(AgentRole::Coordinator) && st.summary.title.to_lowercase() == name.to_lowercase()

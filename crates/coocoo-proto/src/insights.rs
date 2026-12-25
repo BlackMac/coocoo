@@ -48,15 +48,18 @@ pub struct Origin {
     /// that daemon, never by the agent). The receiving daemon checks it against its own record.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fleet: bool,
+    /// The same for the Improver, with what the user allows it as of now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improver: Option<crate::ImproverMode>,
 }
 
 impl Origin {
     pub fn agent(agent_id: impl Into<String>) -> Self {
-        Self { actor: Actor::Agent, device: None, client_id: None, agent_id: Some(agent_id.into()), fleet: false }
+        Self { actor: Actor::Agent, device: None, client_id: None, agent_id: Some(agent_id.into()), fleet: false, improver: None }
     }
 
     pub fn daemon() -> Self {
-        Self { actor: Actor::Daemon, device: None, client_id: None, agent_id: None, fleet: false }
+        Self { actor: Actor::Daemon, device: None, client_id: None, agent_id: None, fleet: false, improver: None }
     }
 }
 
@@ -224,7 +227,7 @@ mod tests {
 
     #[tokio::test]
     async fn events_take_the_scoped_origin() {
-        let origin = Origin { actor: Actor::User, device: Some("phone".into()), client_id: Some("c1".into()), agent_id: None, fleet: false };
+        let origin = Origin { actor: Actor::User, device: Some("phone".into()), client_id: Some("c1".into()), agent_id: None, fleet: false, improver: None };
         let event = ORIGIN.scope(origin, async { InsightEvent::new("card.move") }).await;
         assert_eq!((event.actor, event.device.as_deref()), (Actor::User, Some("phone")));
         assert_eq!(InsightEvent::new("turn.end").actor, Actor::Daemon);

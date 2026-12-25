@@ -107,6 +107,15 @@ pub mod events {
     pub const FLEET_UPDATED: &str = "fleet.updated";
     /// `{ "hostId": String }` — something waits here for agents of that linked host (`fleet.mail`).
     pub const FLEET_MAIL: &str = "fleet.mail";
+    /// `ImproverState` — which Improver this host follows, its settings or (on its own host) how
+    /// far it reaches changed.
+    pub const IMPROVER_UPDATED: &str = "improver.updated";
+    /// `Finding` — the Improver noted a finding or changed it.
+    pub const IMPROVER_FINDING: &str = "improver.finding";
+    /// `ImproverPost` — a new post, or the user's reaction to one.
+    pub const IMPROVER_POST: &str = "improver.post";
+    /// `ImproverOrder` — an order of the user from the Improver's feed, or its answer.
+    pub const IMPROVER_ORDER: &str = "improver.order";
     /// `CommandsEvent` — an agent's slash-command catalog changed.
     pub const AGENT_COMMANDS: &str = "agent.commands";
     /// `BrowserProfileInfo` — profile started/stopped or its tab list changed.

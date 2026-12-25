@@ -15,14 +15,16 @@ use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
 mod circles;
+mod improver;
 
 const STEP: Duration = Duration::from_secs(20);
 
 /// An omp whose “model” does what a line `RUN [steps]` of the prompt says, in order:
 /// `{"tool", "args"}` calls a host tool, `{"ask": {select payload}}` opens a dialog, `{"sleep"}`
 /// waits. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
-/// or `ok`. Told that a restart cut it off, it does the steps again. Its models think at low or high
-/// only; `medium` becomes `low`.
+/// or `ok`. Told that a restart cut it off, it does the steps again. What it was started with and
+/// its tools it appends to a file `.record` in its directory, if there is one. Its models think at
+/// low or high only; `medium` becomes `low`.
 const SCRIPTED_OMP: &str = r#"#!/usr/bin/env python3
 import json, os, queue as lines_queue, re, sys, threading, time
 class Aborted(Exception):
@@ -38,6 +40,10 @@ def arg(name):
 def real(level):
     return {"minimal": "low", "medium": "low", "xhigh": "high", "max": "high"}.get(level, level)
 level, in_turn, dialog = real(arg("--thinking")), False, None
+def record(what):
+    if os.path.exists(".record"):
+        open(".record", "a").write(json.dumps(what, ensure_ascii=False) + "\n")
+record(sys.argv)
 def send(frame):
     sys.stdout.write(json.dumps(frame) + "\n")
     sys.stdout.flush()
@@ -58,6 +64,7 @@ def handle(msg):
     data = {}
     if kind == "set_host_tools":
         data = {"toolNames": [t["name"] for t in msg.get("tools", [])]}
+        record(data)
     if kind == "get_available_models":
         data = {"models": [{"provider": "p", "id": "small"}, {"provider": "p", "id": "big"}]}
     if kind == "set_model":

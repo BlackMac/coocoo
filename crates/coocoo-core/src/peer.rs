@@ -813,6 +813,10 @@ fn request_timeout(method: &str) -> Duration {
         "fleet.configure",
         "fleet.round",
         "fleet.provide",
+        "improver.set",
+        "improver.orderAdd",
+        // Reads the usage statistics of every host.
+        "improver.costs",
         "git.commit",
         "git.merge",
         "git.fetch",

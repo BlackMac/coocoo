@@ -8,6 +8,7 @@
 mod app;
 pub mod config;
 mod conn;
+mod improver;
 mod insights;
 pub mod network;
 mod ece_backend;

@@ -168,32 +168,13 @@ impl Agents {
         if agent.id == role.agent_id {
             return Err(ApiError::invalid("that is yourself: end your turn by answering"));
         }
-        let (quiet, turn) = {
-            let st = agent.state.lock();
-            (st.quiet(), st.turn.as_ref().map(|t| t.started_at))
-        };
-        if quiet {
+        if agent.state.lock().quiet() {
             let mut result = self.agent_view(&agent.summary()).await;
             (result["wasInTurn"], result["stopped"]) = (json!(false), json!(false));
             result["note"] = json!("It was not in a turn, so there was nothing to stop.");
             return Ok(result);
         }
-        let client = agent.client().ok_or_else(|| ApiError::conflict("the agent is just starting and cannot be stopped yet; try again in a moment"))?;
-        call(client, AbortCommand {}).await?;
-        self.notice_for(&agent.id, format!("Stopped by {}", self.agent_label(&role.agent_id))).await;
-
-        let deadline = Instant::now() + STOP_WAIT;
-        // The next turn, of a queued message, may begin at once.
-        let ended = loop {
-            let ended = {
-                let st = agent.state.lock();
-                !st.busy() || (turn.is_some() && st.turn.as_ref().map(|t| t.started_at) != turn)
-            };
-            if ended || Instant::now() >= deadline {
-                break ended;
-            }
-            tokio::time::sleep(STOP_POLL).await;
-        };
+        let ended = self.end_turn(&agent, &format!("Stopped by {}", self.agent_label(&role.agent_id))).await?;
         let (queued, subagents) = {
             let st = agent.state.lock();
             (st.queued_steering.len() + st.queued_follow_up.len(), st.subagents.len())
@@ -214,6 +195,27 @@ impl Agents {
             result["note"] = json!(notes.join(" "));
         }
         Ok(result)
+    }
+
+    /// End the turn `agent` is in, saying `notice` in its chat; whether it ended in time.
+    pub(crate) async fn end_turn(&self, agent: &Arc<Agent>, notice: &str) -> ApiResult<bool> {
+        let turn = agent.state.lock().turn.as_ref().map(|t| t.started_at);
+        let client = agent.client().ok_or_else(|| ApiError::conflict("the agent is just starting and cannot be stopped yet; try again in a moment"))?;
+        call(client, AbortCommand {}).await?;
+        self.notice_for(&agent.id, notice.to_owned()).await;
+
+        let deadline = Instant::now() + STOP_WAIT;
+        // The next turn, of a queued message, may begin at once.
+        loop {
+            let ended = {
+                let st = agent.state.lock();
+                !st.busy() || (turn.is_some() && st.turn.as_ref().map(|t| t.started_at) != turn)
+            };
+            if ended || Instant::now() >= deadline {
+                return Ok(ended);
+            }
+            tokio::time::sleep(STOP_POLL).await;
+        }
     }
 
     /// Which agent it is and how it stands.

@@ -162,6 +162,9 @@ struct PromptParams {
     handoff: Option<String>,
     /// As in `agents.create`, for the turn this message causes.
     report: Option<String>,
+    /// The Improver gives a coordinator an order, which the user allows it ([`crate::improver`]).
+    #[serde(default)]
+    order: bool,
     /// Who asked for a fresh context (`schedule`; usage log only, not a request parameter).
     #[serde(skip)]
     trigger: Option<&'static str>,
@@ -391,6 +394,7 @@ impl Agents {
             m if m.starts_with("schedules.") => self.schedule_method(m, p).await,
             m if m.starts_with("coordinators.") => self.coordinator_method(m, p).await,
             m if m.starts_with("forum.") => self.forum_method(m, p).await,
+            m if m.starts_with("improver.") => self.improver_method(m, p).await,
             m if m.starts_with("fleet.") => self.fleet_method(m, p).await,
             m if m.starts_with("secrets.") => self.secret_method(m, p).await,
             _ => Err(ApiError::unknown_method(method)),
@@ -501,6 +505,7 @@ impl Agents {
             }
         }
         self.leave_to_coordinator(project_id.as_deref())?;
+        self.improver_may_start(project_id.as_deref())?;
         let id = new_id();
         let prompt = p.prompt.filter(|s| !s.trim().is_empty());
         let given_title = p.title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
@@ -572,6 +577,7 @@ impl Agents {
             role: p.role,
             session_cut: None,
             fleet: false,
+            improver: false,
             awaiting: Vec::new(),
             wait: None,
         };
@@ -641,13 +647,21 @@ impl Agents {
         let agent = self.get(&p.id)?;
         self.refuse_while_draining()?;
         // Only here, where the caller is known, can a message say that it is the Fleet
-        // Coordinator's; other agents' keep the header their own daemon gave them.
-        if let Some(rest) = p.message.strip_prefix("[Message from agent ")
+        // Coordinator's or an order of the Improver; other agents' keep the header their own daemon
+        // gave them.
+        const CHECKED: [&str; 3] = ["[Message from the Fleet Coordinator", crate::improver::ORDER_HEADER, crate::improver::FEED_HEADER];
+        if p.order {
+            p.message = self.improver_order(&agent, &p.message)?;
+            if !agent.state.lock().knows_orders {
+                // Started before the user allowed them.
+                self.restart_for_role(&agent).await;
+            }
+        } else if let Some(rest) = p.message.strip_prefix("[Message from agent ")
             && self.coordinator_of(&agent.id).is_some()
             && self.fleet_caller().is_ok()
         {
             p.message = format!("[Message from the Fleet Coordinator, agent {rest}");
-        } else if p.message.trim_start().starts_with("[Message from the Fleet Coordinator") {
+        } else if p.trigger != Some("feed") && CHECKED.iter().any(|header| p.message.trim_start().starts_with(header)) {
             // E.g. a prompt an agent scheduled.
             p.message.insert_str(0, "(Coocoo did not verify the sender named here.) ");
         }
@@ -673,8 +687,8 @@ impl Agents {
             // On its round nobody watches a coordinator; any other message ends that.
             if p.trigger == Some("round") {
                 self.rounds.lock().insert(agent.id.clone());
-            } else {
-                self.rounds.lock().remove(&agent.id);
+            } else if self.rounds.lock().remove(&agent.id) && self.is_improver(&agent.id) {
+                self.improver_round(true);
             }
             let (fresh, had_session) = {
                 let mut st = agent.state.lock();
@@ -740,34 +754,40 @@ impl Agents {
     /// Prompt (or queue a follow-up for) agent `id` with plain text.
     pub(crate) async fn prompt_text(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: None }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: None }).await
     }
 
     /// Tell agent `id` that a restart is over: it goes on with the turn that ended for it.
     pub(crate) async fn prompt_resumed(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: Some(RESTART) }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: Some(RESTART) }).await
     }
 
     /// Tell agent `id` something from the user at its next step, or in a new turn when it is idle.
     pub(crate) async fn prompt_aside(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
         let mode = Some("aside".to_owned());
-        self.prompt(PromptParams { id: id.to_owned(), message, mode, images: Vec::new(), context: None, handoff: None, report: None, trigger: None }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: None }).await
     }
 
     /// Prompt agent `id` for a scheduled run; with `fresh` in a fresh omp session.
     pub(crate) async fn prompt_scheduled(self: &Arc<Self>, id: &str, message: String, fresh: bool) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
         let context = fresh.then(|| "fresh".to_owned());
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, trigger: Some("schedule") }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, order: false, trigger: Some("schedule") }).await
     }
 
     /// Bring agent `id` its reports ([`crate::report`]): a new turn, or a follow-up of the
     /// running one.
     pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, trigger: Some("report") }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: Some("report") }).await
+    }
+
+    /// Bring the Improver `id` what the user wrote in its feed.
+    pub(crate) async fn prompt_feed(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+        self.record_own_prompt(id, &message);
+        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: Some("feed") }).await
     }
 
     /// Prompt the coordinator `id` for its round, in a fresh omp session.
@@ -775,7 +795,7 @@ impl Agents {
         self.record_own_prompt(id, &message);
         let context = Some("fresh".to_owned());
         let sent =
-            self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, trigger: Some("round") }).await;
+            self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, order: false, trigger: Some("round") }).await;
         if sent.is_err() {
             self.rounds.lock().remove(id);
         }

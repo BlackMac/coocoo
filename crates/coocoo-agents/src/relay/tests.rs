@@ -21,6 +21,7 @@ fn temp() -> std::path::PathBuf {
 fn fleet(root: &std::path::Path) -> Arc<Agents> {
     let agents = Agents::new(Emitter::new("h", 4096), &Paths::under(root.to_path_buf()), AgentsConfig::default());
     agents.coordinators.lock().push(Coordinator {
+        more_times: Vec::new(),
         project_id: "p".into(),
         agent_id: "c".into(),
         enabled: true,

@@ -74,6 +74,16 @@ const ACTIONS: &[&str] = &[
     "fleet.scheduleDelete",
     "fleet.answer",
     "fleet.relay",
+    "improver.set",
+    "improver.release",
+    "improver.react",
+    "improver.orderAdd",
+    "improver.orderDone",
+    "improver.cardAdd",
+    "improver.findingAdd",
+    "improver.findingStart",
+    "improver.findingClose",
+    "improver.postAdd",
     // Only ids are recorded (never `value`, never the name): see `Action::begin`.
     "secrets.set",
     "secrets.remove",
@@ -426,7 +436,7 @@ impl App {
         .await
     }
 
-    async fn usage(self: &Arc<Self>, q: Query) -> UsageReport {
+    pub(crate) async fn usage(self: &Arc<Self>, q: Query) -> UsageReport {
         let local = async {
             let (me, _) = self.targets(q.hosts.as_deref());
             if me || q.local_only { Some(self.insights.usage(q.clone(), self.local_context().await, false).await) } else { None }

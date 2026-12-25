@@ -238,6 +238,8 @@ pub(crate) struct State {
     pub named: bool,
     /// It was renamed since its last prompt: the next one says so.
     pub renamed: bool,
+    /// Its process was told that the Improver may give it orders ([`crate::improver`]).
+    pub knows_orders: bool,
     pub requests: Vec<UiRequest>,
     pub context_window: Option<u64>,
     pub commands: Option<Vec<SlashCommand>>,
@@ -305,6 +307,7 @@ impl State {
             forum_seen: 0,
             named: false,
             renamed: false,
+            knows_orders: false,
             requests: Vec::new(),
             context_window: None,
             commands: None,
@@ -764,6 +767,7 @@ pub(crate) mod tests {
             diff: None,
             subagents: 0,
             fleet: false,
+            improver: false,
         }
     }
 

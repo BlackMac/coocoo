@@ -331,7 +331,8 @@ async fn switched_off_it_is_gone_for_the_projects_agents() {
     let a = add(&agents, "a", Some("p"));
     add(&agents, "b", Some("q"));
     let names = |forum: bool| -> Vec<String> {
-        let tools = crate::tools::host_tools(&agents, "a", Arc::new(Projects), Default::default(), crate::coordinator::Manages::Nothing, false, forum);
+        let offer = crate::tools::Offer { done_action: Default::default(), manages: crate::coordinator::Manages::Nothing, fleet: false, improver: None, forum };
+        let tools = crate::tools::host_tools(&agents, "a", Arc::new(Projects), offer);
         tools.iter().map(|t| t.definition().name.clone()).filter(|n| n.contains("forum")).collect()
     };
     assert_eq!((names(true), names(false)), (vec!["coocoo_forum".to_owned(), "coocoo_forum_post".to_owned()], vec![]));

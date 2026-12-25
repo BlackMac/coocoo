@@ -5,6 +5,7 @@
 //! - [`bus`]: in-process event fan-out ([`Emitter`]) and per-connection sinks ([`ConnSink`]).
 //! - [`ApiError`]: the only error type that crosses a subsystem boundary.
 //! - [`Orchestrator`]: routed calls back into the daemon (local or peer host).
+//! - [`improver`]: what belongs to the Improver (settings, findings, posts, orders).
 //! - [`insights`]: the usage log contract (events, agent ledger, who caused a request).
 //! - [`paths`], [`util`]: storage locations, atomic JSON persistence, ids, clocks.
 //! - [`cgroup`]: workload cgroups, so systemd-oomd can kill one workload instead of the daemon.
@@ -15,6 +16,7 @@
 pub mod bus;
 pub mod cgroup;
 pub mod error;
+pub mod improver;
 pub mod insights;
 pub mod orchestrator;
 pub mod paths;
@@ -24,6 +26,7 @@ pub mod wire;
 
 pub use bus::{ConnSink, Emitter};
 pub use error::{ApiError, ApiResult};
+pub use improver::*;
 pub use orchestrator::Orchestrator;
 pub use paths::Paths;
 pub use types::*;

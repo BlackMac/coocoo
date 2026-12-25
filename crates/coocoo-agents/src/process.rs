@@ -452,9 +452,18 @@ impl Agents {
         let summary = agent.summary();
         let coordinator = summary.role == Some(AgentRole::Coordinator);
         let fleet = self.is_fleet_coordinator(&agent.id);
+        let improver = self.improver_allowed(&agent.id);
+        let knows_orders = coordinator && improver.is_none() && self.improver_orders();
         let tools = self.tools_of(agent).await?;
         for part in [
-            coordinator.then(|| format!("{}\n- Name: {}", crate::coordinator::ROLE_APPENDIX, self.name_prompt(agent))),
+            coordinator.then(|| {
+                let role = match improver {
+                    Some(mode) => crate::improver::role_prompt(mode),
+                    None if knows_orders => format!("{}\n{}", crate::coordinator::ROLE_APPENDIX, crate::improver::COORDINATOR_APPENDIX),
+                    None => crate::coordinator::ROLE_APPENDIX.to_owned(),
+                };
+                format!("{role}\n- Name: {}", self.name_prompt(agent))
+            }),
             fleet.then(|| crate::fleet::ROLE_APPENDIX.to_owned()),
             self.forum_on(summary.project_id.as_deref()).then(|| crate::forum::SYSTEM_APPENDIX.to_owned()),
             self.coworker_prompt(agent),
@@ -470,6 +479,7 @@ impl Agents {
             // This process gets every secret saved so far.
             st.secret_restart.clear();
             st.notices.clear();
+            st.knows_orders = knows_orders;
             st.sync();
             SpawnSpec {
                 omp: self.omp.clone(),
@@ -554,9 +564,14 @@ impl Agents {
             summary.project_id.as_deref().and_then(|pid| self.edit_board(pid, |b| Ok((b.done_action, false))).ok()).unwrap_or_default();
         // A coordinator and a persona's assistant get the tools to tidy up after other agents.
         let manages = self.manages(&summary).await;
-        let fleet = self.is_fleet_coordinator(&agent.id);
-        let forum = self.forum_on(summary.project_id.as_deref());
-        Ok(crate::tools::host_tools(self, &agent.id, self.orch()?, done_action, manages, fleet, forum))
+        let offer = crate::tools::Offer {
+            done_action,
+            manages,
+            fleet: self.is_fleet_coordinator(&agent.id),
+            improver: self.improver_allowed(&agent.id),
+            forum: self.forum_on(summary.project_id.as_deref()),
+        };
+        Ok(crate::tools::host_tools(self, &agent.id, self.orch()?, offer))
     }
 
     /// Give `agent`'s running process, if it has one, the tools as of now.

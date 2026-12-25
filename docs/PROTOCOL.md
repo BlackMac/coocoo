@@ -420,7 +420,7 @@ every thread names its host, so threads of several hosts can stand side by side.
 
 ### coordinators — `coocoo-agents` (one coordinating agent per project)
 Stored per host in `<data_dir>/coordinators.json`. A project's `Coordinator` (`projectId`,
-`projectPath` (its directory; empty in records written before it was kept), `agentId`, `enabled`, `time` (`HH:MM`), `timezone`, `maxAgents`, `lastRound?`, `nextRoundAt?`,
+`projectPath` (its directory; empty in records written before it was kept), `agentId`, `enabled`, `time` (`HH:MM`), `moreTimes?` (further rounds a day, only the Improver's), `timezone`, `maxAgents`, `lastRound?`, `nextRoundAt?`,
 `lookedAt?`, `sessionDay?`, `createdAt`, `updatedAt`) names one agent in the project directory
 whose `AgentSummary.role` is `coordinator`: it hands out work to the project's other agents,
 tidies up finished ones and makes a round once a day. Switched off, the record stays (with its
@@ -519,7 +519,8 @@ and does not fail `projects.add`.
   Before handing out, the tool makes such a fetch: `unknown_method` means a daemon without this, and
   the tool result says to `coocoo_wait`.
   A dialog reported from a linked host can be answered or passed on only by the Fleet Coordinator,
-  in a coordinator's chat or in a project without one (see `fleet`); for any other the report says that the user answers it there.
+  in a coordinator's chat or in a project without one (see `fleet`); for any other, and for a
+  coordinator that hears from an agent of another project, the report says that the user answers it there.
 - **Requests of the agents it manages.** The same agents (the coordinator: any agent of its
   project on its host; an assistant: the agents it started) can have their open requests
   answered or passed on, never the managing agent's own:
@@ -595,7 +596,7 @@ hosts that host is linked to. It stays the coordinator of its own project; its
 `AgentSummary.fleet` is `true`.
 
 `FleetState` = `{ role?: FleetRole, hosts?: FleetHost[] }`, `FleetRole` = `{ hostId, hostName,
-projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state: "joined" |
+projectId, projectName, agentId, since, mode? (the Improver's) }`, `FleetHost` = `{ hostId, name, state: "joined" |
 "offline" | "outdated" | "conflict" | "error", other?: FleetRole, error? }`.
 
 | Method | Who | Params | Result |
@@ -738,6 +739,79 @@ projectId, projectName, agentId, since }`, `FleetHost` = `{ hostId, name, state:
   the role or its rights through Coocoo's tools, keep one host from speaking for another's agents,
   and keep a second claim from replacing the first. Agents run as the user's account, without a
   sandbox: one that reads the token from `config.toml` is a client like any other.
+
+### improver — `coocoo-agents` (the Improver)
+An agent that watches the agents of all linked hosts, finds friction in measured data, has small
+improvements made, measures again and reports briefly. Off until the user switches it on: until then
+there is no agent, no round, no tool, no file and no word in any prompt.
+
+It is the coordinator of a project of its own, which `improver.set` makes in
+`<data_dir>/improver/project`; its `AgentSummary.improver` is `true`. Its rounds (`time` and
+`moreTimes` of its `Coordinator`), model and rules (`coordinators.rules`) are kept like any
+coordinator's. `<data_dir>/improver/` holds all there is to it: `home.json` (`ImproverHome`), one file
+per finding, post and order, and the project. Ids are random and places name their host, so it can move.
+
+`ImproverState` = `{ role?: FleetRole (with mode), hosts?: FleetHost[], home?: { projectId, mode,
+agentIds (every agent it was, latest last), round?: { at, endedAt? } } }`; `mode` = `"suggest"`
+(default) | `"arrange"`. `Finding` = `{ id, at, updatedAt, state: "open" | "running" | "closed", text,
+place, before: Measure, change?, by?, startedAt?, checkAt?, handedOut?: { hostId, agentId, at }[],
+result?: "helped" | "didNotHelp" | "takenBack" | "dropped", after?: Measure, closedAt?, notes?: { at,
+text }[] }`, `Measure` = `{ value, source, period }`, `place` = `{ hostId? (absent: every host),
+hostName?, projectId?, projectName? }`. `ImproverPost` = `{ id, at, kind: "finding" | "order" |
+"result" | "question", title, text, metric?: { value, before?, label }, place?, details? (Markdown),
+follows? (post id), finding?, reaction?: "more" | "less", reactedAt? }`. `ImproverOrder` = `{ id, at,
+text, post?, answer?, doneAt? }`.
+
+| Method | Who | Params | Result |
+|---|---|---|---|
+| `improver.get` | all | – | `ImproverState` — the one this host follows; `hosts` and `home` only on its own host (`home` also while it is off) |
+| `improver.set` | user | `{ enabled?, mode?, times? (1–6 `HH:MM`), timezone?, model?, thinking? }`, other fields are refused | `ImproverState` — switches it on (defaults: `suggest`, 08:00 and 18:00 in the host's zone) or off, or changes it; what is left out stays, also over off and on. `conflict` while this or a reachable linked host has another one |
+| `improver.release` | user | – | as `fleet.release` |
+| `improver.join` / `improver.leave` | linked daemon | `{ role }` / – | as `fleet.join`/`fleet.leave` |
+| `improver.costs` | all | – | `{ round?, lastRound?: Cost, days30: Cost, missing?: string[] }`, `Cost` = `{ own, agents, agentCount }` in API-equivalent dollars from the statistics of every host (`insights.usage`, so it may take a while). `agents`: those it started and theirs. `lastRound`: what it used from the round's start to its end, and what the agents it started then used until now. `missing` names hosts whose numbers are missing or may be out of date |
+| `improver.findings` / `improver.posts` / `improver.orders` | user, Improver | `{ state? (findings only), offset?, limit? (20, ≤ 200) }` | `{ findings \| posts \| orders, more }`, latest first |
+| `improver.react` | user | `{ postId, reaction: "more" \| "less" \| null }` | `ImproverPost` — `null` takes it back |
+| `improver.orderAdd` | user | `{ text, postId? }` | `ImproverOrder` — kept, and sent to its chat as `[Order from the user in the Improver's feed, id …]`; `conflict` while it is off |
+| `improver.board` / `improver.cardAdd` | Improver | as `fleet.board` / `fleet.cardAdd` | the same; cards go into the inbox only (`forbidden` otherwise) |
+| `improver.overview`, `improver.findingAdd`, `improver.findingStart`, `improver.findingNote`, `improver.findingClose`, `improver.postAdd`, `improver.orderDone` | Improver | see “Findings and posts” | the changed entry |
+
+- **The role** works like the Fleet Coordinator's (see `fleet`: “One at most”, “Who may call”): only a
+  user's origin switches it, every host records the one it follows (`<data_dir>/improver.json`), two
+  that meet when hosts are linked both stay and the hosts say `conflict` until the user switches one
+  off. The calling daemon vouches for it with `Origin.improver`, which holds the mode as of now, so
+  taking a right away works at once. Its project cannot be removed while it is on, and
+  `coordinators.set`, `fleet.set` and `fleet.configure` refuse it.
+- **Switching off** takes its rights away first, then ends its turn and those of the agents it started
+  (on every online host), drops the reports it is owed, archives its agent, and with that switches its
+  coordinator and the rounds off. Orders that a project's coordinator took on are finished there.
+  Everything stored stays; switched on again, the same agent goes on with its chat. Archiving or
+  deleting its agent switches it off too.
+- **What it may do.** `suggest`: cards into inboxes; its messages are any agent's. `arrange`: also an
+  *order* and a new agent, both only with `finding` for a finding that is `running`. An order is
+  `agents.prompt` with `order: true` (`coocoo_send` with `finding`): the receiving daemon checks caller
+  and mode, takes it only for a coordinator that is on, replaces the header `[Message from agent …` by
+  `[Order from the Improver, agent …` and adds the limits (small, reversible, tested; the project's
+  rules first; releases, restarts, deletions and costs need the user). A message that only claims to be
+  one is marked as not verified. `agents.create` by it is refused in a project with a coordinator, and
+  altogether in `suggest`. A host too old to check gets neither. No other agent may set up a scheduled
+  run that prompts it.
+- **Findings and posts.** Refused with every missing value named: a finding without `text`, `host` (an
+  id or `all`) or a full `before`; a start without `change`, `by` or a future `checkAt`; an end without
+  `result` and a full `after` (`dropped`, for one without a change of its own, needs `text` instead); a
+  post without `kind`, `title` (≤ 60 characters) or `text` (≤ 240). `follows` and `finding` must exist.
+  At most two findings are `running`, and five posts are made per day in its time zone; more is
+  `conflict`. A finding closed as `didNotHelp` can still become `takenBack`. Values of secrets its
+  process knows are masked.
+- **Tools and instructions.** `coocoo_improver` (`action`: overview, findings, finding_add,
+  finding_start, finding_note, finding_close, posts, post, orders, order_done), `projectId` and `host`
+  for `kanban_list` and `kanban_add`, and in `arrange` `finding` for `coocoo_send` and `coocoo_spawn`.
+  It has no tools to delete, none for schedules, importers and refinements, and in `suggest` no
+  `coocoo_spawn`. Its own instructions replace a coordinator's. Coordinators get one more paragraph only
+  while their host follows an Improver in `arrange`; one that started before that and is idle starts
+  anew when an order comes.
+- **Rounds** start with `[Coocoo daily round]` like a coordinator's, with its own text. One is skipped
+  when no check is due, no order open, no reaction new and no other agent was active on a reachable
+  host since the last.
 
 ### secrets — `coocoo-agents` (secrets for agents, per project)
 Stored on the project's host in `<data_dir>/secrets/<projectId>.json` (directory 0700, file 0600,
@@ -887,7 +961,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   (`agents.prompt` with `meta.context` when given),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
-  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/agentSet/agentStop/answer/relay`, `insights.analyze`.
+  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/agentSet/agentStop/answer/relay`, `improver.set/release/react/orderAdd/orderDone/cardAdd/findingAdd/findingStart/findingClose/postAdd`, `insights.analyze`.
   `actor` is `user` for a client's request (with `device`, `clientId` from `system.hello`), `agent`
   for a host tool's call (`meta.by` = the agent), and comes with the request when a peer link
   forwards it (`Request.origin`). The daemon's own calls (diff stats, refreshes) are not recorded.
@@ -897,7 +971,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   `request.cancel` (`ms` = wait, `meta.reason` user/omp/process), `model.change` (`meta.cause`
   user/switch/fallback/respawn), `retry.start`/`retry.end`, `compaction`, `agent.crash`,
   `agent.hibernate`, `agent.resume`, `context.fresh`, `context.keep`, `command.refused`,
-  `fleet.role`, `prompt.daemon` (a prompt Coocoo itself sent: reports, schedules, rounds, cards,
+  `fleet.role`, `improver.role`, `prompt.daemon` (a prompt Coocoo itself sent: reports, schedules, rounds, cards,
   restarts, notices; `meta.chars`), `forum.*` (see `forum`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
 - **Client events** (`insights.track`): `ui.route`, `ui.tab`, `ui.panel`, `ui.palette.open|run`,
   `ui.shortcut`, `ui.dialog.open|submit|cancel`, `ui.slash`, `ui.model.open|pick`, `ui.context`,
@@ -958,6 +1032,8 @@ and while the call runs `AgentSummary.wait` has the same in short (no `command`,
 | `project.coordinator` | `Coordinator` — the project's coordinator after every change, including each round | all |
 | `fleet.updated` | `FleetState` — who the Fleet Coordinator of this host is, or how far it reaches, changed | all |
 | `fleet.mail` | `{ hostId }` — something waits here for agents of that linked host | all (for its daemon) |
+| `improver.updated` | `ImproverState` — the Improver of this host was switched, changed, or its reach did | all |
+| `improver.finding` / `improver.post` / `improver.order` | `Finding` / `ImproverPost` / `ImproverOrder` — new or changed | all |
 | `forum.thread` | `ForumThread` without its replies — opened, answered, renewed or closed | all |
 | `forum.removed` | `{ id }` — the user deleted the thread | all |
 | `forum.settings` | `{ projectId, enabled }` | all |
@@ -1026,7 +1102,7 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   the rules for sharing it (its changes are not the caller's, commit only your own, don't switch
   the branch). A project's
   coordinator and a persona's assistant also get `coocoo_agent_archive`, `coocoo_agent_delete`,
-  `coocoo_models`, `coocoo_request_answer` and `coocoo_request_relay`, a coordinator also `coocoo_rename_self` (see `coordinators`); the Fleet Coordinator the tools listed under `fleet`. Further:
+  `coocoo_models`, `coocoo_request_answer` and `coocoo_request_relay`, a coordinator also `coocoo_rename_self` (see `coordinators`); the Fleet Coordinator the tools listed under `fleet`, the Improver those under `improver`. Further:
   `coocoo_insights` (read-only: the Stats/Workflows numbers by section — usage, workflows,
   friction, features, sequences, events — for a period, project and host),
   `coocoo_actions` (read-only: the project's parsed `.coocoo/actions.toml` and its problems; the tool description carries the file format),

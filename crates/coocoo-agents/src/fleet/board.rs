@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentRef, ApiError, ApiResult, Board, BoardSource, Card, CardChange, CardColumn, DoneAction, Project};
+use coocoo_proto::{AgentRef, ApiError, ApiResult, Board, BoardSource, Card, CardChange, CardColumn, DoneAction, FleetRole, Project};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -33,7 +33,7 @@ const COLUMNS: [CardColumn; 4] = [CardColumn::Inbox, CardColumn::Todo, CardColum
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct BoardParams {
+pub(crate) struct BoardParams {
     project_id: String,
     column: Option<CardColumn>,
     /// Go on behind this card.
@@ -46,7 +46,7 @@ pub(super) struct BoardParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct CardAddParams {
+pub(crate) struct CardAddParams {
     project_id: String,
     title: String,
     body: Option<String>,
@@ -234,10 +234,10 @@ fn importer_view(source: &BoardSource) -> Value {
 }
 
 impl Agents {
-    /// Who writes on the board of `project_id` when that is the Fleet Coordinator of another
-    /// project: what it changed names it.
+    /// Who writes on the board of `project_id` when that is the Fleet Coordinator or the Improver of
+    /// another project: what it changed names it.
     pub(crate) fn fleet_author(&self, project_id: &str) -> Option<AgentRef> {
-        let role = self.fleet_caller().ok()?;
+        let role = self.lead_caller().ok()?;
         let away = role.host_id != self.host_id();
         if !away && role.project_id == project_id {
             return None;
@@ -261,7 +261,7 @@ impl Agents {
     /// Tell the chat of the project's coordinator what the Fleet Coordinator changed, unless that
     /// is the caller, whose own tool tells it; the result every change starts from.
     pub(super) async fn fleet_told(&self, project: &Project, what: &str, text: &str) -> ApiResult<Value> {
-        let role = self.fleet_caller()?;
+        let role = self.lead_caller()?;
         if !text.is_empty()
             && let Some(agent) = self.coordinator_agent(&project.id).filter(|agent| *agent != role.agent_id)
         {
@@ -311,9 +311,9 @@ impl Agents {
         view
     }
 
-    /// `fleet.board`: the cards by column, each with the start of its text, or one card in full.
-    pub(super) async fn fleet_board(&self, p: BoardParams) -> ApiResult<Value> {
-        self.fleet_caller()?;
+    /// `fleet.board`, `improver.board`: the cards by column, each with the start of its text, or one
+    /// card in full.
+    pub(crate) async fn board_page(&self, p: BoardParams) -> ApiResult<Value> {
         let project = self.project(&p.project_id).await?;
         if p.offset.is_some() && p.card_id.is_none() {
             return Err(ApiError::invalid("`offset` belongs to one card: give `cardId` too"));
@@ -364,7 +364,20 @@ impl Agents {
 
     /// `fleet.cardAdd`.
     pub(super) async fn fleet_card_add(&self, p: CardAddParams) -> ApiResult<Value> {
-        let author = self.author(&p.project_id, Some(self.fleet_caller()?.agent_id))?;
+        let role = self.fleet_caller()?;
+        self.card_add_by(role, p).await
+    }
+
+    /// `improver.cardAdd`: what becomes of a suggestion is up to the user and the project.
+    pub(crate) async fn inbox_card_add(&self, role: FleetRole, p: CardAddParams) -> ApiResult<Value> {
+        if p.column.is_some_and(|column| column != CardColumn::Inbox) {
+            return Err(super::forbidden("the Improver puts cards into the inbox of other projects only; the user or the project's coordinator moves them on"));
+        }
+        self.card_add_by(role, CardAddParams { column: Some(CardColumn::Inbox), ..p }).await
+    }
+
+    async fn card_add_by(&self, role: FleetRole, p: CardAddParams) -> ApiResult<Value> {
+        let author = self.author(&p.project_id, Some(role.agent_id))?;
         let project = self.project(&p.project_id).await?;
         check_length("title", Some(&p.title), MAX_TITLE)?;
         check_length("body", p.body.as_deref(), MAX_BODY)?;

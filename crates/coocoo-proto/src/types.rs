@@ -632,6 +632,9 @@ pub struct AgentSummary {
     /// of this and the linked hosts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fleet: bool,
+    /// It is the Improver ([`crate::ImproverState`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub improver: bool,
     /// Agents (also of linked hosts) it handed work to (`coocoo_spawn`, `coocoo_send`) and is
     /// still owed a report by, in hand-out order: they work for it, and it continues by itself
     /// once they report.
@@ -1297,6 +1300,9 @@ pub struct Coordinator {
     pub enabled: bool,
     /// Local time of the daily round, `HH:MM`.
     pub time: String,
+    /// Further rounds of a day, `HH:MM` each (only the Improver has any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_times: Vec<String>,
     /// IANA time zone `time` is read in.
     pub timezone: String,
     /// It starts no further agent while this many agents of the project are at work.
@@ -1320,7 +1326,8 @@ pub struct Coordinator {
 }
 
 /// The Fleet Coordinator as a host knows it: the coordinator that may configure this host's
-/// coordinators and act on their requests. Every host keeps its own record of at most one.
+/// coordinators and act on their requests. Every host keeps its own record of at most one, and
+/// another one of the same form for the Improver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetRole {
@@ -1332,6 +1339,9 @@ pub struct FleetRole {
     pub agent_id: String,
     /// When the user granted the role.
     pub since: i64,
+    /// The Improver's: what the user allows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::ImproverMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

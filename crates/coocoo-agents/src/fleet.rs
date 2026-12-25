@@ -19,6 +19,9 @@
 //!   ([`chat`]), and read and change any project's board ([`board`]) and scheduled
 //!   runs ([`schedules`]). Archiving and deleting stay limited to its own project.
 //!
+//! The record, joining and leaving are the same for the Improver ([`crate::improver`]), so what is
+//! about a [`Lead`] here serves both.
+//!
 //! `docs/PROTOCOL.md` describes the methods and the trust between linked hosts.
 
 use std::collections::{BTreeMap, HashSet};
@@ -86,6 +89,45 @@ struct Stored {
     role: Option<FleetRole>,
 }
 
+/// A role that one agent of all linked hosts has at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lead {
+    Fleet,
+    Improver,
+}
+
+impl Lead {
+    fn name(self) -> &'static str {
+        match self {
+            Lead::Fleet => "Fleet Coordinator",
+            Lead::Improver => "Improver",
+        }
+    }
+
+    /// Its methods.
+    fn join(self) -> &'static str {
+        match self {
+            Lead::Fleet => "fleet.join",
+            Lead::Improver => "improver.join",
+        }
+    }
+
+    fn leave(self) -> &'static str {
+        match self {
+            Lead::Fleet => "fleet.leave",
+            Lead::Improver => "improver.leave",
+        }
+    }
+
+    fn get(self) -> &'static str {
+        match self {
+            Lead::Fleet => "fleet.get",
+            Lead::Improver => "improver.get",
+        }
+    }
+}
+
+/// The agent this host follows in a [`Lead`].
 #[derive(Debug, Default)]
 pub(crate) struct Fleet {
     role: Option<FleetRole>,
@@ -93,11 +135,17 @@ pub(crate) struct Fleet {
     hosts: BTreeMap<String, FleetHost>,
 }
 
+impl Fleet {
+    pub(crate) fn role(&self) -> Option<&FleetRole> {
+        self.role.as_ref()
+    }
+}
+
 pub(crate) fn load(path: &Path) -> Fleet {
     let role = match read_json::<Stored>(path) {
         Ok(stored) => stored.unwrap_or_default().role,
         Err(err) => {
-            tracing::warn!(path = %path.display(), "unreadable fleet record: {err}");
+            tracing::warn!(path = %path.display(), "unreadable record of who has the role: {err}");
             None
         }
     };
@@ -163,7 +211,7 @@ struct Change {
     to: String,
 }
 
-fn forbidden(message: impl Into<String>) -> ApiError {
+pub(crate) fn forbidden(message: impl Into<String>) -> ApiError {
     ApiError::new("forbidden", message)
 }
 
@@ -205,6 +253,9 @@ pub(crate) fn explain(err: ApiError, method: &str, host: &str) -> ApiError {
             "fleet.scheduleSave" | "fleet.scheduleRun" | "fleet.scheduleDelete" => Some("change schedules"),
             _ => None,
         };
+        if method.starts_with("improver.") {
+            return ApiError::unavailable(format!("host {host} runs an older Coocoo that does not know the Improver; nothing was done there. Update it there"));
+        }
         if let Some(what) = what {
             return ApiError::unavailable(format!(
                 "host {host} runs an older Coocoo that is too old to {what} for the Fleet Coordinator; nothing was changed there. Update it there, or let the user do it in the UI"
@@ -218,26 +269,20 @@ pub(crate) fn explain(err: ApiError, method: &str, host: &str) -> ApiError {
 impl Agents {
     pub(crate) async fn fleet_method(self: &Arc<Self>, method: &str, p: Value) -> ApiResult<Value> {
         match method {
-            "fleet.get" => ok(self.fleet_state()),
+            "fleet.get" => ok(self.lead_state(Lead::Fleet)),
             // ── the user
             "fleet.set" => {
-                self.require_user()?;
+                self.require_user(Lead::Fleet)?;
                 let RoleParams { project_id, enabled } = params(p)?;
                 ok(self.fleet_set(&project_id, enabled).await?)
             }
             "fleet.release" => {
-                self.require_user()?;
-                ok(self.fleet_release()?)
+                self.require_user(Lead::Fleet)?;
+                ok(self.lead_release(Lead::Fleet)?)
             }
             // ── a linked host's daemon
-            "fleet.join" => ok(self.fleet_join(params(p)?)?),
-            "fleet.leave" => {
-                let peer = self.calling_peer()?;
-                if self.fleet.lock().role.as_ref().is_some_and(|r| r.host_id == peer) {
-                    self.store_role(None)?;
-                }
-                ok(self.fleet_state())
-            }
+            "fleet.join" => ok(self.lead_join(Lead::Fleet, p)?),
+            "fleet.leave" => ok(self.lead_leave(Lead::Fleet)?),
             "fleet.mail" => self.mail_for_peer(p),
             "fleet.respond" => self.fleet_respond(params(p)?),
             "fleet.provide" => {
@@ -272,7 +317,10 @@ impl Agents {
             "fleet.agentSet" => self.fleet_agent_set(params(p)?).await,
             "fleet.agentStop" => self.fleet_agent_stop(params(p)?).await,
             "fleet.agentChat" => self.fleet_agent_chat(params(p)?).await,
-            "fleet.board" => self.fleet_board(params(p)?).await,
+            "fleet.board" => {
+                self.fleet_caller()?;
+                self.board_page(params(p)?).await
+            }
             "fleet.cardAdd" => self.fleet_card_add(params(p)?).await,
             "fleet.cardSet" => self.fleet_card_set(params(p)?).await,
             "fleet.cardDelete" => self.fleet_card_delete(params(p)?).await,
@@ -336,10 +384,11 @@ impl Agents {
     // ─── who is calling ───────────────────────────────────────────────────────────────────
 
     /// Only a person, through a client of this or a linked daemon.
-    fn require_user(&self) -> ApiResult<()> {
-        match current_origin() {
-            Some(origin) if origin.actor == Actor::User => Ok(()),
-            _ => Err(forbidden("only the user makes a coordinator the Fleet Coordinator or takes that away (Config, in its chat's menu)")),
+    pub(crate) fn require_user(&self, lead: Lead) -> ApiResult<()> {
+        match (current_origin(), lead) {
+            (Some(origin), _) if origin.actor == Actor::User => Ok(()),
+            (_, Lead::Fleet) => Err(forbidden("only the user makes a coordinator the Fleet Coordinator or takes that away (Config, in its chat's menu)")),
+            (_, Lead::Improver) => Err(forbidden("this is the user's alone: they switch the Improver on and off, set it up and answer it")),
         }
     }
 
@@ -361,12 +410,24 @@ impl Agents {
 
     /// Whether `agent_id` of this host is the Fleet Coordinator, as of now.
     pub fn is_fleet_coordinator(&self, agent_id: &str) -> bool {
-        self.follows(self.host_id(), agent_id) && self.coordinator_of(agent_id).is_some()
+        self.leads(Lead::Fleet, agent_id)
     }
 
-    /// Whether the Fleet Coordinator this host follows is `agent_id` on `host`.
-    pub(crate) fn follows(&self, host: &str, agent_id: &str) -> bool {
-        self.fleet.lock().role.as_ref().is_some_and(|r| r.host_id == host && r.agent_id == agent_id)
+    /// Whether `agent_id` of this host has the role, as of now.
+    pub(crate) fn leads(&self, lead: Lead, agent_id: &str) -> bool {
+        self.follows(lead, self.host_id(), agent_id) && self.coordinator_of(agent_id).is_some()
+    }
+
+    fn lead(&self, lead: Lead) -> &parking_lot::Mutex<Fleet> {
+        match lead {
+            Lead::Fleet => &self.fleet,
+            Lead::Improver => &self.improver,
+        }
+    }
+
+    /// Whether the one this host follows is `agent_id` on `host`.
+    pub(crate) fn follows(&self, lead: Lead, host: &str, agent_id: &str) -> bool {
+        self.lead(lead).lock().role.as_ref().is_some_and(|r| r.host_id == host && r.agent_id == agent_id)
     }
 
     /// The Fleet Coordinator, if it is the one whose tool made this call; else why not.
@@ -375,19 +436,31 @@ impl Agents {
         let origin = current_origin().filter(|o| o.actor == Actor::Agent).ok_or_else(|| forbidden(NOT_YOU))?;
         let agent = origin.agent_id.ok_or_else(|| forbidden(NOT_YOU))?;
         let peer = current_peer();
-        let host = peer.as_deref().unwrap_or(self.host_id());
         let entitled = if peer.is_some() { origin.fleet } else { self.is_fleet_coordinator(&agent) };
         if !entitled {
             return Err(forbidden(NOT_YOU));
         }
-        match self.fleet.lock().role.clone() {
+        self.followed(Lead::Fleet, peer.as_deref(), &agent)
+    }
+
+    /// This host's record of the role if it is `agent` on `peer` (`None`: this host); else why not.
+    pub(crate) fn followed(&self, lead: Lead, peer: Option<&str>, agent: &str) -> ApiResult<FleetRole> {
+        let host = peer.unwrap_or(self.host_id());
+        match self.lead(lead).lock().role.clone() {
             Some(role) if role.host_id == host && role.agent_id == agent => Ok(role),
             Some(other) => Err(forbidden(format!(
-                "this host follows another Fleet Coordinator, that of “{}” on {}; the user has to switch one of them off (Config)",
-                other.project_name, other.host_name
+                "this host follows another {}, that of “{}” on {}; the user has to switch one of them off (Config)",
+                lead.name(),
+                other.project_name,
+                other.host_name
             ))),
-            None => Err(forbidden("this host does not follow you (any more); the user can switch the Fleet Coordinator off and on again in Config")),
+            None => Err(forbidden(format!("this host does not follow you (any more); the user can switch the {} off and on again in Config", lead.name()))),
         }
+    }
+
+    /// The Fleet Coordinator or the Improver, if it made this call.
+    pub(crate) fn lead_caller(&self) -> ApiResult<FleetRole> {
+        self.fleet_caller().or_else(|err| self.improver_caller().map(|(role, _)| role).map_err(|_| err))
     }
 
     /// The agent id of the Fleet Coordinator, if it made this call, for what `coocoo-core` does
@@ -396,45 +469,65 @@ impl Agents {
         self.fleet_caller().map(|role| role.agent_id)
     }
 
-    /// How notes and reports call agent `id`: also the Fleet Coordinator on another host.
+    /// How notes and reports call agent `id`: also the Fleet Coordinator and the Improver on
+    /// another host.
     pub(crate) fn agent_label(&self, id: &str) -> String {
-        if let Some(role) = self.fleet.lock().role.as_ref().filter(|r| r.agent_id == id) {
-            let place = if role.host_id == self.host_id() { String::new() } else { format!(" on {}", role.host_name) };
-            return format!("the Fleet Coordinator (“{}”{place})", role.project_name);
+        for lead in [Lead::Fleet, Lead::Improver] {
+            if let Some(role) = self.lead(lead).lock().role.as_ref().filter(|r| r.agent_id == id) {
+                let place = if role.host_id == self.host_id() { String::new() } else { format!(" on {}", role.host_name) };
+                return format!("the {} (“{}”{place})", lead.name(), role.project_name);
+            }
         }
         self.summary(id).map_or_else(|| "another agent".to_owned(), |s| format!("“{}”", crate::report::title(&s.title)))
     }
 
     // ─── the role ─────────────────────────────────────────────────────────────────────────
 
-    pub(crate) fn fleet_state(&self) -> FleetState {
-        let fleet = self.fleet.lock();
+    pub(crate) fn lead_state(&self, lead: Lead) -> FleetState {
+        let fleet = self.lead(lead).lock();
         FleetState { role: fleet.role.clone(), hosts: fleet.hosts.values().cloned().collect() }
     }
 
-    fn announce_fleet(&self) {
-        self.emitter.emit(events::FLEET_UPDATED, &self.fleet_state());
+    fn announce(&self, lead: Lead) {
+        match lead {
+            Lead::Fleet => self.emitter.emit(events::FLEET_UPDATED, &self.lead_state(lead)),
+            Lead::Improver => self.emitter.emit(events::IMPROVER_UPDATED, &self.improver_state()),
+        }
     }
 
-    /// Record who the Fleet Coordinator is; what the previous one had open here ends.
-    fn store_role(&self, role: Option<FleetRole>) -> ApiResult<()> {
+    /// Keep `role` over a restart.
+    fn write_role(&self, lead: Lead, role: Option<&FleetRole>) -> ApiResult<()> {
+        let file = match lead {
+            Lead::Fleet => &self.fleet_file,
+            Lead::Improver => &self.improver_file,
+        };
+        Ok(write_json_atomic(file, &Stored { role: role.cloned() })?)
+    }
+
+    /// Record who has the role; what the previous Fleet Coordinator had open here ends.
+    pub(crate) fn store_role(&self, lead: Lead, role: Option<FleetRole>) -> ApiResult<()> {
         let before = {
-            let mut fleet = self.fleet.lock();
+            let mut fleet = self.lead(lead).lock();
             if fleet.role == role {
                 return Ok(());
             }
-            write_json_atomic(&self.fleet_file, &Stored { role: role.clone() })?;
+            self.write_role(lead, role.as_ref())?;
             fleet.hosts.clear();
             std::mem::replace(&mut fleet.role, role.clone())
         };
         if let Some(before) = before.filter(|b| role.as_ref().is_none_or(|r| r.agent_id != b.agent_id)) {
             if before.host_id == self.host_id() {
                 if let Ok(agent) = self.get(&before.agent_id) {
-                    self.drop_foreign_copies(&agent);
-                    agent.state.lock().summary.fleet = false;
+                    match lead {
+                        Lead::Fleet => {
+                            self.drop_foreign_copies(&agent);
+                            agent.state.lock().summary.fleet = false;
+                        }
+                        Lead::Improver => agent.state.lock().summary.improver = false,
+                    }
                     self.changed(&agent);
                 }
-            } else {
+            } else if lead == Lead::Fleet {
                 self.mailbox(|m| {
                     let n = m.relays.len();
                     m.relays.retain(|r| r.owner != before.agent_id);
@@ -442,8 +535,12 @@ impl Agents {
                 });
             }
         }
-        self.record(|| coocoo_proto::insights::InsightEvent::new("fleet.role").meta("set", role.is_some()));
-        self.announce_fleet();
+        let kind = match lead {
+            Lead::Fleet => "fleet.role",
+            Lead::Improver => "improver.role",
+        };
+        self.record(|| coocoo_proto::insights::InsightEvent::new(kind).meta("set", role.is_some()));
+        self.announce(lead);
         Ok(())
     }
 
@@ -467,17 +564,38 @@ impl Agents {
     }
 
     /// The coordinator `agent_id` is one no longer, or its agent goes: neither is it the Fleet
-    /// Coordinator.
-    pub(crate) fn fleet_dismiss(&self, agent_id: &str) {
-        if !self.follows(self.host_id(), agent_id) {
-            return;
+    /// Coordinator or the Improver.
+    pub(crate) fn lead_dismiss(&self, agent_id: &str) {
+        for lead in [Lead::Fleet, Lead::Improver] {
+            if !self.follows(lead, self.host_id(), agent_id) {
+                continue;
+            }
+            if let Err(err) = self.store_role(lead, None) {
+                tracing::error!(agent = %agent_id, %err, "could not save that the {} is gone", lead.name());
+                continue;
+            }
+            let Some(me) = self.me.upgrade() else { return };
+            self.handle().spawn(async move { me.sync_hosts(lead).await });
         }
-        if let Err(err) = self.store_role(None) {
-            tracing::error!(agent = %agent_id, %err, "could not save that the Fleet Coordinator is gone");
-            return;
+    }
+
+    /// Refuse to give the role to an agent of this host while this or a reachable linked host
+    /// knows another one.
+    pub(crate) async fn no_other_lead(&self, lead: Lead) -> ApiResult<()> {
+        if let Some(other) = self.lead(lead).lock().role.clone() {
+            return Err(taken(lead, &other));
         }
-        let Some(me) = self.me.upgrade() else { return };
-        self.handle().spawn(async move { me.sync_hosts().await });
+        let (_, hosts) = self.linked_hosts().await?;
+        for host in hosts.iter().filter(|h| h.online) {
+            // Older hosts have none; one that fails to answer is looked at again when it joins.
+            let state = self.orch()?.call(Some(host.id.clone()), lead.get().to_owned(), Value::Null).await;
+            if let Some(other) = state.ok().and_then(|s| serde_json::from_value::<FleetState>(s).ok()).and_then(|s| s.role)
+                && other.host_id != self.host_id()
+            {
+                return Err(taken(lead, &other));
+            }
+        }
+        Ok(())
     }
 
     /// `fleet.set`: the user makes the coordinator of `project_id` the Fleet Coordinator, or an
@@ -488,18 +606,21 @@ impl Agents {
         let mine = current.as_ref().is_some_and(|r| r.host_id == self.host_id() && r.project_id == project_id);
         if !enabled {
             if mine && let Some(role) = current {
-                self.store_role(None)?;
+                self.store_role(Lead::Fleet, None)?;
                 if let Ok(agent) = self.get(&role.agent_id) {
                     self.push_item(&agent, ItemKind::Notice, "No longer the Fleet Coordinator".to_owned()).await;
                     self.restart_for_role(&agent).await;
                 }
-                self.sync_hosts().await;
+                self.sync_hosts(Lead::Fleet).await;
             }
-            return Ok(self.fleet_state());
+            return Ok(self.lead_state(Lead::Fleet));
         }
         if mine {
-            self.sync_hosts().await;
-            return Ok(self.fleet_state());
+            self.sync_hosts(Lead::Fleet).await;
+            return Ok(self.lead_state(Lead::Fleet));
+        }
+        if self.is_improver_home(project_id) {
+            return Err(ApiError::conflict("the Improver cannot be the Fleet Coordinator too; take another project's coordinator"));
         }
         let c = self.coordinator(project_id)?;
         if !c.enabled {
@@ -507,27 +628,18 @@ impl Agents {
         }
         let agent = self.get(&c.agent_id)?;
         let project = self.project(project_id).await?;
-        if let Some(other) = current {
-            return Err(taken(&other));
-        }
-        let (me, hosts) = self.linked_hosts().await?;
-        for host in hosts.iter().filter(|h| h.online) {
-            // Older hosts have none; one that fails to answer is looked at again when it joins.
-            let state = self.orch()?.call(Some(host.id.clone()), "fleet.get".to_owned(), Value::Null).await;
-            if let Some(other) = state.ok().and_then(|s| serde_json::from_value::<FleetState>(s).ok()).and_then(|s| s.role)
-                && other.host_id != self.host_id()
-            {
-                return Err(taken(&other));
-            }
-        }
-        self.store_role(Some(FleetRole {
+        self.no_other_lead(Lead::Fleet).await?;
+        let (me, _) = self.linked_hosts().await?;
+        let role = FleetRole {
             host_id: self.host_id().to_owned(),
             host_name: me.map_or_else(|| self.host_id().to_owned(), |h| h.name),
             project_id: project_id.to_owned(),
             project_name: project.name,
             agent_id: agent.id.clone(),
             since: now_ms(),
-        }))?;
+            mode: None,
+        };
+        self.store_role(Lead::Fleet, Some(role))?;
         agent.state.lock().summary.fleet = true;
         self.changed(&agent);
         let mut notice = "This is the Fleet Coordinator now: it leads the coordinators of all projects on this and the linked hosts.".to_owned();
@@ -540,95 +652,105 @@ impl Agents {
         }
         self.push_item(&agent, ItemKind::Notice, notice).await;
         self.restart_for_role(&agent).await;
-        self.sync_hosts().await;
-        Ok(self.fleet_state())
+        self.sync_hosts(Lead::Fleet).await;
+        Ok(self.lead_state(Lead::Fleet))
     }
 
-    /// `fleet.release`: this host no longer follows a Fleet Coordinator elsewhere (one that is
+    /// `fleet.release`, `improver.release`: this host no longer follows one elsewhere (one that is
     /// gone or unreachable; one that is linked and still has the role joins again).
-    fn fleet_release(&self) -> ApiResult<FleetState> {
-        let role = self.fleet.lock().role.clone();
-        match role {
-            Some(role) if role.host_id == self.host_id() => {
-                Err(ApiError::conflict("the Fleet Coordinator is on this host: switch it off in its Config"))
+    pub(crate) fn lead_release(&self, lead: Lead) -> ApiResult<FleetState> {
+        let host = self.lead(lead).lock().role.as_ref().map(|r| r.host_id.clone());
+        match host {
+            Some(host) if host == self.host_id() => {
+                return Err(ApiError::conflict(format!("the {} is on this host: switch it off in its Config", lead.name())));
             }
-            Some(_) => {
-                self.store_role(None)?;
-                Ok(self.fleet_state())
-            }
-            None => Ok(self.fleet_state()),
+            Some(_) => self.store_role(lead, None)?,
+            None => {}
         }
+        Ok(self.lead_state(lead))
     }
 
-    /// `fleet.join`: a linked host's daemon names its Fleet Coordinator. Followed unless this host
-    /// follows another one; the answer says whom it follows.
-    fn fleet_join(&self, p: JoinParams) -> ApiResult<FleetState> {
+    /// `fleet.join`, `improver.join`: a linked host's daemon names the agent of its own that has the
+    /// role. Followed unless this host follows another one; the answer says whom it follows.
+    pub(crate) fn lead_join(&self, lead: Lead, p: Value) -> ApiResult<FleetState> {
+        let JoinParams { role } = params(p)?;
         let peer = self.calling_peer()?;
-        if p.role.host_id != peer {
-            return Err(forbidden("a host can only name a Fleet Coordinator of its own"));
+        if role.host_id != peer {
+            return Err(forbidden(format!("a host can only name {} of its own", if lead == Lead::Fleet { "a Fleet Coordinator" } else { "an Improver" })));
         }
-        let current = self.fleet.lock().role.clone();
+        let current = self.lead(lead).lock().role.clone();
         if current.is_none_or(|r| r.host_id == peer) {
-            self.store_role(Some(p.role))?;
+            self.store_role(lead, Some(role))?;
         }
-        Ok(self.fleet_state())
+        Ok(self.lead_state(lead))
+    }
+
+    /// `fleet.leave`, `improver.leave`: the calling daemon has none (any more).
+    pub(crate) fn lead_leave(&self, lead: Lead) -> ApiResult<FleetState> {
+        let peer = self.calling_peer()?;
+        if self.lead(lead).lock().role.as_ref().is_some_and(|r| r.host_id == peer) {
+            self.store_role(lead, None)?;
+        }
+        Ok(self.lead_state(lead))
     }
 
     // ─── linked hosts ─────────────────────────────────────────────────────────────────────
 
     /// This host and the linked ones.
-    async fn linked_hosts(&self) -> ApiResult<(Option<HostInfo>, Vec<HostInfo>)> {
+    pub(crate) async fn linked_hosts(&self) -> ApiResult<(Option<HostInfo>, Vec<HostInfo>)> {
         let hosts: Vec<HostInfo> = serde_json::from_value(self.orch()?.call(None, "hosts.list".to_owned(), Value::Null).await?)?;
         let (mut me, linked): (Vec<_>, Vec<_>) = hosts.into_iter().partition(|h| h.id == self.host_id());
         Ok((me.pop(), linked))
     }
 
-    /// The project got the name `name`: if its coordinator is the Fleet Coordinator, its role says
-    /// so here at once and on the linked hosts as soon as they can be told (offline ones when they
-    /// join again).
+    /// The project got the name `name`: if its coordinator is the Fleet Coordinator or the Improver,
+    /// the role says so here at once and on the linked hosts as soon as they can be told (offline
+    /// ones when they join again).
     pub fn fleet_project_renamed(self: &Arc<Self>, project_id: &str, name: &str) -> ApiResult<()> {
-        {
-            let mut fleet = self.fleet.lock();
-            let Some(role) = fleet.role.as_ref().filter(|r| r.host_id == self.host_id() && r.project_id == project_id && r.project_name != name) else {
-                return Ok(());
-            };
-            let role = FleetRole { project_name: name.to_owned(), ..role.clone() };
-            write_json_atomic(&self.fleet_file, &Stored { role: Some(role.clone()) })?;
-            fleet.role = Some(role);
+        for lead in [Lead::Fleet, Lead::Improver] {
+            {
+                let mut fleet = self.lead(lead).lock();
+                let Some(role) = fleet.role.as_ref().filter(|r| r.host_id == self.host_id() && r.project_id == project_id && r.project_name != name) else {
+                    continue;
+                };
+                let role = FleetRole { project_name: name.to_owned(), ..role.clone() };
+                self.write_role(lead, Some(&role))?;
+                fleet.role = Some(role);
+            }
+            self.announce(lead);
+            let me = self.clone();
+            self.handle().spawn(async move { me.sync_hosts(lead).await });
         }
-        self.announce_fleet();
-        let me = self.clone();
-        self.handle().spawn(async move { me.sync_hosts().await });
         Ok(())
     }
 
-    async fn sync_hosts(self: &Arc<Self>) {
+    pub(crate) async fn sync_hosts(self: &Arc<Self>, lead: Lead) {
         let Ok((_, hosts)) = self.linked_hosts().await else { return };
         {
             let known: HashSet<&str> = hosts.iter().map(|h| h.id.as_str()).collect();
-            self.fleet.lock().hosts.retain(|id, _| known.contains(id.as_str()));
+            self.lead(lead).lock().hosts.retain(|id, _| known.contains(id.as_str()));
         }
         for host in &hosts {
-            self.sync_host(host).await;
+            self.sync_host(lead, host).await;
         }
     }
 
-    /// Tell `host` who this host's Fleet Coordinator is (or that it has none), and note how it
-    /// took it.
-    async fn sync_host(self: &Arc<Self>, host: &HostInfo) {
+    /// Tell `host` which agent of this host has the role (or that none has), and note how it took
+    /// it.
+    async fn sync_host(self: &Arc<Self>, lead: Lead, host: &HostInfo) {
         // Again when the role changed meanwhile, so that the last word is the current one.
-        while !self.tell_host(host).await {}
+        while !self.tell_host(lead, host).await {}
     }
 
     /// One attempt of [`Self::sync_host`]; `false` when the role is another by now.
-    async fn tell_host(&self, host: &HostInfo) -> bool {
-        let role = self.fleet.lock().role.clone().filter(|r| r.host_id == self.host_id());
+    async fn tell_host(&self, lead: Lead, host: &HostInfo) -> bool {
+        let role = self.lead(lead).lock().role.clone().filter(|r| r.host_id == self.host_id());
         let (mut state, mut other, mut error) = (FleetReach::Offline, None, None);
         if host.online {
             let Ok(orch) = self.orch() else { return true };
             let answer = match &role {
-                Some(role) => orch.call(Some(host.id.clone()), "fleet.join".to_owned(), json!({ "role": role })).await,
-                None => orch.call(Some(host.id.clone()), "fleet.leave".to_owned(), json!({})).await,
+                Some(role) => orch.call(Some(host.id.clone()), lead.join().to_owned(), json!({ "role": role })).await,
+                None => orch.call(Some(host.id.clone()), lead.leave().to_owned(), json!({})).await,
             };
             match answer.and_then(|s| serde_json::from_value::<FleetState>(s).map_err(ApiError::from)) {
                 Ok(theirs) if theirs.role.as_ref().map(|r| &r.agent_id) == role.as_ref().map(|r| &r.agent_id) => state = FleetReach::Joined,
@@ -639,7 +761,7 @@ impl Agents {
             }
         }
         let changed = {
-            let mut fleet = self.fleet.lock();
+            let mut fleet = self.lead(lead).lock();
             if fleet.role.as_ref().filter(|r| r.host_id == self.host_id()) != role.as_ref() {
                 return false;
             }
@@ -651,7 +773,7 @@ impl Agents {
             fleet.hosts.insert(host.id.clone(), entry.clone()) != Some(entry)
         };
         if changed {
-            self.announce_fleet();
+            self.announce(lead);
         }
         true
     }
@@ -699,7 +821,8 @@ impl Agents {
                             && event.host == agents.host_id()
                         {
                             tokio::spawn(async move {
-                                agents.sync_host(&host).await;
+                                agents.sync_host(Lead::Fleet, &host).await;
+                                agents.sync_host(Lead::Improver, &host).await;
                                 if host.online && agents.hosts_awaited().contains(&host.id) {
                                     let _ = agents.fetch_mail(&host.id).await;
                                 }
@@ -709,8 +832,10 @@ impl Agents {
                     events::HOST_REMOVED => {
                         if let Some(id) = data["id"].as_str() {
                             agents.remote_host_gone(id);
-                            if agents.fleet.lock().hosts.remove(id).is_some() {
-                                agents.announce_fleet();
+                            for lead in [Lead::Fleet, Lead::Improver] {
+                                if agents.lead(lead).lock().hosts.remove(id).is_some() {
+                                    agents.announce(lead);
+                                }
                             }
                         }
                     }
@@ -721,15 +846,16 @@ impl Agents {
                             tokio::spawn(async move { agents.fetch_mail(&host).await });
                         }
                     }
-                    // Its Fleet Coordinator went or came: it may follow this host's now.
-                    events::FLEET_UPDATED => {
+                    // Its Fleet Coordinator or Improver went or came: it may follow this host's now.
+                    name @ (events::FLEET_UPDATED | events::IMPROVER_UPDATED) => {
+                        let lead = if name == events::FLEET_UPDATED { Lead::Fleet } else { Lead::Improver };
                         let host = event.host.clone();
                         tokio::spawn(async move {
                             if let Ok((_, hosts)) = agents.linked_hosts().await
                                 && let Some(host) = hosts.iter().find(|h| h.id == host)
-                                && agents.fleet.lock().role.as_ref().is_some_and(|r| r.host_id == agents.host_id())
+                                && agents.lead(lead).lock().role.as_ref().is_some_and(|r| r.host_id == agents.host_id())
                             {
-                                agents.sync_host(host).await;
+                                agents.sync_host(lead, host).await;
                             }
                         });
                     }
@@ -899,6 +1025,9 @@ impl Agents {
         let role = self.fleet_caller()?;
         let project_id = p.project_id.clone();
         let project = self.project(&project_id).await?;
+        if self.is_improver_home(&project_id) {
+            return Err(forbidden("that is the Improver: only the user switches it on and off and sets it up (Settings)"));
+        }
         let existing = self.coordinators.lock().iter().find(|c| c.project_id == project_id).cloned();
         if p.enabled == Some(false) && existing.as_ref().is_some_and(|c| c.agent_id == role.agent_id) {
             return Err(forbidden("that is yourself: only the user switches the Fleet Coordinator off"));
@@ -1032,11 +1161,12 @@ impl Agents {
 
     // ─── its round ────────────────────────────────────────────────────────────────────────
 
-    /// No coordinator but `me` was active on any reachable host since `since`.
-    pub(crate) async fn fleet_quiet_since(&self, me: &str, since: i64) -> bool {
+    /// No agent but `me` (with `coordinators`: no other coordinator) was active on any reachable
+    /// host since `since`.
+    pub(crate) async fn agents_quiet_since(&self, me: &str, since: i64, coordinators: bool) -> bool {
         let Ok((_, hosts)) = self.linked_hosts().await else { return false };
         let active = |list: &[AgentSummary]| {
-            list.iter().any(|a| a.role == Some(AgentRole::Coordinator) && a.id != me && a.status != AgentStatus::Stopped && a.last_activity_at > since)
+            list.iter().any(|a| (!coordinators || a.role == Some(AgentRole::Coordinator)) && a.id != me && a.status != AgentStatus::Stopped && a.last_activity_at > since)
         };
         if active(&self.summaries()) {
             return false;
@@ -1066,16 +1196,25 @@ impl Agents {
 }
 
 /// Events [`Agents::start_fleet`] looks at.
-const WATCHED: &[&str] = &[events::HOST_UPDATED, events::HOST_REMOVED, events::FLEET_MAIL, events::FLEET_UPDATED, events::AGENT_REQUEST_RESOLVED];
+const WATCHED: &[&str] = &[
+    events::HOST_UPDATED,
+    events::HOST_REMOVED,
+    events::FLEET_MAIL,
+    events::FLEET_UPDATED,
+    events::IMPROVER_UPDATED,
+    events::AGENT_REQUEST_RESOLVED,
+];
 
-fn taken(other: &FleetRole) -> ApiError {
+fn taken(lead: Lead, other: &FleetRole) -> ApiError {
     ApiError::conflict(format!(
-        "“{}” on {} is the Fleet Coordinator already, and there is only one: switch it off there first",
-        other.project_name, other.host_name
+        "“{}” on {} is the {} already, and there is only one: switch it off there first",
+        other.project_name,
+        other.host_name,
+        lead.name()
     ))
 }
 
-fn capital(text: &str) -> String {
+pub(crate) fn capital(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }

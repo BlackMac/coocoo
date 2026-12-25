@@ -88,6 +88,13 @@ pub(crate) struct SetParams {
     pub model: Option<String>,
     pub thinking: Option<String>,
     pub max_agents: Option<u32>,
+    /// Further rounds of a day ([`Coordinator::more_times`]); not a request parameter.
+    #[serde(skip)]
+    pub more_times: Option<Vec<String>>,
+    /// Title of a new agent and the notice that opens its chat, instead of the usual ones; not a
+    /// request parameter.
+    #[serde(skip)]
+    pub opening: Option<(&'static str, String)>,
 }
 
 #[derive(Deserialize)]
@@ -134,7 +141,7 @@ pub(crate) fn load(path: &std::path::Path) -> Vec<Coordinator> {
 }
 
 /// A time of day as `HH:MM`.
-fn clean_time(text: &str) -> ApiResult<String> {
+pub(crate) fn clean_time(text: &str) -> ApiResult<String> {
     let bad = || ApiError::invalid(format!("`{}` is not a time of day like 07:30", text.trim()));
     let (hour, minute) = text.trim().split_once(':').ok_or_else(bad)?;
     let (hour, minute): (u8, u8) = (hour.parse().map_err(|_| bad())?, minute.parse().map_err(|_| bad())?);
@@ -149,14 +156,18 @@ fn next_round(c: &Coordinator, after: i64) -> Option<i64> {
     if !c.enabled {
         return None;
     }
-    let (hour, minute) = c.time.split_once(':')?;
-    let cron: Cron = format!("{} {} * * *", minute.parse::<u8>().ok()?, hour.parse::<u8>().ok()?).parse().ok()?;
     let tz = cron::zone(&c.timezone).ok()?;
-    cron.next_after(Timestamp::from_millisecond(after).ok()?, &tz).map(|t| t.as_millisecond())
+    let after = Timestamp::from_millisecond(after).ok()?;
+    let next = |time: &String| {
+        let (hour, minute) = time.split_once(':')?;
+        let cron: Cron = format!("{} {} * * *", minute.parse::<u8>().ok()?, hour.parse::<u8>().ok()?).parse().ok()?;
+        cron.next_after(after, &tz).map(|t| t.as_millisecond())
+    };
+    std::iter::once(&c.time).chain(&c.more_times).filter_map(next).min()
 }
 
 /// The calendar day of `at` in `timezone`, `YYYY-MM-DD`.
-fn local_day(timezone: &str, at: i64) -> Option<String> {
+pub(crate) fn local_day(timezone: &str, at: i64) -> Option<String> {
     let tz = cron::zone(timezone).ok()?;
     Some(Timestamp::from_millisecond(at).ok()?.to_zoned(tz).date().to_string())
 }
@@ -204,7 +215,13 @@ impl Agents {
                 let list = self.coordinators.lock();
                 ok(list.iter().filter(|c| project_id.as_ref().is_none_or(|id| *id == c.project_id)).collect::<Vec<_>>())
             }
-            "coordinators.set" => ok(self.coordinator_set(params(p)?).await?),
+            "coordinators.set" => {
+                let p: SetParams = params(p)?;
+                if self.is_improver_home(&p.project_id) {
+                    return Err(ApiError::conflict("this is the Improver's project: switch it on or off and set it up in Settings (`improver.set`)"));
+                }
+                ok(self.coordinator_set(p).await?)
+            }
             "coordinators.run" => {
                 let ProjectParams { project_id } = params(p)?;
                 ok(self.coordinator_run(&project_id).await?)
@@ -286,6 +303,13 @@ impl Agents {
         self.coordinator_set_locked(p, false).await
     }
 
+    /// [`Self::coordinator_set`] for a coordinator the daemon looks after itself (the Improver): a
+    /// new agent starts no process before its first message.
+    pub(crate) async fn coordinator_set_up(self: &Arc<Self>, p: SetParams) -> ApiResult<Coordinator> {
+        let _setup = self.coordinator_setup.lock().await;
+        self.coordinator_set_locked(p, true).await
+    }
+
     /// A project was just added to this host: it gets a coordinator, switched on, whose agent
     /// starts no process before its first message and whose first round waits until something
     /// happens in the project, so setting it up costs no model call. Left out: a project with a
@@ -294,7 +318,8 @@ impl Agents {
     /// the removed project, so its agent becomes an ordinary one. A failure is logged; the
     /// project stays added.
     pub async fn project_added(self: &Arc<Self>, project: &Project) {
-        if project.persona.is_some() {
+        // The Improver's gets its own ([`crate::improver`]).
+        if project.persona.is_some() || self.is_improver_dir(&project.path) {
             return;
         }
         self.runtime.get_or_init(tokio::runtime::Handle::current);
@@ -379,9 +404,11 @@ impl Agents {
                 Some(agent)
             }
             None if enabled => {
-                let notice = "This is the project's coordinator: tell it what should happen, and it hands the work to other agents and tidies up after them.";
+                let (title, notice) = p.opening.unwrap_or_else(|| {
+                    (TITLE, "This is the project's coordinator: tell it what should happen, and it hands the work to other agents and tidies up after them.".to_owned())
+                });
                 let summary =
-                    self.create_with_role(&p.project_id, TITLE, AgentRole::Coordinator, model, thinking, notice.to_owned(), auto).await?;
+                    self.create_with_role(&p.project_id, title, AgentRole::Coordinator, model, thinking, notice, auto).await?;
                 Some(self.get(&summary.id)?)
             }
             None => None,
@@ -397,6 +424,7 @@ impl Agents {
                     agent_id: String::new(),
                     enabled,
                     time: DEFAULT_TIME.to_owned(),
+                    more_times: Vec::new(),
                     timezone: cron::host_zone(),
                     max_agents: DEFAULT_MAX_AGENTS,
                     last_round: None,
@@ -410,6 +438,9 @@ impl Agents {
             c.project_path = project.path;
             if let Some(time) = time {
                 c.time = time;
+            }
+            if let Some(times) = p.more_times {
+                c.more_times = times;
             }
             if let Some(zone) = timezone {
                 c.timezone = zone;
@@ -447,7 +478,7 @@ impl Agents {
             st.summary.role = role;
         }
         if !on {
-            self.fleet_dismiss(&agent.id);
+            self.lead_dismiss(&agent.id);
         }
         self.changed(agent);
         self.restart_for_role(agent).await;
@@ -457,7 +488,7 @@ impl Agents {
     /// project was removed: that is clearing up, not switching it off, so the record keeps what
     /// the user chose for when the directory is added again.
     pub(crate) async fn coordinator_agent_gone(&self, agent: &Arc<Agent>) {
-        self.fleet_dismiss(&agent.id);
+        self.lead_dismiss(&agent.id);
         let project_id =
             self.coordinators.lock().iter().find(|c| c.agent_id == agent.id && c.enabled).map(|c| c.project_id.clone());
         let Some(project_id) = project_id else { return };
@@ -606,18 +637,23 @@ impl Agents {
             AgentStatus::Starting | AgentStatus::Running => return end(run, RunOutcome::Skipped, "the coordinator was busy"),
             AgentStatus::Idle | AgentStatus::Error | AgentStatus::Hibernated => {}
         }
-        let fleet = self.is_fleet_coordinator(&c.agent_id);
+        let (fleet, improver) = (self.is_fleet_coordinator(&c.agent_id), self.is_improver(&c.agent_id));
         if !manual
-            && let Some(since) = c.looked_at.filter(|since| self.project_quiet_since(c, *since))
-            && (!fleet || self.fleet_quiet_since(&c.agent_id, since).await)
+            && let Some(since) = c.looked_at.filter(|since| improver || self.project_quiet_since(c, *since))
+            && (!improver || self.improver_quiet_since(&c.agent_id, since).await)
+            && (!fleet || self.agents_quiet_since(&c.agent_id, since, true).await)
         {
-            return end(run, RunOutcome::Skipped, if fleet { "nothing happened in the fleet since the last round" } else { "nothing happened in the project since the last round" });
+            return end(run, RunOutcome::Skipped, if fleet || improver { "nothing happened in the fleet since the last round" } else { "nothing happened in the project since the last round" });
         }
         if let Err(err) = self.refuse_while_draining() {
             return end(run, RunOutcome::Failed, &err.message);
         }
         self.push_item(&agent, ItemKind::Notice, if manual { "Round (run now)" } else { "Daily round" }.to_owned()).await;
-        match self.prompt_round(&c.agent_id, format!("{ROUND_PROMPT}{}", if fleet { crate::fleet::ROUND_APPENDIX } else { "" })).await {
+        let prompt = if improver { crate::improver::ROUND_PROMPT.to_owned() } else { format!("{ROUND_PROMPT}{}", if fleet { crate::fleet::ROUND_APPENDIX } else { "" }) };
+        if improver {
+            self.improver_round(false);
+        }
+        match self.prompt_round(&c.agent_id, prompt).await {
             Ok(_) => run,
             Err(err) => end(run, RunOutcome::Failed, &err.message),
         }
@@ -643,7 +679,13 @@ impl Agents {
     /// The agent's run ended: a round it was on is over, and what the coordinator saw up to now
     /// (its own tidying included) is not news for the next one.
     pub(crate) fn round_ended(&self, agent: &Agent) {
-        if !self.rounds.lock().remove(&agent.id) || agent.state.lock().summary.status != AgentStatus::Idle {
+        if !self.rounds.lock().remove(&agent.id) {
+            return;
+        }
+        if self.is_improver(&agent.id) {
+            self.improver_round(true);
+        }
+        if agent.state.lock().summary.status != AgentStatus::Idle {
             return;
         }
         let now = now_ms();
@@ -749,7 +791,7 @@ impl Agents {
         let outside = || ApiError::invalid(format!("agent {target} is not yours to manage: you manage only {scope}"));
         let summary = self.get(target).map_err(|_| outside())?.summary();
         let mine = match manages {
-            Manages::Project => summary.project_id == me.project_id,
+            Manages::Project => summary.project_id == me.project_id || self.improver_started(&me.id, &summary),
             // Started by this agent, or by another agent of its project: the assistant of an
             // earlier day is the same assistant.
             Manages::Started => summary.parent_id.as_deref().is_some_and(|parent| {
@@ -1154,6 +1196,7 @@ mod tests {
             time: time.into(),
             timezone: "Europe/Berlin".into(),
             max_agents: 3,
+            more_times: Vec::new(),
             last_round: None,
             next_round_at: None,
             looked_at: None,

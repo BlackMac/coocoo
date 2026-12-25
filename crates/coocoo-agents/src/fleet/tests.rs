@@ -22,7 +22,7 @@ fn fleet(root: &Path) -> Arc<Agents> {
     }
     add(&agents, "w", "p", None);
     let role = json!({ "hostId": "h", "hostName": "box", "projectId": "hq", "projectName": "HQ", "agentId": "x", "since": 1 });
-    agents.store_role(Some(serde_json::from_value(role).unwrap())).unwrap();
+    agents.store_role(Lead::Fleet, Some(serde_json::from_value(role).unwrap())).unwrap();
     agents
 }
 
@@ -75,7 +75,7 @@ async fn on_one_host_it_reaches_coordinators_chats_and_nothing_else() {
     // The role ends: what was another project's leaves its chat, and stays open where it was.
     agents.coordinators.lock()[0].enabled = false;
     assert!(!agents.is_fleet_coordinator("x"));
-    agents.fleet_dismiss("x");
+    agents.lead_dismiss("x");
     assert!(x.state.lock().relays.is_empty() && !x.summary().fleet);
     assert_eq!((c.state.lock().relays.len(), w.state.lock().requests.len()), (1, 1));
     assert_eq!(by("x", agents.handle_method("fleet.coordinators", json!({}))).await.unwrap_err().code, "forbidden");
@@ -135,7 +135,7 @@ async fn an_intermediate_report_is_not_repeated_after_a_restart() {
     let x = agents.get("x").unwrap();
     assert!(x.state.lock().reports.is_empty());
     assert_eq!(x.state.lock().awaiting.len(), 1);
-    assert_eq!(agents.fleet_state().role.map(|r| r.agent_id).as_deref(), Some("x"));
+    assert_eq!(agents.lead_state(Lead::Fleet).role.map(|r| r.agent_id).as_deref(), Some("x"));
     let _ = std::fs::remove_dir_all(root);
 }
 
