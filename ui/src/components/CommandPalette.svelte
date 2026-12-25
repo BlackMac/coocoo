@@ -35,6 +35,7 @@
       { id: 'a:swarm', group: 'Actions', label: 'Swarm', icon: Waypoints, run: () => router.go({ name: 'swarm' }) },
       { id: 'a:forum', group: 'Actions', label: 'Forum', icon: MessagesSquare, run: () => router.go({ name: 'forum' }) },
       ...(fleet.improverShown ? [{ id: 'a:improver', group: 'Actions' as const, label: 'Improver', icon: Sprout, run: () => router.go({ name: 'improver' }) }] : []),
+      { id: 'a:improver-intro', group: 'Actions', label: 'What is the Improver?', icon: Sprout, run: () => (ui.dialog = { kind: 'intro.improver' }) },
       { id: 'a:vibe', group: 'Actions', label: 'Vibe controller', hint: 'G V', icon: Gamepad2, run: () => router.go({ name: 'vibe' }) },
       { id: 'a:set', group: 'Actions', label: 'Hosts & settings', hint: 'G S', icon: Settings, run: () => router.go({ name: 'settings' }) },
       { id: 'a:proj', group: 'Actions', label: 'Add project…', icon: FolderGit2, run: () => (ui.dialog = { kind: 'addProject' }) },

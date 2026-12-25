@@ -838,6 +838,19 @@ export interface ImproverFeed {
   copy?: { hostId: string; hostName: string; at: number };
 }
 
+/** Failed calls among all. */
+export interface Rate {
+  errors: number;
+  calls: number;
+}
+
+/** From the user's own numbers over `days`: a tool that fails (`before`: until an update of omp, with
+ *  the same model), or questions that waited for the user (ms). */
+export type ImproverExample = { hosts: string[]; days: number } & (
+  | { kind: 'tool'; tool: string; before?: Rate; now: Rate }
+  | { kind: 'waits'; answered: number; long: number; median: number; longest: number }
+);
+
 /** Where the Improver can run (`improver.hosts`). */
 export interface ImproverHosts {
   hosts: { hostId: string; name: string; /** Why it cannot run there. */ unavailable?: string; /** The measured values. */ load?: string }[];
@@ -1867,6 +1880,12 @@ export interface Methods {
   /** This host has it go on, from its copy; refused while its present host can be reached. */
   'improver.take': [Empty | undefined, ImproverState];
   'improver.release': [Empty | undefined, ImproverState];
+  /** An example from the numbers of all hosts, counted once when first asked (`pending`). */
+  'improver.example': [Empty | undefined, { example?: ImproverExample; pending?: true }];
+  /** Introductions by name. `wait`: ask again, a linked host may still come. */
+  'intro.due': [{ name: string }, { due: boolean; wait?: true }];
+  /** This client shows it now, unless it was shown before (`first`). */
+  'intro.show': [{ name: string }, { first: boolean }];
   /** What is known, at once; `today` is the caller's last midnight. */
   'improver.costs': [{ today?: number } | undefined, ImproverCosts];
   /** What the user reads: the latest `limit` posts (20), and back to the post `until`. */

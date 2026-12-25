@@ -8,20 +8,12 @@
   import ModelPicker from './ModelPicker.svelte';
   import RoleReach from './RoleReach.svelte';
   import { browserZone } from './ScheduleDialog.svelte';
+  import { improverSetup, MODES, NO_LOCK } from '../improver/setup';
   import { Play, Plus, TriangleAlert, X } from '../lib/icons';
 
   // Switches the Improver on or off and changes its settings, among them the host it runs on.
   // `hostId` is where it is when the dialog opens (or would be made).
   const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
-  const MODES: { id: ImproverMode; label: string; text: string }[] = [
-    { id: 'suggest', label: 'Only suggest', text: 'It puts cards into the inbox of the project concerned. You decide what becomes of them.' },
-    {
-      id: 'arrange',
-      label: 'Arrange small things itself',
-      text: "Only what is small, reversible and tested: a project's coordinator may take its order on directly, and that project's rules go first.",
-    },
-  ];
-
   const hostId = untrack(() => fleet.improverHost);
   const known = $derived(fleet.improvers[hostId]);
   const online = $derived(!!fleet.host(hostId)?.online);
@@ -29,17 +21,8 @@
   const hostName = $derived((online ? undefined : fleet.improverRoles.find((r) => r.hostId === hostId)?.hostName) ?? fleet.host(hostId)?.name ?? hostId);
   const mine = $derived(known?.role?.hostId === hostId);
   const others = $derived(fleet.improverRoles.filter((r) => r.hostId !== hostId && r.hostId !== known?.moving?.hostId));
-  const home = untrack(() => known?.home);
-  const record = untrack(() => (home ? fleet.coordinator(hostId, home.projectId) : undefined));
-  const agent = untrack(() => (record ? fleet.agent(hostId, record.agentId) : undefined));
+  const { home, record, seed } = untrack(() => improverSetup(hostId));
   const wasOn = untrack(() => mine);
-  const seed = {
-    times: record ? [record.time, ...(record.moreTimes ?? [])] : ['08:00', '18:00'],
-    mode: home?.mode ?? ('suggest' as ImproverMode),
-    model: agent?.model ?? '',
-    thinking: agent?.thinking ?? '',
-    host: home ? (home.host ?? hostId) : 'auto',
-  };
 
   let enabled = $state(wasOn);
   let times = $state([...seed.times]);
@@ -269,8 +252,7 @@
           </label>
         {/each}
         <span class="hint">
-          Either way its instructions tell it to ask you before releases, restarts, deletions and anything that costs money. That is an instruction, not a lock: like every
-          agent it can run commands on its host.
+          {NO_LOCK}
         </span>
       </fieldset>
 

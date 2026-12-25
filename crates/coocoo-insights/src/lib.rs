@@ -4,6 +4,7 @@
 //! - [`ledger`]: `<data_dir>/insights/ledger.jsonl`, so deleted agents stay in the statistics.
 //! - [`omp`]: omp's `~/.omp/stats.db` (tokens, cost, tool calls, prompts), read-only.
 //! - [`tools`]: tool calls and errors by omp version, with what only the session files know.
+//! - [`intro`]: the example from the user's own numbers with which the Improver is introduced.
 //! - [`git`]: commits per project, attributed to agents by [`usage`].
 //! - [`prompts`]: which of omp's user messages a person wrote.
 //! - [`usage`]: one host's part of the Stats tab ([`UsageReport`]).
@@ -14,6 +15,7 @@
 //! [`workflows::mine`]) so the UI and the agent tool get the same numbers.
 
 pub mod git;
+pub mod intro;
 pub mod ledger;
 pub mod log;
 pub mod omp;

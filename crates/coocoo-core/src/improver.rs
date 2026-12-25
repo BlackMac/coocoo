@@ -1,17 +1,21 @@
 //! What the Improver costs (`improver.costs`), from the usage statistics of every linked host. What
 //! coordinators spend on its orders cannot be told apart from their other work: an estimate, all they
 //! used from getting an order until they reported back.
+//!
+//! `improver.example`: with what it is introduced, from the user's own numbers.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use coocoo_agents::intros::IMPROVER;
 use coocoo_agents::{Spending, descends};
+use coocoo_insights::intro::{self, DAYS};
 use coocoo_insights::{AgentRow, HostSource, Query, UsageReport};
 use coocoo_proto::error::params;
 use coocoo_proto::util::now_ms;
 use coocoo_proto::{ApiResult, ImproverCost, ImproverCosts, ImproverRound};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::app::App;
@@ -67,6 +71,28 @@ pub(crate) struct Costs {
 struct CostsParams {
     /// Unix ms of the caller's last midnight.
     today: Option<i64>,
+}
+
+#[derive(Clone, Serialize)]
+struct Found {
+    #[serde(flatten)]
+    example: intro::Example,
+    /// Names of the hosts it is about.
+    hosts: Vec<String>,
+    days: i64,
+}
+
+/// `improver.example`.
+#[derive(Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Example {
+    /// Absent: the numbers do not say enough, or are not counted yet (`pending`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    example: Option<Found>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pending: bool,
+    #[serde(skip)]
+    counted: bool,
 }
 
 impl App {
@@ -141,6 +167,36 @@ impl App {
             }
         }
         costs
+    }
+
+    /// `improver.example`: what is known, at once; the first call has it counted.
+    pub(crate) fn improver_example(self: &Arc<Self>) -> Example {
+        let mut known = self.improver_example.lock();
+        if !known.counted && !known.pending {
+            known.pending = true;
+            let app = self.clone();
+            tokio::spawn(async move {
+                let example = app.find_example().await;
+                *app.improver_example.lock() = Example { example, pending: false, counted: true };
+            });
+        }
+        known.clone()
+    }
+
+    async fn find_example(self: &Arc<Self>) -> Option<Found> {
+        let to = now_ms();
+        let query = Query { from: to - DAYS * 86_400_000, to, tz_offset: 0, project: None, model: None, tool: None, hosts: None, local_only: false, compare: false };
+        let ((parts, _), tools) = tokio::join!(self.intro_parts(IMPROVER), self.tool_report(query));
+        let waits: Vec<u64> = parts.iter().flat_map(|(_, p)| &p.waits).copied().collect();
+        let example = intro::example(&tools.rows, &waits)?;
+        let hosts = match &example {
+            intro::Example::Tool { tool, .. } => {
+                let has = |id: &str| tools.rows.iter().any(|r| r.host == id && r.tool == *tool && r.now.calls > 0);
+                tools.hosts.into_iter().filter(|h| has(&h.host_id)).map(|h| h.name).collect()
+            }
+            intro::Example::Waits { .. } => parts.into_iter().filter(|(_, p)| !p.waits.is_empty()).map(|(name, _)| name).collect(),
+        };
+        Some(Found { example, hosts, days: DAYS })
     }
 }
 

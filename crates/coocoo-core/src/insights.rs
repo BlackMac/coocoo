@@ -467,7 +467,7 @@ impl App {
         report
     }
 
-    async fn tool_report(self: &Arc<Self>, q: Query) -> ToolReport {
+    pub(crate) async fn tool_report(self: &Arc<Self>, q: Query) -> ToolReport {
         let local = async {
             let (me, _) = self.targets(q.hosts.as_deref());
             if me || q.local_only { Some(self.insights.tools(q.clone(), self.local_context().await).await) } else { None }

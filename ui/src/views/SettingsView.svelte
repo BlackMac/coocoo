@@ -330,6 +330,7 @@
             Off. It watches your agents on all linked hosts, measures where things snag, gets small improvements made and reports briefly.
           {/if}
         </span>
+        <button class="btn ghost sm" onclick={() => (ui.dialog = { kind: 'intro.improver' })}>What is this?</button>
         <button class="btn sm" onclick={() => (ui.dialog = { kind: 'improver' })}><Settings size={13} /> Config</button>
       </div>
     </section>

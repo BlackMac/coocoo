@@ -17,6 +17,7 @@
   import ScheduleDialog from './components/ScheduleDialog.svelte';
   import CoordinatorDialog from './components/CoordinatorDialog.svelte';
   import ImproverDialog from './components/ImproverDialog.svelte';
+  import ImproverIntro from './improver/ImproverIntro.svelte';
   import SecretDialog from './components/SecretDialog.svelte';
   import Overview from './views/Overview.svelte';
   import ProjectView from './views/ProjectView.svelte';
@@ -24,6 +25,8 @@
   import ForumView from './views/ForumView.svelte';
   import SettingsView from './views/SettingsView.svelte';
    import { track } from './lib/track';
+  import { introduce } from './lib/intro.svelte';
+  import { ownExample } from './improver/own-example.svelte';
   import { desktopUpdate } from './lib/desktop-update.svelte';
   // Heavy and rarely opened: loaded on first visit.
   const StatsView = () => import('./views/StatsView.svelte');
@@ -39,6 +42,13 @@
      if (token && !fleet.client) fleet.start(endpoint.wsUrl, token, endpoint.native);
     if (endpoint.native) desktopUpdate.start();
    });
+
+  let introducing = false;
+  $effect(() => {
+    if (!fleet.ready || introducing) return;
+    introducing = true;
+    void introduce({ name: 'improver', dialog: { kind: 'intro.improver' }, prepare: () => ownExample.load() });
+  });
 
   const route = $derived(router.route);
 
@@ -174,6 +184,8 @@
     <PushDialog dialog={ui.dialog} />
   {:else if ui.dialog?.kind === 'schedule'}
     <ScheduleDialog hostId={ui.dialog.hostId} projectId={ui.dialog.projectId} scheduleId={ui.dialog.scheduleId} />
+  {:else if ui.dialog?.kind === 'intro.improver'}
+    <ImproverIntro />
   {:else if ui.dialog?.kind === 'improver' || (ui.dialog?.kind === 'coordinator' && fleet.improvers[ui.dialog.hostId]?.home?.projectId === ui.dialog.projectId)}
     <ImproverDialog />
   {:else if ui.dialog?.kind === 'coordinator'}

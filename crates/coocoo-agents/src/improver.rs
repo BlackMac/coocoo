@@ -674,6 +674,11 @@ impl Agents {
         Some(Spending { agent_ids, round, moved_at, orders })
     }
 
+    /// It is or was on, here or on a host this one followed it on.
+    pub(crate) fn improver_ever_on(&self) -> bool {
+        self.improver.lock().role().is_some() || self.improver_store.lock().home.is_some() || self.improver_copy_from().is_some()
+    }
+
     // ─── on and off ───────────────────────────────────────────────────────────────────────
 
     pub fn improver_state(&self) -> ImproverState {

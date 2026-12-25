@@ -393,6 +393,10 @@ hosts, notes where things snag (say, a tool that fails in every tenth call), get
 measures again, and says whether it helped. Switch it on under *Hosts & Settings → Improver → Config*.
 Until you do, there is no agent, nothing runs, and nothing about it stands in any agent's prompt.
 
+- **The introduction** comes once, not per device or host, at a quiet moment on the Overview: what the
+  Improver is for, an example counted from your own numbers (no model, no cost), and switching it on. A
+  new installation shows it after a week with five days of work. You find it again under *Hosts &
+  Settings → Improver → What is this?* and with ⌘K.
 - **Switching on** makes a project *Improver* with its own agent. You pick
   the model and thinking level, the times of its rounds (08:00 and 18:00), and how independent it is. A
   round is skipped when nothing happened since the last one.

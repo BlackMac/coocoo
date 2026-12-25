@@ -61,6 +61,8 @@ export type Dialog =
   | { kind: 'coordinator'; hostId: string; projectId: string }
   /** The Improver: on, off and its settings. */
   | { kind: 'improver' }
+  /** The introduction of a feature, by its name (the usage log says so too). */
+  | { kind: 'intro.improver' }
   /** Create (without `name`) or replace a project's secret. */
   | { kind: 'secret'; hostId: string; projectId: string; name?: string };
 

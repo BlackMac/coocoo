@@ -844,6 +844,7 @@ text, post?, takenAt? (it reached the Improver), answer?, doneAt? }`.
 | `improver.release` | user | – | as `fleet.release` |
 | `improver.join` / `improver.leave` | linked daemon | `{ role }` / – | as `fleet.join`/`fleet.leave` |
 | `improver.costs` | all | `{ today? (the caller's last midnight, Unix ms; default UTC) }` | `{ at?, refreshing?, today?, all30?, round?, lastRound?: Cost, days30: Cost, orders: Cost, missing?: string[] }`, `Cost` = `{ own, agents, agentCount }` in API-equivalent dollars from the statistics of every host. Answers at once with what is known (`at` absent: nothing yet) and adds up anew behind it when that is older than 10 minutes (`refreshing`: ask again). `today`, `all30`: all agents of all hosts, absent when unknown. `days30`, `lastRound`: the Improver and the agents it started, and theirs. `orders`: an estimate of what others spent on its orders in 30 days: all that the coordinators (`own`) used from getting one until their final report, other work included, and the agents they started in that time. `missing` names hosts whose numbers are missing or may be out of date |
+| `improver.example` | all | – | `{ example?: ({ kind: "tool", tool, before?: Rate, now: Rate } \| { kind: "waits", answered, long, median, longest (ms) }) & { hosts: name[], days: 30 }, pending? }`, `Rate` = `{ errors, calls }` — for its introduction, from the statistics of all hosts, without a model. Answers at once; the first call has it counted (`pending`: ask again). See “Its introduction” |
 | `improver.findings` / `improver.posts` / `improver.orders` | user, Improver | `{ state? (findings only), offset?, limit? (20, ≤ 200) }` | `{ findings \| posts \| orders, more }`, latest first |
 | `improver.feed` | user | `{ limit? (20, ≤ 1000), until? (back to this post at least) }` | `{ posts (latest first), older: n, new: postId[], since?, earlier: { id, at, title }[] (what `posts` go on with, if not among them), orders (≤ 20, open ones first), moreOrders: n, copy?: { hostId, hostName, at } }` — from a host that only has a copy, that copy; see “The feed” |
 | `improver.seen` | user | `{ ids }` | `{}` — the user has these posts on the screen; `conflict` on a host that only has a copy and during a move |
@@ -891,6 +892,11 @@ text, post?, takenAt? (it reached the Improver), answer?, doneAt? }`.
   `coocoo_spawn`. Its own instructions replace a coordinator's. Coordinators get one more paragraph only
   while their host follows an Improver in `arrange`; one that started before that and is idle starts
   anew when an order comes.
+- **Its introduction.** The first of these that holds for the last 30 days: with one model, `edit`,
+  `write`, `read` or `grep` failed at least twice or at most half as often since some version of omp, by
+  5 percentage points or more, with 200 calls on each side (of several the statistically surest); one of
+  them failed in 5 % or more of at least 200 calls; of at least 20 answered questions 3 waited more than
+  15 minutes. Else there is none, and the UI shows a sample that says so. When it is shown: see `intro`.
 - **Its host.** A host can have it when it is online, knows `improver.candidate`, is linked back, and
   offers the model. `"auto"` (no model involved, once an hour and whenever it is set) compares the
   records of `stats.history`. An hour's pressure is the larger of load ÷ cores and 3 GB ÷ free memory;
@@ -918,6 +924,24 @@ text, post?, takenAt? (it reached the Improver), answer?, doneAt? }`.
 - **Rounds** start with `[Coocoo daily round]` like a coordinator's, with its own text. One is skipped
   when no check is due, no order open, no reaction new and no other agent was active on a reachable
   host since the last.
+
+### intro — `coocoo-core`, `coocoo-agents` (introductions of features)
+A feature is introduced to the user once, over all their devices and hosts, under a `name` (1–40 of
+`a-z`, `0-9`, `-`; so far `improver`). Each host keeps the names in `<data_dir>/introductions.json`
+(name → Unix ms) and exchanges them with each linked one whenever it learns a new one or their link comes
+up; names it does not know itself it keeps too. Only two hosts that have not seen each other since can
+both show one. `improver` also counts as shown where the Improver is or was on, or was followed.
+
+| Method | Who | Params | Result |
+|---|---|---|---|
+| `intro.due` | all | `{ name }` | `{ due, wait? }` — `due`: neither this host nor a linked one that answers within 5 s has it as shown, and on one of them the first agent is at least 7 days old and work was done on 5 days or more. `wait`: ask again soon, a linked host is offline and the daemon started less than 20 s ago |
+| `intro.show` | user | `{ name }` | `{ first }` — the client shows it now unless `first` is `false`; from then on it counts as shown, however it is closed |
+| `intro.part` | linked daemon | `{ name }` | `{ seen, settled, waits: ms[] }` — one host's part of `intro.due` and `improver.example` |
+| `intro.tell` | linked daemon | `{ seen: name[] }` | the same, of the asked host |
+
+The web UI asks once it knows its hosts, and shows one only on the Overview, with no dialog, menu or text
+begun, and after 10 seconds without input. Its dialog has the kind `intro.<name>`, so the usage log has
+`ui.dialog.open`, `submit` (accepted) and `cancel` (dismissed) for it.
 
 ### secrets — `coocoo-agents` (secrets for agents, per project)
 Stored on the project's host in `<data_dir>/secrets/<projectId>.json` (directory 0700, file 0600,

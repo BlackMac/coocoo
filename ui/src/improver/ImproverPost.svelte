@@ -18,17 +18,20 @@
     onearlier,
     onreact,
     onorder,
+    demo,
   }: {
     post: ImproverPost;
-    isNew: boolean;
+    isNew?: boolean;
     /** The post it goes on with. */
     earlier?: { id: string; title: string };
     /** Why the reaction was not kept. */
     problem?: string;
-    onearlier: (id: string) => void;
+    onearlier?: (id: string) => void;
     /** Absent: it cannot be changed now. */
     onreact?: (reaction: 'more' | 'less') => void;
-    onorder: () => void;
+    onorder?: () => void;
+    /** Shown in the introduction: not a post of the feed, so nothing can be done with it. */
+    demo?: { label?: string; where: string };
   } = $props();
 
   const time = $derived(new Date(post.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }));
@@ -51,14 +54,15 @@
 <article class={post.kind} id="post-{post.id}">
   <p class="meta">
     {#if isNew}<span class="new">New</span>{/if}
+    {#if demo?.label}<span class="sample">{demo.label}</span>{/if}
     <span class="kind">{KINDS[post.kind]}</span>
-    <time datetime={new Date(post.at).toISOString()}>{time}</time>
-    {#if where}<span class="where">{where}</span>{/if}
+    {#if !demo}<time datetime={new Date(post.at).toISOString()}>{time}</time>{/if}
+    {#if demo?.where ?? where}<span class="where">{demo?.where ?? where}</span>{/if}
   </p>
   <h3 tabindex="-1">{post.title}</h3>
   {#if post.follows}
     {#if earlier}
-      <button class="earlier" type="button" onclick={() => onearlier(earlier.id)}>Goes on with “{earlier.title}”</button>
+      <button class="earlier" type="button" onclick={() => onearlier?.(earlier.id)}>Goes on with “{earlier.title}”</button>
     {:else}
       <p class="earlier gone">Goes on with an earlier post that is no longer here</p>
     {/if}
@@ -77,11 +81,13 @@
       <div class="md">{@html renderMarkdown(post.details)}</div>
     </details>
   {/if}
-  <div class="acts">
-    <button class="btn sm" type="button" aria-pressed={post.reaction === 'more'} disabled={!onreact} onclick={() => onreact?.('more')}><ThumbsUp size={13} /> More of this</button>
-    <button class="btn sm" type="button" aria-pressed={post.reaction === 'less'} disabled={!onreact} onclick={() => onreact?.('less')}><ThumbsDown size={13} /> Less of this</button>
-    <button class="btn ghost sm" type="button" onclick={onorder}>Give an order about this</button>
-  </div>
+  {#if !demo}
+    <div class="acts">
+      <button class="btn sm" type="button" aria-pressed={post.reaction === 'more'} disabled={!onreact} onclick={() => onreact?.('more')}><ThumbsUp size={13} /> More of this</button>
+      <button class="btn sm" type="button" aria-pressed={post.reaction === 'less'} disabled={!onreact} onclick={() => onreact?.('less')}><ThumbsDown size={13} /> Less of this</button>
+      <button class="btn ghost sm" type="button" onclick={onorder}>Give an order about this</button>
+    </div>
+  {/if}
   {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
 </article>
 
@@ -143,6 +149,13 @@
     background: var(--accent);
     color: var(--accent-fg);
     font-size: var(--fs-xs);
+    font-weight: 600;
+  }
+  .sample {
+    padding: 0 7px;
+    border-radius: 99px;
+    background: var(--amber-soft);
+    color: var(--text);
     font-weight: 600;
   }
   h3 {

@@ -25,6 +25,7 @@ mod fresh;
 mod handoff;
 mod image;
 mod improver;
+pub mod intros;
 mod long_message;
 mod mailbox;
 mod mapper;
@@ -159,6 +160,7 @@ pub struct Agents {
     improver_store: parking_lot::Mutex<improver::Store>,
     /// Where it can go, and what is known about that ([`improver`]).
     improver_moving: improver::Moving,
+    intros: intros::Intros,
     /// Serializes `fleet.set` and `improver.set`.
     fleet_setup: tokio::sync::Mutex<()>,
     /// What waits here for agents of linked hosts ([`mailbox`]), persisted in `mail_file`.
@@ -239,6 +241,7 @@ impl Agents {
             improver_file,
             improver_store: parking_lot::Mutex::new(improver::Store::load(&paths.data_dir)),
             improver_moving: improver::Moving::load(&paths.data_dir),
+            intros: intros::Intros::load(&paths.data_dir),
             fleet_setup: tokio::sync::Mutex::new(()),
             mail: parking_lot::Mutex::new(mailbox::load(&mail_file)),
             mail_file,
