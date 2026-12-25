@@ -59,6 +59,8 @@ export type Dialog =
   | { kind: 'schedule'; hostId: string; projectId: string; scheduleId?: string }
   /** Set up or change a project's coordinator. */
   | { kind: 'coordinator'; hostId: string; projectId: string }
+  /** The Improver: on, off and its settings. */
+  | { kind: 'improver' }
   /** Create (without `name`) or replace a project's secret. */
   | { kind: 'secret'; hostId: string; projectId: string; name?: string };
 

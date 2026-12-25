@@ -16,6 +16,7 @@
   import PushDialog from './components/PushDialog.svelte';
   import ScheduleDialog from './components/ScheduleDialog.svelte';
   import CoordinatorDialog from './components/CoordinatorDialog.svelte';
+  import ImproverDialog from './components/ImproverDialog.svelte';
   import SecretDialog from './components/SecretDialog.svelte';
   import Overview from './views/Overview.svelte';
   import ProjectView from './views/ProjectView.svelte';
@@ -167,6 +168,8 @@
     <PushDialog dialog={ui.dialog} />
   {:else if ui.dialog?.kind === 'schedule'}
     <ScheduleDialog hostId={ui.dialog.hostId} projectId={ui.dialog.projectId} scheduleId={ui.dialog.scheduleId} />
+  {:else if ui.dialog?.kind === 'improver' || (ui.dialog?.kind === 'coordinator' && fleet.improvers[ui.dialog.hostId]?.home?.projectId === ui.dialog.projectId)}
+    <ImproverDialog />
   {:else if ui.dialog?.kind === 'coordinator'}
     <CoordinatorDialog hostId={ui.dialog.hostId} projectId={ui.dialog.projectId} />
   {:else if ui.dialog?.kind === 'secret'}

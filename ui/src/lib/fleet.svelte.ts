@@ -12,6 +12,7 @@ import type {
   CoordinatorRules,
   FleetRole,
   FleetState,
+  ImproverState,
   HostInfo,
   HostStats,
   ImageInput,
@@ -213,14 +214,10 @@ export class Fleet {
   /** `fleet.get` per host (missing: its daemon is too old), kept current by `fleet.updated`. */
   fleets = $state<Record<string, FleetState>>({});
   /** The Fleet Coordinators the hosts name: one, or two that met when hosts were linked. */
-  fleetRoles = $derived.by<FleetRole[]>(() => {
-    const roles = new Map<string, FleetRole>();
-    for (const [host, s] of Object.entries(this.fleets)) {
-      // Its own host knows best.
-      if (s.role && (s.role.hostId === host || !roles.has(key(s.role.hostId, s.role.agentId)))) roles.set(key(s.role.hostId, s.role.agentId), s.role);
-    }
-    return [...roles.values()];
-  });
+  fleetRoles = $derived(namedRoles(this.fleets));
+  /** The same for the Improver: `improver.get` per host, kept current by `improver.updated`. */
+  improvers = $state<Record<string, ImproverState>>({});
+  improverRoles = $derived(namedRoles(this.improvers));
   /** Counts changes of each host's Forum (`forum.*` events): views showing it load again. */
   forumChanges = $state<Record<string, number>>({});
   /** Secrets (names and files, never values) per `host:projectId`, kept current by `project.secrets`. */
@@ -695,6 +692,25 @@ export class Fleet {
     }
   }
 
+  /** Where the Improver runs, ran last, or would run: the daemon this client talks to. */
+  get improverHost(): string {
+    const ran = Object.keys(this.improvers).find((host) => this.improvers[host].home);
+    return this.improverRoles[0]?.hostId ?? ran ?? this.homeId;
+  }
+
+  /** Switches the Improver on or off, or changes its settings. */
+  async setImprover(host: string, params: ParamsOf<'improver.set'>): Promise<void> {
+    this.improvers[host] = await this.call('improver.set', params, host, 120_000);
+  }
+
+  /** Switches an Improver off; one out of reach is released by the hosts that follow it. */
+  async endImprover(role: FleetRole): Promise<void> {
+    if (this.hosts[role.hostId]?.online) return this.setImprover(role.hostId, { enabled: false });
+    for (const [host, s] of Object.entries(this.improvers)) {
+      if (s.role?.agentId === role.agentId && this.hosts[host]?.online) this.improvers[host] = await this.call('improver.release', undefined, host);
+    }
+  }
+
   #putCoordinator(host: string, c: Coordinator): Coordinator {
     this.coordinators[key(host, c.projectId)] = c;
     this.#coordinatorHosts[host] = true;
@@ -826,7 +842,7 @@ export class Fleet {
 
   async #loadHost(host: string) {
     if (this.models[host]) this.refreshModels(host).catch(() => {});
-    const [projects, agents, profiles, terminals, coordinators, fleetState] = await Promise.all([
+    const [projects, agents, profiles, terminals, coordinators, fleetState, improver] = await Promise.all([
       this.call('projects.list', undefined, host).catch(() => null),
       this.call('agents.list', undefined, host).catch(() => null),
       this.call('browser.profiles', undefined, host).catch(() => null),
@@ -834,9 +850,12 @@ export class Fleet {
       // Daemons before coordinators answer with an error: their projects show none.
       this.call('coordinators.list', {}, host).catch(() => null),
       this.call('fleet.get', undefined, host).catch(() => null),
+      this.call('improver.get', undefined, host).catch(() => null),
     ]);
     if (fleetState) this.fleets[host] = fleetState;
     else delete this.fleets[host];
+    if (improver) this.improvers[host] = improver;
+    else delete this.improvers[host];
     this.#coordinatorHosts[host] = !!coordinators;
     this.#replace(this.coordinators, host, coordinators ?? [], (c) => c.projectId);
     if (projects) this.#replace(this.projects, host, projects, (p) => p.id);
@@ -871,7 +890,7 @@ export class Fleet {
 
   /** Drops data of hosts that are gone from the fleet. */
   #pruneHosts() {
-    for (const host of Object.keys(this.fleets)) if (!this.hosts[host]) delete this.fleets[host];
+    for (const known of [this.fleets, this.improvers]) for (const host of Object.keys(known)) if (!this.hosts[host]) delete known[host];
     for (const store of [this.projects, this.agents, this.profiles, this.requests, this.details, this.terminals, this.outbox, this.coordinators] as Record<string, unknown>[]) {
       for (const k of Object.keys(store)) if (!this.hosts[splitKey(k)[0]]) delete store[k];
     }
@@ -998,6 +1017,9 @@ export class Fleet {
     c.on('fleet.updated', (s, host) => {
       this.fleets[host] = s;
     });
+    c.on('improver.updated', (s, host) => {
+      this.improvers[host] = s;
+    });
     for (const event of ['forum.thread', 'forum.removed', 'forum.settings'] as const) {
       c.on(event, (_, host) => {
         this.forumChanges[host] = (this.forumChanges[host] ?? 0) + 1;
@@ -1022,6 +1044,16 @@ export class Fleet {
 export function splitKey(k: string): [string, string] {
   const i = k.indexOf(':');
   return [k.slice(0, i), k.slice(i + 1)];
+}
+
+/** Whom the hosts name in a role that one agent has at most: each once. */
+function namedRoles(states: Record<string, { role?: FleetRole }>): FleetRole[] {
+  const roles = new Map<string, FleetRole>();
+  for (const [host, { role }] of Object.entries(states)) {
+    // Its own host knows best.
+    if (role && (role.hostId === host || !roles.has(key(role.hostId, role.agentId)))) roles.set(key(role.hostId, role.agentId), role);
+  }
+  return [...roles.values()];
 }
 
 /** `agents` with coordinators moved to the front, the order otherwise kept. */

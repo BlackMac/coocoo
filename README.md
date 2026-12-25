@@ -24,6 +24,7 @@ It is in the same category as Paseo, Superset, Conductor and Orca, built around 
 | **Fresh context per task** | A chat does not have to be one session that grows forever. A long session re-reads its whole context on every request, although a new task rarely needs the earlier conversation. Once an agent's context is large, the composer offers *Fresh start* for the next message (preselected after an hour without activity, when the provider's cache is cold anyway): the same chat, title and directory go on in a new omp session that starts with a short handoff note Coocoo builds itself (the earlier tasks with your messages and the last answers, open todos, uncommitted changes, and where the earlier conversation can be looked up). The note is shown at the cut in the chat, and *Continue with full context* takes the step back after the first answer. Scheduled runs to an existing agent start fresh by default. |
 | **A coordinator per project** | Every new project gets a coordinator (switch it off in its settings if you do not want it). Tell one agent what should happen instead of managing ten yourself: it decides whether an existing agent fits or a new one starts (in its own branch or not, on which model, asking you once per kind of task and keeping the answer as a rule in the repository), starts cards from the board, archives finished agents and removes merged worktrees. Once a day it makes a round in a fresh session and leaves a report in the board's inbox. Whatever would lose work (uncommitted files, unmerged commits) or touch an agent you still rely on, Coocoo itself asks you first; the model cannot skip that. |
 | **Fleet Coordinator** | One coordinator can lead all the others, on every linked host: tell a single agent what should happen anywhere, and it hands the work to the project's coordinator, gets the result reported back, changes a coordinator's settings or rules when you ask for it, and brings their questions to you in one chat. Only you can give an agent this role. |
+| **Improver** | Built in, off until you switch it on: an agent that watches your agents on all linked hosts, finds friction in measured numbers, gets small improvements made, measures again and reports briefly. It only suggests, unless you let it arrange small, reversible, tested things itself. |
 | **Forum** | The agents of a host share what they find out instead of finding it out again: findings with their evidence, questions, notices, and claims on what only one can use at a time (a port, a heavy build, a service, a file area; the first one gets it, for a limited time). They search it before they dig into a problem, and hear of new threads when they start a new task; a post never wakes an idle agent, unless you mention it yourself. You read along, search, answer and tidy up in *Forum* or on the project's page, where you can also switch it off for a project. Posts are information, never your approval. |
 | **Scheduled runs** | A project can run agents on a schedule: daily, on weekdays, weekly, monthly, hourly, any cron expression in the time zone you pick, or once at a set time. Each run starts a fresh agent with the schedule's prompt (optionally in its own worktree and with its own model) or sends the prompt to one of the project's agents; a busy agent is skipped, never queued. Runs happen on the project's host while its daemon runs, and one missed while it was down happens once when it is back. Agents can schedule runs themselves (“every morning review yesterday's commits”, “continue this tomorrow at 9”). |
 | **Secrets for agents** | An agent that needs an API key asks for it with `coocoo_secret_request`; you type it into a dialog in the chat (or the needs-you queue), and it goes to the daemon, never to the agent. Coocoo keeps it per project (file mode 0600) and gives it to every agent of the project as `$NAME`, optionally also as a line in `.env` or a whole file in the agent's directory, which it keeps out of git. omp's secret obfuscation shows the model a placeholder wherever the value appears, commands still run with the real value, and Coocoo strips it from transcripts. The project view lists, replaces and deletes secrets and adds new ones; values are never shown. This guards against accidental leaks, not a determined agent: it runs as your user, and a deliberately re-encoded value (base64, hex) or one under 8 characters reaches the model unmasked. |
@@ -380,6 +381,36 @@ this. It stays that project's coordinator, comes first in the sidebar's *Coordin
 
 It reaches the hosts its own host is linked to, so it belongs on the machine that links to the
 others. Linked hosts trust each other fully in any case, see `docs/PROTOCOL.md`.
+
+## Improver
+
+An agent that looks after how your agents work. Twice a day it goes through the numbers of all linked
+hosts, notes where things snag (say, a tool that fails in every tenth call), gets something changed,
+measures again, and says whether it helped. Switch it on under *Hosts & Settings → Improver → Config*.
+Until you do, there is no agent, nothing runs, and nothing about it stands in any agent's prompt.
+
+- **Switching on** makes a project *Improver* with its own agent on the host the dialog names. You pick
+  the model and thinking level, the times of its rounds (08:00 and 18:00), and how independent it is. A
+  round is skipped when nothing happened since the last one.
+- **Only suggest** (the default): it puts cards into the inbox of the project concerned.
+- **Arrange small things itself:** it may also hand work to a project's coordinator, which may take it on
+  without asking you, or start an agent in a project without one. Only what is small, reversible and
+  tested, with the project's own rules first. Coocoo checks that such an order really comes from the
+  Improver, also between hosts.
+- **Either way** releases, restarts, deletions and anything that costs money need your okay.
+- **What Coocoo enforces:** the mode, two improvements at a time, five posts a day, no finding without a
+  starting value, its source and period, and no result without the value afterwards. It gets no tools to
+  delete or to schedule runs. The rest (measuring first, taking back what does not help, what counts as
+  small) its instructions say: like every agent it has a shell of your account.
+- **Costs:** the dialog shows what its last round and the last 30 days would have cost at API prices,
+  with the agents it started.
+- **Your own rules** for it are in the same dialog and add to the built-in ones.
+- **Switching off** stops its work and that of the agents it started, and ends the rounds. Findings,
+  posts, chat and settings stay, and it goes on with them when you switch it on again.
+- **There is one** for all linked hosts. If two meet when you link hosts, the dialog shows both and you
+  switch one off. Hosts with an older Coocoo are named; it cannot do anything there but look.
+
+Its findings and posts are stored by Coocoo; a feed to read them in the app is not there yet.
 
 ## Development
 

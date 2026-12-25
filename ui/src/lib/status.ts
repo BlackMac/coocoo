@@ -18,9 +18,9 @@ export function agentState(a: AgentSummary): AgentState {
  * What an agent is called, and its role when the name does not say it: a coordinator without a
  * name of its own is called by its role alone.
  */
-export function namedRole(a: Pick<AgentSummary, 'title' | 'role' | 'fleet'>): { name: string; role?: string } {
+export function namedRole(a: Pick<AgentSummary, 'title' | 'role' | 'fleet' | 'improver'>): { name: string; role?: string } {
   if (a.role !== 'coordinator') return { name: a.title };
-  const role = a.fleet ? 'Fleet Coordinator' : 'Coordinator';
+  const role = a.fleet ? 'Fleet Coordinator' : a.improver ? 'Improver' : 'Coordinator';
   const title = a.title.trim().toLowerCase();
   return title === 'coordinator' || title === role.toLowerCase() ? { name: role } : { name: a.title, role };
 }

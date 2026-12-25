@@ -6,13 +6,16 @@
   import { clientId } from '../lib/track';
   import type { HostInfo, InsightsSettings, NetworkInfo, PushDeviceInfo } from '../lib/protocol';
   import { ui, type ThemePref } from '../lib/ui.svelte';
-  import { Copy, Laptop, Monitor, Moon, Plus, Server, Sun, Trash2, Cloud, Bell, Check, CircleAlert, Download, RefreshCw, RotateCcw } from '../lib/icons';
+  import { Copy, Laptop, Monitor, Moon, Plus, Server, Sun, Trash2, Cloud, Bell, Check, CircleAlert, Download, RefreshCw, RotateCcw, Settings } from '../lib/icons';
   import { desktopUpdate } from '../lib/desktop-update.svelte';
   import { EDITORS, defaultSshTarget, editor, isThisComputer, setEditorApp, setSshTarget } from '../lib/editor.svelte';
   import HostDot from '../components/HostDot.svelte';
+  import { href } from '../lib/router.svelte';
   import InlineEdit from '../components/InlineEdit.svelte';
 
   $effect(() => fleet.watchStats());
+
+  const improver = $derived(fleet.improverRoles[0]);
 
   let reveal = $state(false);
   let notify = $state(notificationsEnabled());
@@ -306,6 +309,21 @@
             Tailscale. On macOS, the firewall may ask once whether Coocoo may accept incoming connections.
           </p>
         {/if}
+      </div>
+    </section>
+
+    <section>
+      <h2 class="section-title">Improver</h2>
+      <div class="card pad row">
+        <span class="muted">
+          {#if improver}
+            On, on {fleet.host(improver.hostId)?.name ?? improver.hostName}: {improver.mode === 'arrange' ? 'arranges small things itself' : 'only suggests'}.
+            <a href={href({ name: 'agent', host: improver.hostId, id: improver.agentId })}>Open its chat</a>
+          {:else}
+            Off. It watches your agents on all linked hosts, measures where things snag, gets small improvements made and reports briefly.
+          {/if}
+        </span>
+        <button class="btn sm" onclick={() => (ui.dialog = { kind: 'improver' })}><Settings size={13} /> Config</button>
       </div>
     </section>
 

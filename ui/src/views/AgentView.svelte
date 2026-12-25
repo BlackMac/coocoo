@@ -89,8 +89,8 @@
   /** Coocoo agents this one started or handed work to that are working right now: they count in the Subagents badge. */
   const childrenWorking = $derived(a ? fleet.delegatesOf(host, id).filter((c) => c.status === 'running' || c.status === 'starting').length : 0);
   /** The role beside the title. The title stays as it is (a click edits it), so a Fleet
-   *  Coordinator without a name of its own is "Coordinator" and "Fleet". */
-  const role = $derived(a ? (namedRole(a).role ?? (a.fleet ? 'Fleet' : undefined)) : undefined);
+   *  Coordinator without a name of its own is "Coordinator" and "Fleet"; so with the Improver. */
+  const role = $derived(a ? (namedRole(a).role ?? (a.fleet ? 'Fleet' : a.improver ? 'Improver' : undefined)) : undefined);
   /** Agents working for this one (it is owed their reports); the Subagents tab lists them. */
   const delegated = $derived(a ? fleet.delegation(a) : undefined);
   /** The board belongs to the project: agents without one have none. */
@@ -170,7 +170,9 @@
               ? 'There are two Fleet Coordinators: switch one off'
               : a.fleet
                 ? 'Fleet Coordinator: leads the coordinators of all projects on this and the linked hosts · settings'
-                : `Coordinator of ${project?.name ?? 'its project'} · settings`}
+                : a.improver
+                  ? 'Improver: measures how the agents on this and the linked hosts work and gets small things improved · settings'
+                  : `Coordinator of ${project?.name ?? 'its project'} · settings`}
             onclick={() => (ui.dialog = { kind: 'coordinator', hostId: host, projectId: a.projectId! })}>{role}</button
           >
         {/if}

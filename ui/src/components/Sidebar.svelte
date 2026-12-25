@@ -149,7 +149,7 @@
 {#snippet coordinatorRow(a: AgentSummary, p: Project, name: string, host: string)}
   {@const own = namedRole(a).role ? a.title : undefined}
   <div class="row agent coordinator" class:active={activeAgent === key(a.hostId, a.id)} style:--depth={0}>
-    <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={`${own ? `${own} · ` : ''}${a.fleet ? `Fleet Coordinator · ${name}` : `Coordinator of ${name}`} · ${host}`}>
+    <a class="alink" href={href({ name: 'agent', host: a.hostId, id: a.id })} title={`${own ? `${own} · ` : ''}${a.fleet ? `Fleet Coordinator · ${name}` : a.improver ? 'Improver' : `Coordinator of ${name}`} · ${host}`}>
       <span class="cicon">{@render projectIcon(p)}</span>
       <span class="cname ellipsis" class:unread={a.unread}>{name}</span>
       {#if a.fleet}

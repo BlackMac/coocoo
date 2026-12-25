@@ -356,6 +356,8 @@ export interface AgentSummary {
   role?: AgentRole;
   /** It is the Fleet Coordinator (`FleetRole`). */
   fleet?: boolean;
+  /** It is the Improver (`ImproverState`). */
+  improver?: boolean;
   /** Agents (also of linked hosts) it handed work to (`coocoo_spawn`/`coocoo_send`) and is still owed a report by, in hand-out order. */
   awaiting?: string[];
   /** What it waits for right now in a `wait` or `coocoo_wait` call; its status stays `running`. */
@@ -708,6 +710,8 @@ export interface Coordinator {
   enabled: boolean;
   /** Local time of the daily round, "HH:MM". */
   time: string;
+  /** Further rounds of a day (only the Improver has any). */
+  moreTimes?: string[];
   /** IANA zone `time` is read in. */
   timezone: string;
   /** It starts no further agent while this many agents of the project are at work. */
@@ -720,7 +724,8 @@ export interface Coordinator {
   updatedAt: number;
 }
 
-/** The Fleet Coordinator as a host knows it (`fleet.*`); every host follows one at most. */
+/** The Fleet Coordinator as a host knows it (`fleet.*`); every host follows one at most. The
+ *  Improver's record has the same form (`improver.*`). */
 export interface FleetRole {
   hostId: string;
   hostName: string;
@@ -729,6 +734,8 @@ export interface FleetRole {
   agentId: string;
   /** When the user granted the role (Unix ms). */
   since: number;
+  /** The Improver's: what the user allows it. */
+  mode?: ImproverMode;
 }
 
 /** A linked host as the Fleet Coordinator's daemon sees it. */
@@ -746,6 +753,39 @@ export interface FleetState {
   role?: FleetRole;
   /** The linked hosts, on the Fleet Coordinator's own host. */
   hosts?: FleetHost[];
+}
+
+/** `suggest`: only cards in the inbox; `arrange`: it may also hand out small, reversible, tested work. */
+export type ImproverMode = 'suggest' | 'arrange';
+
+/** The Improver as a host knows it (`improver.*`): off without `role`. */
+export interface ImproverState {
+  role?: FleetRole;
+  /** The linked hosts, on its own host. */
+  hosts?: FleetHost[];
+  /** On the host it runs on or ran on; its rounds, model and rules are its coordinator's. */
+  home?: { projectId: string; mode: ImproverMode; agentIds: string[]; round?: ImproverRound };
+}
+
+export interface ImproverRound {
+  at: number;
+  /** Absent while it runs. */
+  endedAt?: number;
+}
+
+/** API-equivalent dollars of the Improver and of the agents it started. */
+export interface ImproverCost {
+  own: number;
+  agents: number;
+  agentCount: number;
+}
+
+export interface ImproverCosts {
+  round?: ImproverRound;
+  lastRound?: ImproverCost;
+  days30: ImproverCost;
+  /** Hosts whose part is missing or may be out of date, with the reason. */
+  missing?: string[];
 }
 
 export type ForumKind = 'finding' | 'question' | 'claim' | 'notice';
@@ -1708,6 +1748,13 @@ export interface Methods {
   'fleet.set': [{ projectId: string; enabled: boolean }, FleetState];
   /** This host stops following a Fleet Coordinator of another host (one that is gone). */
   'fleet.release': [Empty | undefined, FleetState];
+  /** The Improver this host follows, and its settings on its own host. */
+  'improver.get': [Empty | undefined, ImproverState];
+  /** The user switches the Improver on or off or changes it; what is left out stays.
+   *  `conflict` while another host has one. */
+  'improver.set': [{ enabled?: boolean; mode?: ImproverMode; times?: string[]; timezone?: string; model?: string; thinking?: string }, ImproverState];
+  'improver.release': [Empty | undefined, ImproverState];
+  'improver.costs': [Empty | undefined, ImproverCosts];
   /** Threads, latest first (with `query`: best match first). `scope`: `all` (default for the user),
    *  `host` or a project id, whose host-wide threads `hostWide: false` leaves out. `state` is
    *  `open` by default, with a `query` `all`. `partial`: no thread has every word. */
@@ -1782,6 +1829,7 @@ export interface Events {
   'project.schedules': { projectId: string; schedules: Schedule[] };
   'project.coordinator': Coordinator;
   'fleet.updated': FleetState;
+  'improver.updated': ImproverState;
   /** Without its replies. */
   'forum.thread': ForumThread;
   'forum.removed': { id: string };
