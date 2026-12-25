@@ -1,10 +1,11 @@
-// Hash routing: `#/`, `#/stats`, `#/workflows`, `#/p/<host>/<project>`, `#/a/<host>/<agent>[?at=<ms>]`,
+// Hash routing: `#/`, `#/stats`, `#/workflows`, `#/swarm`, `#/p/<host>/<project>`, `#/a/<host>/<agent>[?at=<ms>]`,
 // `#/forum[/<host>[/<thread>]]`, `#/settings`, `#/vibe`.
 
 export type Route =
   | { name: 'overview' }
   | { name: 'stats' }
   | { name: 'workflows' }
+  | { name: 'swarm' }
   | { name: 'project'; host: string; id: string }
   /** `at`: scroll the transcript to this moment (Unix ms), e.g. from a workflow example. */
   | { name: 'agent'; host: string; id: string; at?: number }
@@ -25,6 +26,7 @@ function parse(hash: string): Route {
   if (parts[0] === 'settings') return { name: 'settings' };
   if (parts[0] === 'stats') return { name: 'stats' };
   if (parts[0] === 'workflows') return { name: 'workflows' };
+  if (parts[0] === 'swarm') return { name: 'swarm' };
   if (parts[0] === 'vibe') return { name: 'vibe' };
   return { name: 'overview' };
 }
@@ -37,6 +39,8 @@ export function href(route: Route): string {
       return '#/stats';
     case 'workflows':
       return '#/workflows';
+    case 'swarm':
+      return '#/swarm';
     case 'settings':
       return '#/settings';
     case 'forum':

@@ -6,7 +6,7 @@
   import { agentState, namedRole, STATE_RANK, type AgentState } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import type { AgentSummary, Project } from '../lib/protocol';
-  import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, MessagesSquare, Moon, Plus, Search, Server, Sun, Bot } from '../lib/icons';
+  import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, MessagesSquare, Moon, Plus, Search, Server, Sun, Bot, Waypoints } from '../lib/icons';
   import { agentMenu, projectMenu, renameAgent, renameProject } from '../lib/menus';
   import StatusDot from './StatusDot.svelte';
   import HostDot from './HostDot.svelte';
@@ -236,6 +236,10 @@
       <LayoutDashboard size={15} />
       <span>Overview</span>
       {#if fleet.needsCount}<span class="badge">{fleet.needsCount}</span>{/if}
+    </a>
+    <a class="row" class:active={route.name === 'swarm'} href="#/swarm">
+      <Waypoints size={15} />
+      <span>Swarm</span>
     </a>
     <a class="row" class:active={route.name === 'forum'} href="#/forum">
       <MessagesSquare size={15} />

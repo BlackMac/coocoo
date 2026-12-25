@@ -87,6 +87,7 @@ export { default as SquareKanban } from '@lucide/svelte/icons/square-kanban';
 export { default as Rss } from '@lucide/svelte/icons/rss';
 export { default as Play } from '@lucide/svelte/icons/play';
 export { default as GripVertical } from '@lucide/svelte/icons/grip-vertical';
+export { default as Waypoints } from '@lucide/svelte/icons/waypoints';
 export { default as Webhook } from '@lucide/svelte/icons/webhook';
 export { default as FileCode } from '@lucide/svelte/icons/file-code';
 export { default as Eye } from '@lucide/svelte/icons/eye';

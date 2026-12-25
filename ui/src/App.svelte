@@ -28,6 +28,7 @@
   // Heavy and rarely opened: loaded on first visit.
   const StatsView = () => import('./views/StatsView.svelte');
   const WorkflowsView = () => import('./views/WorkflowsView.svelte');
+  const SwarmView = () => import('./views/SwarmView.svelte');
   const VibeView = () => import('./views/VibeView.svelte');
 
   const endpoint = resolveEndpoint();
@@ -141,6 +142,8 @@
           {#await StatsView() then m}<m.default />{/await}
         {:else if route.name === 'workflows'}
           {#await WorkflowsView() then m}<m.default />{/await}
+        {:else if route.name === 'swarm'}
+          {#await SwarmView() then m}<m.default />{/await}
         {:else if route.name === 'project'}
           {#key `${route.host}:${route.id}`}<ProjectView host={route.host} id={route.id} />{/key}
         {:else if route.name === 'agent'}
