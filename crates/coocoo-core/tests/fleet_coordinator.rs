@@ -1197,6 +1197,61 @@ async fn it_reads_boards_of_every_host() {
     f.stop().await;
 }
 
+/// What an agent writes on its own board is kept whole or refused, and `kanban_done` tells it why
+/// git did not commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_hears_what_its_board_did_not_take() {
+    let mut f = Fleet::new("refused").await;
+    let (x, hq) = (f.x.clone(), f.hq.clone());
+    let dir = f.home_a.0.join("hq");
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap().success(), "{args:?}");
+    git(&["init", "-q"]);
+    for (key, value) in [("user.name", "Test"), ("user.email", "t@example.com"), ("commit.gpgsign", "false"), ("core.hooksPath", "hooks")] {
+        git(&["config", key, value]);
+    }
+    std::fs::create_dir_all(dir.join("hooks")).unwrap();
+    let hook = dir.join("hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\necho 'lint: 3 problems'\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let most = format!("{}END", "ü".repeat(12_000 - 3));
+    let step = |tool: &str, args: Value| json!([{ "tool": tool, "args": args }]);
+    let added = parsed(&f.ui.result(None, &x, step("kanban_add", json!({ "title": "Long", "body": most, "topic": "t" }))).await);
+    let card = added["id"].clone();
+    let before = f.ui.ok(None, "boards.get", json!({ "projectId": hq })).await;
+    assert_eq!(before["cards"][0]["body"], json!(most));
+    // The list shows it whole, so what is read can be written back.
+    assert_eq!(parsed(&f.ui.result(None, &x, step("kanban_list", json!({}))).await)["todo"][0]["body"], json!(most));
+
+    let over = "ü".repeat(12_001);
+    for (tool, args, why) in [
+        ("kanban_add", json!({ "title": "x", "body": over }), "`body` has 12001 characters, the limit is 12000; nothing was changed"),
+        ("kanban_add", json!({ "title": "x".repeat(301) }), "`title` has 301 characters, the limit is 300"),
+        ("kanban_add", json!({ "title": "x", "topic": "x".repeat(101) }), "`topic` has 101 characters, the limit is 100"),
+        ("kanban_edit", json!({ "cardId": card, "title": "New", "body": over }), "`body` has 12001 characters"),
+        ("kanban_done", json!({ "cardId": card, "note": over }), "`note` has 12001 characters"),
+        ("kanban_refine", json!({ "cardId": card, "refinement": "x".repeat(32_769) }), "`refinement` has 32769 characters, the limit is 32768"),
+        ("kanban_done", json!({ "cardId": card, "note": "fine" }), "lint: 3 problems"),
+    ] {
+        let answer = f.ui.result(None, &x, step(tool, args)).await;
+        assert!(answer.starts_with("ERROR") && answer.contains(why), "{tool}: {}", &answer[..answer.len().min(300)]);
+        assert_eq!(f.ui.ok(None, "boards.get", json!({ "projectId": hq })).await, before, "{tool}: {why}");
+    }
+    std::fs::remove_file(&hook).unwrap();
+    let done = parsed(&f.ui.result(None, &x, step("kanban_done", json!({ "cardId": card, "note": "fine" }))).await);
+    assert!(done["commit"]["summary"] == "Long" && done["commitSkipped"].is_null(), "{done}");
+
+    // An importer has nobody to refuse: its card says that it is not the whole text.
+    let print = r#"python3 -c 'import json; [print(json.dumps({"title": t, "body": "ü" * n})) for t, n in (("fits", 12000), ("over", 12001))]'"#;
+    f.ui.ok(None, "boards.sourceAdd", json!({ "projectId": hq, "kind": "command", "target": print })).await;
+    let board = f.ui.ok(None, "boards.get", json!({ "projectId": hq })).await;
+    let body = |title: &str| board["cards"].as_array().unwrap().iter().find(|c| c["title"] == title).unwrap()["body"].as_str().unwrap().to_owned();
+    assert_eq!(body("fits"), "ü".repeat(12_000));
+    let over = body("over");
+    assert!(over.chars().count() <= 12_000 && over.contains("ü…\n\n[Shortened on import") && over.contains("12001 characters"), "{}", &over[over.len() - 200..]);
+    f.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn it_changes_boards_on_every_host() {
     let mut f = Fleet::new("cards").await;
@@ -1267,7 +1322,8 @@ async fn it_changes_boards_on_every_host() {
 
         for (tool, args, why) in [
             ("kanban_add", json!({ "title": " " }), "`title` is required"),
-            ("kanban_add", json!({ "title": "x", "body": "x".repeat(9000) }), "longer than 8192 bytes; nothing was changed"),
+            ("kanban_add", json!({ "title": "x", "body": "ü".repeat(12_001) }), "`body` has 12001 characters, the limit is 12000; nothing was changed"),
+            ("kanban_edit", json!({ "cardId": card, "title": "x".repeat(301) }), "`title` has 301 characters, the limit is 300"),
             ("kanban_add", json!({ "title": "x", "column": "later" }), "later"),
             ("kanban_edit", json!({ "cardId": card }), "nothing to change"),
             ("kanban_edit", json!({ "cardId": card, "title": "  " }), "must not be empty"),

@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::board::{MAX_BODY, MAX_REFINEMENT};
 use crate::Agents;
 use crate::coordinator::{Confirmation, Manages};
 
@@ -2185,7 +2186,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
-                    "body": { "type": "string", "description": "Details." },
+                    "body": { "type": "string", "description": format!("Details, at most {MAX_BODY} characters; longer is refused.") },
                     "column": { "type": "string", "enum": COLUMNS },
                     "topic": { "type": "string", "description": "Name of a recurring kind of card, e.g. \"weekly-scorecard\": the new inbox card replaces the inbox card with the same topic, in its place." }
                 },
@@ -2216,13 +2217,13 @@ Without a column the card goes to the bottom of todo: use that only for work the
         tool(
             "kanban_edit",
             "Edit card",
-            "Change the title and/or body (Markdown) of a card on your project's Kanban board, e.g. to sharpen a suggestion, record findings or update the scope. `body` replaces the whole body (read it with kanban_list first to keep parts); an empty `body` clears it. Column, refinement and images stay.",
+            "Change the title and/or body (Markdown) of a card on your project's Kanban board, e.g. to sharpen a suggestion, record findings or update the scope. `body` replaces the whole body (read it with kanban_list first to keep parts; where a long list comes with lines left out, read them before you write); an empty `body` clears it. Column, refinement and images stay.",
             across(json!({
                 "type": "object",
                 "properties": {
                     "cardId": { "type": "string" },
                     "title": { "type": "string" },
-                    "body": { "type": "string", "description": "New body; replaces the old one." }
+                    "body": { "type": "string", "description": format!("New body, at most {MAX_BODY} characters (longer is refused); replaces the old one.") }
                 },
                 "required": ["cardId"],
                 "additionalProperties": false
@@ -2250,7 +2251,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 "properties": {
                     "cardId": { "type": "string" },
                     "commitMessage": { "type": "string", "description": "Describes the change; defaults to the card title." },
-                    "note": { "type": "string", "description": "Short summary of what was done, shown on the card." },
+                    "note": { "type": "string", "description": format!("Short summary of what was done, shown on the card; at most {MAX_BODY} characters.") },
                     "prTitle": { "type": "string", "description": "Pull request title, when the board opens pull requests; defaults to the card title." },
                     "prBody": { "type": "string", "description": "Pull request description (Markdown: what changed and why), when the board opens pull requests; defaults to the card, its goal and the commits." }
                 },
@@ -2267,7 +2268,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 "type": "object",
                 "properties": {
                     "cardId": { "type": "string" },
-                    "refinement": { "type": "string", "description": "Markdown." },
+                    "refinement": { "type": "string", "description": format!("Markdown, at most {MAX_REFINEMENT} characters; longer is refused.") },
                     "attachments": { "type": "array", "items": { "type": "string" }, "maxItems": 10, "description": "File paths of mocks (images, HTML), at most 5 MiB each." }
                 },
                 "required": ["cardId", "refinement"],

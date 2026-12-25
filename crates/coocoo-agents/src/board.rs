@@ -26,9 +26,12 @@ use crate::api::Start;
 use crate::state::{Agent, Life};
 use crate::{Agents, sandbox};
 
+// Longest texts of a card, in characters. Longer ones are refused, importers' are shortened.
 pub(crate) const MAX_TITLE: usize = 300;
-pub(crate) const MAX_BODY: usize = 8 * 1024;
-const MAX_TOPIC: usize = 100;
+/// Also a card's note. Enough for the reports agents file (the longest so far had 11600); every
+/// `kanban_list` hands it to an agent, so longer plans belong into the refinement or a file.
+pub(crate) const MAX_BODY: usize = 12_000;
+pub(crate) const MAX_TOPIC: usize = 100;
 /// Remembered entry keys per source.
 const MAX_SEEN: usize = 1000;
 /// A newly added source imports only its newest entries; older ones are marked seen.
@@ -44,7 +47,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FEED_BYTES: &str = "5000000";
 /// Per-agent board of earlier versions, moved into the project board on startup.
 const LEGACY_FILE: &str = "board.json";
-const MAX_REFINEMENT: usize = 32 * 1024;
+pub(crate) const MAX_REFINEMENT: usize = 32 * 1024;
 const MAX_ATTACHMENTS: usize = 10;
 const MAX_ATTACHMENT_BYTES: usize = 5 << 20;
 
@@ -254,21 +257,44 @@ struct Entry {
     topic: Option<String>,
 }
 
+/// Refuse `text` for field `what` when it has more than `max` characters: cutting it would lose
+/// what somebody wrote without them noticing.
+pub(crate) fn check_length(what: &str, text: &str, max: usize) -> ApiResult<()> {
+    match text.chars().count() {
+        chars if chars > max => Err(ApiError::invalid(format!("`{what}` has {chars} characters, the limit is {max}; nothing was changed"))),
+        _ => Ok(()),
+    }
+}
+
+/// A title as stored: on one line.
 pub(crate) fn clean_title(title: &str) -> ApiResult<String> {
-    let title = crate::title::shorten(title, MAX_TITLE);
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
         return Err(ApiError::invalid("title must not be empty"));
     }
+    check_length("title", &title, MAX_TITLE)?;
     Ok(title)
 }
 
-pub(crate) fn clean_body(body: Option<String>) -> Option<String> {
-    body.map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()).map(|b| truncate(&b, MAX_BODY))
+/// The text of field `what` as stored: trimmed, empty means none.
+pub(crate) fn clean_text(what: &str, text: Option<&str>, max: usize) -> ApiResult<Option<String>> {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(None) };
+    check_length(what, text, max)?;
+    Ok(Some(text.to_owned()))
 }
 
-/// A topic as stored: trimmed, empty means none.
-pub(crate) fn clean_topic(topic: Option<&str>) -> Option<String> {
-    topic.map(str::trim).filter(|t| !t.is_empty()).map(|t| truncate(t, MAX_TOPIC))
+/// The body of an importer's entry. There is nobody to refuse it to, so a longer one is
+/// shortened to what a card takes and says so.
+fn imported_body(body: Option<String>) -> Option<String> {
+    let body = body?;
+    let body = body.trim();
+    let chars = body.chars().count();
+    if chars <= MAX_BODY {
+        return (!body.is_empty()).then(|| body.to_owned());
+    }
+    let notice = format!("…\n\n[Shortened on import: the beginning of a text of {chars} characters; a card takes {MAX_BODY}.]");
+    let kept: String = body.chars().take(MAX_BODY - notice.chars().count()).collect();
+    Some(kept + &notice)
 }
 
 pub(crate) fn new_card(title: String, body: Option<String>, column: CardColumn) -> Card {
@@ -420,8 +446,8 @@ fn check_interval(mins: u32) -> ApiResult<u32> {
 
 /// Importer label; `None` when blank.
 fn clean_name(name: &str) -> Option<String> {
-    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!name.is_empty()).then(|| truncate(&name, MAX_TITLE))
+    let name = crate::title::shorten(name, MAX_TITLE);
+    (!name.is_empty()).then_some(name)
 }
 
 fn check_target(kind: &str, target: &str) -> ApiResult<String> {
@@ -789,7 +815,8 @@ impl Agents {
             }
             "boards.cardAdd" => {
                 let p: CardAddParams = params(p)?;
-                let (title, body) = (clean_title(&p.title)?, clean_body(p.body));
+                let (title, body) = (clean_title(&p.title)?, clean_text("body", p.body.as_deref(), MAX_BODY)?);
+                let topic = clean_text("topic", p.topic.as_deref(), MAX_TOPIC)?;
                 let start_url = p.start_url.as_deref().map(clean_url).transpose()?.flatten();
                 let done_url = p.done_url.as_deref().map(clean_url).transpose()?.flatten();
                 let images = decode_images(p.images, &[])?;
@@ -798,7 +825,7 @@ impl Agents {
                 let column = p.column.unwrap_or(CardColumn::Todo);
                 let mut card = new_card(title, body, column);
                 (card.start_url, card.done_url, card.added_by) = (start_url, done_url, added_by);
-                card.topic = clean_topic(p.topic.as_deref());
+                card.topic = topic;
                 let dir = image_dir(&self.boards_dir, &card.id);
                 write_images(&dir, &images).await?;
                 card.images = images.into_iter().map(|(a, _)| a).collect();
@@ -816,6 +843,7 @@ impl Agents {
             "boards.cardUpdate" => {
                 let p: CardUpdateParams = params(p)?;
                 let title = p.title.as_deref().map(clean_title).transpose()?;
+                let body = p.body.as_deref().map(|b| clean_text("body", Some(b), MAX_BODY)).transpose()?;
                 let start_url = p.start_url.as_deref().map(clean_url).transpose()?;
                 let done_url = p.done_url.as_deref().map(clean_url).transpose()?;
                 self.project(&p.project_id).await?;
@@ -836,8 +864,8 @@ impl Agents {
                     if let Some(title) = title {
                         card.title = title;
                     }
-                    if let Some(body) = p.body {
-                        card.body = clean_body(Some(body));
+                    if let Some(body) = body {
+                        card.body = body;
                     }
                     if let Some(url) = start_url {
                         card.start_url = url;
@@ -1145,9 +1173,7 @@ impl Agents {
         if text.is_empty() {
             return Err(ApiError::invalid("the refinement must not be empty"));
         }
-        if text.len() > MAX_REFINEMENT {
-            return Err(ApiError::invalid(format!("the refinement is longer than {} KiB", MAX_REFINEMENT / 1024)));
-        }
+        check_length("refinement", text, MAX_REFINEMENT)?;
         if p.attachments.len() > MAX_ATTACHMENTS {
             return Err(ApiError::invalid(format!("at most {MAX_ATTACHMENTS} attachments")));
         }
@@ -1240,6 +1266,8 @@ impl Agents {
     }
 
     async fn card_done(self: &Arc<Self>, p: CardDoneParams) -> ApiResult<Value> {
+        // Before the commit: refused afterwards, the card would stay with its work committed.
+        let note = clean_text("note", p.note.as_deref(), MAX_BODY)?;
         let project = self.project(&p.project_id).await?;
         let (card, done_action) = self.edit_board(&p.project_id, |b| Ok(((card_mut(b, &p.card_id)?.clone(), b.done_action), false)))?;
         let agent = p.agent_id.or(card.agent_id.clone()).and_then(|id| self.get(&id).ok()).map(|a| a.summary());
@@ -1252,7 +1280,6 @@ impl Agents {
             // Leave the card in place so the agent can fix the problem (e.g. a failing hook).
             Err(err) => return Err(ApiError::new(err.code, format!("the commit failed, so the card stays where it is: {}", err.message))),
         };
-        let note = clean_body(p.note);
         let card = self.edit_board(&p.project_id, |b| {
             let c = card_mut(b, &p.card_id)?;
             c.note = note;
@@ -1445,14 +1472,17 @@ impl Agents {
                 // Entries come newest first: of several with one topic, only the newest is filed.
                 let mut topics = HashSet::new();
                 for entry in fresh.into_iter().take(take) {
-                    let Ok(title) = clean_title(&entry.title) else { continue };
-                    let topic = clean_topic(entry.topic.as_deref());
+                    let title = crate::title::shorten(&entry.title, MAX_TITLE);
+                    if title.is_empty() {
+                        continue;
+                    }
+                    let topic = entry.topic.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| truncate(t, MAX_TOPIC));
                     if let Some(topic) = &topic
                         && !topics.insert(topic.clone())
                     {
                         continue;
                     }
-                    let mut card = new_card(title, clean_body(entry.body), CardColumn::Inbox);
+                    let mut card = new_card(title, imported_body(entry.body), CardColumn::Inbox);
                     (card.url, card.source, card.topic) = (entry.url, Some(source_id.clone()), topic);
                     replaced.extend(file_card(b, card, imported));
                     imported += 1;
@@ -1949,6 +1979,24 @@ mod tests {
         assert!(!agents_dir.join("a1").join(LEGACY_FILE).exists() && agents_dir.join("a1/board.json.migrated").exists());
         assert!(agents_dir.join("loose").join(LEGACY_FILE).exists(), "no project: left alone");
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn long_texts() {
+        // Characters count, not bytes, and what is stored is what was given.
+        let most = "ü".repeat(MAX_BODY);
+        assert_eq!(clean_text("body", Some(&format!(" {most}\n")), MAX_BODY).unwrap(), Some(most.clone()));
+        let err = clean_text("body", Some(&format!("{most}x")), MAX_BODY).unwrap_err();
+        assert!(err.code == "invalid_params" && err.message.contains("12001 characters") && err.message.contains("12000"), "{err}");
+        assert_eq!(clean_text("body", Some(" \n"), MAX_BODY).unwrap(), None);
+        assert_eq!(clean_title(" a \n b ").unwrap(), "a b");
+        assert!(clean_title(&"x".repeat(MAX_TITLE)).is_ok() && clean_title(&"x".repeat(MAX_TITLE + 1)).is_err());
+
+        assert_eq!(imported_body(Some(most.clone())), Some(most.clone()));
+        assert_eq!(imported_body(Some(" ".into())), None);
+        let cut = imported_body(Some(format!("{most}END"))).unwrap();
+        assert_eq!(cut.chars().count(), MAX_BODY, "an agent can still save it");
+        assert!(cut.starts_with("üüü") && cut.contains("ü…\n\n[Shortened on import") && cut.contains("12003 characters"));
     }
 
     #[test]

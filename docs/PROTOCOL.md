@@ -255,8 +255,8 @@ fails, nothing hibernates in that round.
   60 characters and a title that could pass for the user, Coocoo or a coordinator, and says so in its
   result; the summary counts all the same. Coordinators do not have the parameter.
 
-Titles that are too long are shortened after a whole word with “…” (also cards, 300 characters, and
-schedules, 100); only a single longer word is cut. For agents from 0.25 or earlier `titleFrom` is absent:
+Titles that are too long are shortened after a whole word with “…” (also schedules, 100 characters);
+only a single longer word is cut. Cards refuse them, see `boards`. For agents from 0.25 or earlier `titleFrom` is absent:
 their title counts as provisional only if it is exactly what their first message made it.
 
 **Fresh context.** A session re-reads its whole context on every request, and after a pause
@@ -327,7 +327,7 @@ the agent's project on startup (cards in doing/done keep that agent). Every meth
 | `boards.triage` | `{ projectId, model?, parentId?, report? }` | `AgentSummary` — starts a new agent (title "Tidy up the inbox", `source` `triage`) with a fixed prompt: delete inbox cards that are done, superseded or no longer apply, merge duplicates, keep what it cannot judge, order the rest by value (`kanban_delete`, `kanban_edit`, `kanban_move`), leave todo/doing/done alone, change no code, and report what it deleted and the new top five. `invalid` when the inbox is empty |
 | `boards.cardStart` | `{ projectId, cardId, agentId?, worktree?: bool, model?, thinking?, parentId? }` | `Card` — prompts `agentId` (one of the project's agents, not archived) with the card (title, body, link, how to finish it) like `agents.prompt` (`auto`), or without `agentId` creates a new agent for it (title = card title, optionally in its own worktree); then records the agent on the card and moves it to the top of `doing`. `conflict` if it is already in doing/done, or if that agent is busy (`starting`, `running` or `waiting`): a card never queues behind a running answer. A refined card's prompt carries its refinement and the attachments' paths. `thinking` and `parentId` (the agent that starts it: `coocoo_spawn` with `cardId`) apply to a new agent only |
 | `boards.cardRefine` | `{ projectId, cardId, agentId?, worktree?: bool, model? }` | `Card` — like `boards.cardStart`, but the prompt asks for a refinement instead of the work: research what the agent can find out itself, ask the user (`ask`) only the rest, optionally make UI mocks, then call `kanban_refine`. The card stays in `todo` (an inbox card moves to the bottom of `todo`) with the agent recorded and `refining: true`; an earlier refinement is included for revision. `refining` also clears when the agent's run ends without `kanban_refine` (idle, error, crash; an open `ask` keeps it): after an error the card's `note` becomes `Refinement aborted: <first line of the error>`. Starting or refining a card clears its `note` |
-| `boards.refinementSave` | `{ projectId, cardId, agentId?, text (Markdown, ≤ 32 KiB), attachments?: [path] }` | `Card` — what `kanban_refine` calls: replaces the card's refinement and clears `refining`. Attachments (≤ 10, ≤ 5 MiB each; png, jpg, gif, webp, svg, html) are copied to `<data_dir>/boards/attachments/<card id>/`; relative paths resolve in the agent's directory |
+| `boards.refinementSave` | `{ projectId, cardId, agentId?, text (Markdown, ≤ 32768 characters), attachments?: [path] }` | `Card` — what `kanban_refine` calls: replaces the card's refinement and clears `refining`. Attachments (≤ 10, ≤ 5 MiB each; png, jpg, gif, webp, svg, html) are copied to `<data_dir>/boards/attachments/<card id>/`; relative paths resolve in the agent's directory |
 | `boards.attachment` | `{ projectId, cardId, name }` | `{ mime, data }` (base64) — a file of the card's refinement. The UI shows HTML mocks only in `sandbox="allow-scripts"` frames (no app origin) |
 | `boards.cardImage` | `{ projectId, cardId, name }` | `{ mime, data }` (base64) — one of the card's images |
 | `boards.cardDone` | `{ projectId, cardId, agentId? (the card's agent), commitMessage? (card title), note?, prTitle?, prBody? }` | `{ card, commit?: CommitInfo, commitSkipped?: "not a git repository" \| "nothing to commit", pushed?, pullRequest?: { number, url }, gitError? }` — `git.commit` in that agent's directory (the project's without one), records the agent, then moves the card to the top of `done`; a failing commit leaves the card in place (nothing is pushed either) and returns the error with git's message; `commitSkipped` is set only when there was nothing to commit or there is no repository, and a commit the card had already stays on it. With `doneAction` `push` it then runs `git.push` there; with `pullRequest` also `git.prCreate` for agents in their own worktree when the branch has no open pull request (title `prTitle`, else the card title; body `prBody`, else the card reference, the refinement's Goal/Ziel section or the card text, and the pushed commits), agents in the project checkout only push. A failing push or PR leaves the card done with `card.gitError`; on success `card.pullRequest` is set. An agent in the project checkout that pushed more than one commit gets "Pushed N commits." added to the note |
@@ -336,6 +336,13 @@ the agent's project on startup (cards in doing/done keep that agent). Every meth
 | `boards.sourceUpdate` | `{ projectId, sourceId, name? ("" clears, not for scripts), target? (feed/command), script? (scripts), intervalMins?, agentId? }` | `{ source, imported }` — a given `target`/`script` runs right away; `agentId` records who changed it |
 | `boards.sourceRemove` | `{ projectId, sourceId }` | `Board` (its cards stay; a script's directory is deleted) |
 | `boards.sourceRefresh` | `{ projectId, sourceId }` | `{ source, imported }` — run now |
+
+Lengths, in characters: a card's title 300, body and note 12000, topic 100, refinement 32768. Longer is
+`invalid_params`, naming the length and the limit, and changes nothing (`boards.cardDone` commits
+nothing either); up to 0.25 the text was cut at 8 KiB without a word. Only importers shorten: such a body
+ends with `[Shortened on import: …]` and the length of the whole text, and still fits a card.
+`kanban_list` never shortens the texts of an agent's own board; omp may leave out lines of a long result
+and says so.
 
 Importers (`BoardSource`): `feed` fetches an RSS/Atom URL with `curl`; `command` runs `sh -c target`
 in the project directory; `script` is a program (usually written by an agent through

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::changed_lines;
 use crate::Agents;
-use crate::board::{Hook, MAX_BODY, MAX_TITLE, card_mut, clean_body, clean_title, clean_topic, column_name, file_card, move_card, new_card};
+use crate::board::{Hook, MAX_BODY, MAX_TITLE, MAX_TOPIC, card_mut, check_length, clean_text, clean_title, column_name, file_card, move_card, new_card};
 
 /// Longest page of a board, of a card or of a list, in characters.
 const PAGE_CHARS: usize = 20_000;
@@ -157,13 +157,6 @@ pub(super) fn page_of(items: Vec<Value>, offset: usize) -> (Vec<Value>, usize) {
     }
     let more = total - page.len();
     (page, more)
-}
-
-fn check_length(what: &str, text: Option<&str>, max: usize) -> ApiResult<()> {
-    match text {
-        Some(text) if text.trim().len() > max => Err(ApiError::invalid(format!("`{what}` is longer than {max} bytes; nothing was changed"))),
-        _ => Ok(()),
-    }
 }
 
 /// Everything written on `card`, for a page of it alone.
@@ -379,11 +372,9 @@ impl Agents {
     async fn card_add_by(&self, role: FleetRole, p: CardAddParams) -> ApiResult<Value> {
         let author = self.author(&p.project_id, Some(role.agent_id))?;
         let project = self.project(&p.project_id).await?;
-        check_length("title", Some(&p.title), MAX_TITLE)?;
-        check_length("body", p.body.as_deref(), MAX_BODY)?;
         let column = p.column.unwrap_or(CardColumn::Todo);
-        let mut card = new_card(clean_title(&p.title)?, clean_body(p.body), column);
-        (card.added_by, card.topic) = (author, clean_topic(p.topic.as_deref()));
+        let mut card = new_card(clean_title(&p.title)?, clean_text("body", p.body.as_deref(), MAX_BODY)?, column);
+        (card.added_by, card.topic) = (author, clean_text("topic", p.topic.as_deref(), MAX_TOPIC)?);
         let id = card.id.clone();
         let (gone, replaced) = self.edit_board(&project.id, |b| {
             let titles: Vec<(String, String)> = b.cards.iter().map(|c| (c.id.clone(), c.title.clone())).collect();
@@ -410,10 +401,9 @@ impl Agents {
         self.fleet_caller()?;
         let author = self.fleet_author(&p.project_id);
         let project = self.project(&p.project_id).await?;
-        check_length("title", p.title.as_deref(), MAX_TITLE)?;
-        check_length("body", p.body.as_deref(), MAX_BODY)?;
         let title = p.title.as_deref().map(clean_title).transpose()?;
-        if title.is_none() && p.body.is_none() && p.column.is_none() && p.index.is_none() {
+        let body = p.body.as_deref().map(|b| clean_text("body", Some(b), MAX_BODY)).transpose()?;
+        if title.is_none() && body.is_none() && p.column.is_none() && p.index.is_none() {
             return Err(ApiError::invalid("nothing to change: give `title`, `body`, `column` or `index`"));
         }
         let place = |b: &Board, card: &Card| b.cards.iter().filter(|c| c.column == card.column).position(|c| c.id == card.id).unwrap_or(0) + 1;
@@ -424,8 +414,8 @@ impl Agents {
             if let Some(title) = title {
                 card.title = title;
             }
-            if let Some(body) = p.body {
-                card.body = clean_body(Some(body));
+            if let Some(body) = body {
+                card.body = body;
             }
             // To the column it is in already, without a position, is no move.
             if p.index.is_some() || p.column.is_some_and(|to| to != before.column) {
@@ -557,7 +547,7 @@ impl Agents {
         let script = p.script.filter(|s| !s.trim().is_empty());
         let feed = p.feed_url.filter(|s| !s.trim().is_empty());
         let name = p.name.filter(|s| !s.trim().is_empty());
-        check_length("name", name.as_deref(), MAX_TITLE)?;
+        check_length("name", name.as_deref().unwrap_or_default().trim(), MAX_TITLE)?;
         if script.is_some() && feed.is_some() {
             return Err(ApiError::invalid("give either `script` or `feedUrl`, not both"));
         }
