@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use coocoo_proto::error::{ok, params};
+use coocoo_proto::error::{NOTHING_TO_COMMIT, ok, params};
 use coocoo_proto::insights::InsightEvent;
 use coocoo_proto::util::{new_id, now_ms, read_json, truncate, write_json_atomic};
 use base64::Engine as _;
@@ -1248,15 +1248,18 @@ impl Agents {
         let (commit, skipped) = match self.orch()?.call(None, "git.commit".into(), json!({ "cwd": cwd, "message": message })).await {
             Ok(value) => (Some(serde_json::from_value::<CommitInfo>(value)?), None),
             Err(err) if err.code == "invalid_params" && err.message.contains("not a git repository") => (None, Some("not a git repository")),
-            Err(err) if err.code == "conflict" => (None, Some("nothing to commit")),
+            Err(err) if err.code == NOTHING_TO_COMMIT => (None, Some("nothing to commit")),
             // Leave the card in place so the agent can fix the problem (e.g. a failing hook).
-            Err(err) => return Err(ApiError::new(err.code, format!("commit failed: {}", err.message))),
+            Err(err) => return Err(ApiError::new(err.code, format!("the commit failed, so the card stays where it is: {}", err.message))),
         };
         let note = clean_body(p.note);
         let card = self.edit_board(&p.project_id, |b| {
             let c = card_mut(b, &p.card_id)?;
             c.note = note;
-            c.commit = commit.clone();
+            // Finished a second time without new changes: its commit is still the first one.
+            if commit.is_some() {
+                c.commit = commit.clone();
+            }
             c.git_error = None;
             if let Some(agent) = &agent {
                 c.agent_id = Some(agent.id.clone());

@@ -589,15 +589,18 @@ impl Workspace {
         }
     }
 
+    /// Stage and commit everything. [`ApiError::nothing_to_commit`] only when that is so: a refusing
+    /// hook, a locked index and every other failure of git is a `conflict` with its message.
     async fn commit(&self, cwd: &Path, message: &str) -> ApiResult<coocoo_proto::CommitInfo> {
         if message.trim().is_empty() {
             return Err(ApiError::invalid("commit message must not be empty"));
         }
         let top = git::toplevel(cwd).await?;
         git::run_ok(&top, &["add", "-A"]).await?;
-        let staged = git::run(&top, &["diff", "--cached", "--quiet"]).await?;
-        if staged.ok {
-            return Err(ApiError::conflict("nothing to commit"));
+        let unchanged = git::run(&top, &["diff", "--cached", "--quiet"]).await?.ok;
+        // A merge is concluded by its commit, also when it changes no file.
+        if unchanged && !git::run(&top, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).await?.ok {
+            return Err(ApiError::nothing_to_commit());
         }
         git::run_ok(&top, &["commit", "-q", "-m", message]).await?;
         let commit = git::log(&top, 1)

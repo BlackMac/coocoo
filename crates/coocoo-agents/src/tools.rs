@@ -2795,7 +2795,7 @@ Examples carry hostId, agentId and ts (Unix ms), so you can cite an agent at a m
 
 /// `kanban_done` description, naming what the board does after the commit.
 fn kanban_done_doc(done_action: DoneAction) -> String {
-    let mut doc = "Finish a Kanban card once its work is complete: commits all changes in your working directory with the commit message when it is a git repository (skipped when there is nothing to commit), then moves the card to done. Fails without moving the card if the commit fails.".to_owned();
+    let mut doc = "Finish a Kanban card once its work is complete: commits all changes in your working directory with the commit message when it is a git repository (skipped when there is nothing to commit), then moves the card to done. If the commit fails (a hook refuses, the index is locked, …) the card stays where it is and you get git's message: solve that and call it again. Call it alone, never in one step with git commands: the calls of a step run at the same time.".to_owned();
     if let Some(hint) = crate::board::done_hint(done_action) {
         doc.push(' ');
         doc.push_str(hint);

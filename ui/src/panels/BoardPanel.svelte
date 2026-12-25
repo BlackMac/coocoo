@@ -58,8 +58,9 @@
     ),
   );
 
-  /** Which step failed, from the error text: PR creation errors come from `gh`. */
-  const gitErrorLabel = (err: string) => (/pull request|\bPR\b|\bgh\b/i.test(err) ? 'PR failed' : 'push failed');
+  /** Which step failed: the daemon says it first. What follows is git's own text, which can speak
+   *  of pull requests too (a protected branch refusing a push). */
+  const gitErrorLabel = (err: string) => (err.startsWith('pull request failed') ? 'PR failed' : 'push failed');
 
   let publishing = $state<Record<string, boolean>>({});
   async function publish(card: Card) {

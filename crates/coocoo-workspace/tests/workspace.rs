@@ -127,7 +127,13 @@ async fn project_git_info_diff_and_persistence() {
     assert_eq!(commit.summary, "second");
     assert_eq!(commit.author, "Test");
     let err = e.ws.dispatch("git.commit", json!({ "cwd": repo, "message": "again" })).await.unwrap_err();
-    assert_eq!(err.code, "conflict");
+    assert_eq!(err.code, "nothing_to_commit");
+    // Not to be mistaken for that: git failed.
+    let lock = repo.join(".git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    let err = e.ws.dispatch("git.commit", json!({ "cwd": repo, "message": "again" })).await.unwrap_err();
+    std::fs::remove_file(&lock).unwrap();
+    assert!(err.code == "conflict" && err.message.contains("index.lock"), "{err}");
     let log: Vec<coocoo_proto::CommitInfo> = call(&e.ws, "git.log", json!({ "cwd": repo, "limit": 5 })).await;
     assert_eq!(log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["second", "initial"]);
 

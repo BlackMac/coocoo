@@ -20,6 +20,7 @@ export type ApiErrorCode =
   | 'not_found'
   | 'unknown_method'
   | 'conflict'
+  | 'nothing_to_commit'
   | 'unauthorized'
   | 'unavailable'
   | 'forbidden'

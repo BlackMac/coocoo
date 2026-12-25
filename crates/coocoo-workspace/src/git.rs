@@ -85,7 +85,10 @@ pub(crate) async fn run_ok(cwd: &Path, args: &[&str]) -> ApiResult<GitOutput> {
     if out.ok {
         Ok(out)
     } else {
-        Err(ApiError::conflict(format!("git {} failed: {}", args.first().copied().unwrap_or(""), out.error_text())))
+        let why = out.error_text();
+        // A hook can refuse without a word.
+        let why = if why.is_empty() { "it printed no reason (a hook may have refused)" } else { &why };
+        Err(ApiError::conflict(format!("git {} failed: {why}", args.first().copied().unwrap_or(""))))
     }
 }
 
@@ -125,8 +128,14 @@ pub(crate) async fn run_network_within(cwd: &Path, args: &[&str], limit: std::ti
     }
 }
 
+/// Whether `why`, git's error in `dir`, means that there is no repository, and not that git has
+/// trouble with the one that is there.
+pub(crate) async fn no_repository(dir: &Path, why: &str) -> bool {
+    why.contains("not a git repository (or any") && tokio::fs::symlink_metadata(dir.join(".git")).await.is_err()
+}
+
 /// Resolve the worktree root containing `cwd`: `not_found` when missing, `invalid_params`
-/// when not inside a git working tree.
+/// when not inside a git working tree, `conflict` with git's message when git cannot tell.
 pub(crate) async fn toplevel(cwd: &Path) -> ApiResult<PathBuf> {
     match tokio::fs::metadata(cwd).await {
         Ok(meta) if meta.is_dir() => {}
@@ -135,10 +144,15 @@ pub(crate) async fn toplevel(cwd: &Path) -> ApiResult<PathBuf> {
     }
     let out = run(cwd, &["rev-parse", "--show-toplevel"]).await?;
     let top = out.stdout_line();
-    if !out.ok || top.is_empty() {
+    if out.ok && !top.is_empty() {
+        return Ok(PathBuf::from(top));
+    }
+    let why = out.error_text();
+    // The second one: a bare repository, or inside `.git`.
+    if out.ok || no_repository(cwd, &why).await || why.contains("must be run in a work tree") {
         return Err(ApiError::invalid(format!("{} is not a git repository", cwd.display())));
     }
-    Ok(PathBuf::from(top))
+    Err(ApiError::conflict(format!("git cannot use the repository of {}: {why}", cwd.display())))
 }
 
 /// Whether HEAD resolves to a commit (false in a freshly initialized repository).

@@ -257,6 +257,111 @@ async fn board_done_pushes() {
     daemon.shutdown().await;
 }
 
+/// A repository on `main` with one commit, and hooks (none yet) in `hooks` beside it.
+fn repository(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::create_dir_all(dir.with_file_name("hooks")).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    let hooks = dir.with_file_name("hooks");
+    for (k, v) in [("user.name", "Test"), ("user.email", "t@example.com"), ("commit.gpgsign", "false"), ("core.hooksPath", hooks.to_str().unwrap())] {
+        git(dir, &["config", k, v]);
+    }
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "initial"]);
+}
+
+/// Add a card and finish it.
+async fn finish(client: &mut Client, project: &Value, title: &str) -> Result<Value, Value> {
+    let card = client.call(None, "boards.cardAdd", json!({ "projectId": project, "title": title })).await.unwrap()["id"].clone();
+    client.call(None, "boards.cardDone", json!({ "projectId": project, "cardId": card })).await
+}
+
+/// `boards.cardDone` finishes a card only when its work is committed or there is none: any other
+/// failure of git leaves the card and the remote as they were and comes back in git's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn board_done_needs_the_commit() {
+    let home = TempHome::new("commit");
+    let daemon = start(&home, "127.0.0.1:0").await;
+    let mut client = Client::connect(&daemon).await;
+    let (repo, bare, hook) = (home.0.join("repo"), home.0.join("up.git"), home.0.join("hooks/pre-commit"));
+    repository(&repo);
+    git(&home.0, &["clone", "-q", "--bare", repo.to_str().unwrap(), bare.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    git(&repo, &["branch", "-q", "--set-upstream-to", "origin/main"]);
+    // Not pushed yet: goes out with the next card that is finished, not with one that is not.
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "earlier"]);
+    let pid = client.call(None, "projects.add", json!({ "path": repo })).await.unwrap()["id"].clone();
+    let lock = repo.join(".git/index.lock");
+    let refuse = |script: &str| {
+        std::fs::write(&hook, format!("#!/bin/sh\n{script}\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    };
+
+    for action in ["push", "pullRequest"] {
+        client.call(None, "boards.update", json!({ "projectId": pid, "doneAction": action })).await.unwrap();
+        let card = client.call(None, "boards.cardAdd", json!({ "projectId": pid, "title": action, "column": "doing" })).await.unwrap()["id"].clone();
+        let done = json!({ "projectId": pid, "cardId": card, "note": "all good" });
+        let pushed = git(&bare, &["rev-parse", "main"]);
+        std::fs::write(repo.join(action), "new\n").unwrap();
+
+        for (what, says) in [("hook", "lint: 3 problems"), ("silent hook", "git commit failed"), ("lock", "index.lock"), ("lock, all staged", "index.lock")] {
+            match what {
+                "hook" => refuse("echo 'lint: 3 problems' >&2"),
+                "silent hook" => refuse(""),
+                "lock" => std::fs::write(&lock, "").unwrap(),
+                _ => {
+                    git(&repo, &["add", "-A"]);
+                    std::fs::write(&lock, "").unwrap();
+                }
+            }
+            let result = client.call(None, "boards.cardDone", done.clone()).await;
+            let _ = (std::fs::remove_file(&hook), std::fs::remove_file(&lock));
+            let err = result.expect_err(what);
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains(says) && message.contains("stays where it is") && !message.trim_end().ends_with(':'), "{what}: {err}");
+            let board = client.call(None, "boards.get", json!({ "projectId": pid })).await.unwrap();
+            let now = board["cards"].as_array().unwrap().iter().find(|c| c["id"] == card).unwrap().clone();
+            assert!(now["column"] == "doing" && now["note"].is_null() && now["gitError"].is_null(), "{what}: {now}");
+            assert_eq!(git(&bare, &["rev-parse", "main"]), pushed, "{what}");
+        }
+        // Everything is staged by now; with the trouble gone the same call commits and pushes it.
+        let result = client.call(None, "boards.cardDone", done).await.unwrap();
+        assert!(result["commit"]["summary"] == action && result["pushed"] == true && result["card"]["note"].as_str().unwrap().starts_with("all good"), "{result}");
+        assert_eq!(git(&bare, &["log", "-1", "--format=%s", "main"]), action);
+        assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+        // Finished again without a change, the card keeps its commit.
+        let again = client.call(None, "boards.cardDone", json!({ "projectId": pid, "cardId": card })).await.unwrap();
+        assert!(again["commitSkipped"] == "nothing to commit" && again["card"]["commit"] == result["commit"], "{again}");
+    }
+    client.call(None, "boards.update", json!({ "projectId": pid, "doneAction": "commit" })).await.unwrap();
+
+    // Nothing changed, then only an untracked file, then a merge that changes no file.
+    let result = finish(&mut client, &pid, "nothing").await.unwrap();
+    assert_eq!((&result["commitSkipped"], &result["commit"], &result["card"]["column"]), (&json!("nothing to commit"), &Value::Null, &json!("done")));
+    std::fs::write(repo.join("untracked"), "x\n").unwrap();
+    assert_eq!(finish(&mut client, &pid, "untracked").await.unwrap()["commit"]["summary"], "untracked");
+    git(&repo, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "side"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["merge", "-q", "-s", "ours", "--no-commit", "--no-ff", "side"]);
+    assert_eq!(finish(&mut client, &pid, "merge").await.unwrap()["commit"]["summary"], "merge");
+    assert_eq!(git(&repo, &["log", "-1", "--format=%P"]).split(' ').count(), 2);
+
+    // No repository is no failure; a repository git cannot read is one.
+    let plain = home.0.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let id = client.call(None, "projects.add", json!({ "path": plain })).await.unwrap()["id"].clone();
+    let result = finish(&mut client, &id, "plain").await.unwrap();
+    assert_eq!((&result["commitSkipped"], &result["card"]["column"]), (&json!("not a git repository"), &json!("done")));
+    std::fs::write(plain.join(".git"), "gitdir: /nonexistent/worktrees/gone\n").unwrap();
+    let err = finish(&mut client, &id, "broken").await.unwrap_err();
+    assert!(err["message"].as_str().unwrap().contains("/nonexistent/worktrees/gone"), "{err}");
+
+    daemon.shutdown().await;
+}
+
 /// An omp stand-in for `--mode rpc-ui`: accepts every command and fails every prompt the way a
 /// provider limit does (a `prompt_result` with status `error`).
 const FAILING_OMP: &str = r#"#!/usr/bin/env python3

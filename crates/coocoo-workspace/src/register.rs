@@ -106,7 +106,7 @@ async fn repository(dir: &Path) -> ApiResult<Option<PathBuf>> {
         return Ok(Some(PathBuf::from(line)));
     }
     let why = found.error_text();
-    if why.contains("not a git repository (or any") && tokio::fs::symlink_metadata(dir.join(".git")).await.is_err() {
+    if git::no_repository(dir, &why).await {
         return Ok(None);
     }
     Err(ApiError::conflict(format!("git cannot tell whether {} is a repository, so nothing was changed: {why}", dir.display())))

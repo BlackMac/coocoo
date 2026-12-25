@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// Code of [`ApiError::nothing_to_commit`].
+pub const NOTHING_TO_COMMIT: &str = "nothing_to_commit";
+
 /// Error returned to clients in `{"id":…, "error": {...}}`.
 ///
 /// `code` is machine-readable and stable; `message` is for humans.
@@ -29,6 +32,10 @@ impl ApiError {
     /// Operation not possible in the current state (e.g. agent busy, host offline).
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new("conflict", message)
+    }
+    /// `git.commit` found no change to commit. Apart from `conflict`, which is git failing.
+    pub fn nothing_to_commit() -> Self {
+        Self::new(NOTHING_TO_COMMIT, "nothing to commit")
     }
     pub fn unauthorized() -> Self {
         Self::new("unauthorized", "missing or invalid token")
