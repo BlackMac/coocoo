@@ -115,7 +115,7 @@ const FEATURES: [(&str, &str); 21] = [
     ("freshContext", "Fresh context for a new task"),
 ];
 
-const FRICTION: [(&str, &str); 11] = [
+const FRICTION: [(&str, &str); 12] = [
     ("askInterrupted", "Re-asked questions (ask interrupted)"),
     ("longWait", "Long needs-you wait (> 15 min)"),
     ("aborts", "Aborted turns"),
@@ -127,6 +127,7 @@ const FRICTION: [(&str, &str); 11] = [
     ("dialogCancel", "Cancelled dialogs"),
     ("keepContext", "Fresh context taken back"),
     ("flagged", "Flagged prompts (frustration)"),
+    ("apiFlagged", "Flagged prompts via the API"),
 ];
 
 // ─── Cards ──────────────────────────────────────────────────────────────────────────────────
@@ -788,6 +789,9 @@ impl<'a> Ctx<'a> {
         for a in self.agents {
             for &ts in &a.flagged_ts {
                 hit("flagged", ts, &|| agent_ref(a, ts));
+            }
+            for &ts in &a.api_flagged_ts {
+                hit("apiFlagged", ts, &|| agent_ref(a, ts));
             }
         }
         FRICTION

@@ -226,6 +226,12 @@ pub struct DayRow {
     pub person_prompts: Option<u64>,
     /// Of `personPrompts`: those with at least one frustration signal.
     pub flagged: u64,
+    /// Of `prompts`: those through the interface, written by a person or a program.
+    #[serde(default)]
+    pub api_prompts: u64,
+    /// Of `apiPrompts`: those with at least one frustration signal.
+    #[serde(default)]
+    pub api_flagged: u64,
     pub cards_done: u64,
     /// Of `cardsDone`: cards whose done time is only known approximately (`updatedAt`).
     pub cards_done_approx: u64,
@@ -408,12 +414,36 @@ pub struct FlaggedPrompt {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Frustration {
-    /// Prompts a person wrote ([`crate::prompts`]).
+    /// Prompts a person wrote in Coocoo ([`crate::prompts`]).
+    #[serde(flatten)]
+    pub person: Flagged,
+    /// Prompts through the interface: Coocoo cannot tell whether a person or a program wrote them.
+    #[serde(default)]
+    pub api: Flagged,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Flagged {
     pub prompts: u64,
     pub flagged: u64,
     pub signals: Signals,
     /// Newest first, at most [`MAX_FLAGGED`].
     pub examples: Vec<FlaggedPrompt>,
+}
+
+impl Flagged {
+    fn merge(&mut self, o: Flagged) {
+        self.prompts += o.prompts;
+        self.flagged += o.flagged;
+        self.signals.add(&o.signals);
+        self.examples.extend(o.examples);
+    }
+
+    fn finish(&mut self) {
+        self.examples.sort_by_key(|e| std::cmp::Reverse(e.ts));
+        self.examples.truncate(MAX_FLAGGED);
+    }
 }
 
 pub const MAX_FLAGGED: usize = 200;
@@ -464,6 +494,8 @@ impl UsageReport {
                     d.person_prompts = Some(d.person_prompts.unwrap_or(d.prompts) + day.person_prompts.unwrap_or(day.prompts));
                     d.prompts += day.prompts;
                     d.flagged += day.flagged;
+                    d.api_prompts += day.api_prompts;
+                    d.api_flagged += day.api_flagged;
                     d.cards_done += day.cards_done;
                     d.cards_done_approx += day.cards_done_approx;
                 }
@@ -505,11 +537,8 @@ impl UsageReport {
                 }
             }
         }
-        let f = &mut self.frustration;
-        f.prompts += o.frustration.prompts;
-        f.flagged += o.frustration.flagged;
-        f.signals.add(&o.frustration.signals);
-        f.examples.extend(o.frustration.examples);
+        self.frustration.person.merge(o.frustration.person);
+        self.frustration.api.merge(o.frustration.api);
         self.all_models.extend(o.all_models);
     }
 
@@ -536,8 +565,8 @@ impl UsageReport {
         }
         self.agents.sort_by(|a, b| b.cost.total.total_cmp(&a.cost.total).then(b.prompts.cmp(&a.prompts)));
         self.tools.sort_by_key(|t| std::cmp::Reverse(t.calls));
-        self.frustration.examples.sort_by_key(|e| std::cmp::Reverse(e.ts));
-        self.frustration.examples.truncate(MAX_FLAGGED);
+        self.frustration.person.finish();
+        self.frustration.api.finish();
         self.all_models.sort();
         self.all_models.dedup();
         self.hosts.sort_by(|a, b| a.name.cmp(&b.name));
@@ -585,8 +614,11 @@ pub struct AgentFacts {
     pub from_card: bool,
     /// Prompts to its main session (omp statistics), oldest first.
     pub prompt_ts: Vec<i64>,
-    /// Of those: prompts omp flagged as frustrated.
+    /// Of those: prompts of a person that omp flagged as frustrated.
     pub flagged_ts: Vec<i64>,
+    /// Flagged prompts through the interface (not in `flaggedTs`).
+    #[serde(default)]
+    pub api_flagged_ts: Vec<i64>,
     /// Main-session responses that ended aborted / with an error.
     pub aborted_ts: Vec<i64>,
     pub error_ts: Vec<i64>,

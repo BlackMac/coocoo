@@ -32,6 +32,7 @@
     <li>
       <b>Flagged prompts:</b> omp's frustration signals (CAPS, swearing, anguish, negation, repetition, blame) on prompts a person wrote. Who
       wrote one comes from the usage log; without an entry there, everything counts except texts that begin like Coocoo's own messages.
+      Prompts via the API, from a person's other app or a program, are counted apart.
     </li>
   </ul>
 </details>

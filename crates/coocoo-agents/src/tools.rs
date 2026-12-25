@@ -1741,7 +1741,15 @@ fn usage_digest(report: &Value) -> Value {
         })
         .collect();
     let frustration = &report["frustration"];
-    let examples: Vec<&Value> = frustration["examples"].as_array().into_iter().flatten().take(FRUSTRATION_EXAMPLES).collect();
+    let flagged = |part: &Value| {
+        let examples: Vec<&Value> = part["examples"].as_array().into_iter().flatten().take(FRUSTRATION_EXAMPLES).collect();
+        json!({ "prompts": part["prompts"], "flagged": part["flagged"], "signals": part["signals"], "examples": examples })
+    };
+    // Through the API Coocoo cannot tell a person's prompts from a program's.
+    let mut frustrated = flagged(frustration);
+    if frustration.pointer("/api/prompts").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+        frustrated["viaApi"] = flagged(&frustration["api"]);
+    }
     json!({
         "cost": "API-equivalent USD (what the tokens would cost at API prices; subscriptions are billed differently)",
         "totals": totals(&report["totals"]),
@@ -1751,12 +1759,7 @@ fn usage_digest(report: &Value) -> Value {
         "agents": agents,
         "agentCount": report["agents"].as_array().map_or(0, Vec::len),
         "tools": report["tools"],
-        "frustration": {
-            "prompts": frustration["prompts"],
-            "flagged": frustration["flagged"],
-            "signals": frustration["signals"],
-            "examples": examples,
-        },
+        "frustration": frustrated,
         "hosts": hosts_digest(report),
     })
 }
@@ -2620,7 +2623,7 @@ Call it whenever you start on a new task (a new request from the user or a Kanba
 Write one or two sentences in the user's language: the goal and its scope, not your next step.";
 
 const INSIGHTS_DOC: &str = "Usage statistics of the Coocoo agents on all hosts: the same numbers as the Stats and Workflows tabs of the Coocoo UI. Sections: \
-`usage`: cost (API equivalent), tokens, requests, prompts, commits and finished cards, per model, project, agent (top 20 by cost) and tool, plus frustration signals with a few flagged prompts; \
+`usage`: cost (API equivalent), tokens, requests, prompts, commits and finished cards, per model, project, agent (top 20 by cost) and tool, plus frustration signals with a few flagged prompts (`viaApi`: apart, as a person or a program may have written them); \
 `tools`: calls, errors by class and cancelled calls per tool, omp version, model and host, with the period before (`prev`), over all omp sessions of a host; \
 `workflows`: KPIs, the agent journey (created → prompted → changed files → reviewed → committed → closed), Kanban flow, session shapes, frequent action sequences, feature usage and friction; \
 `friction`, `features`, `sequences`: only that part of `workflows`; \
@@ -2681,6 +2684,17 @@ mod tests {
         assert_eq!(without_login("https://me:t0ken@example.org/a@b.git"), "https://example.org/a@b.git");
         assert_eq!(without_login("https://example.org/x.git"), "https://example.org/x.git");
         assert_eq!(without_login("git@example.org:x.git"), "git@example.org:x.git");
+    }
+
+    #[test]
+    fn prompts_through_the_api_are_counted_apart() {
+        let part = |n: u64| json!({ "prompts": n, "flagged": 1, "signals": {}, "examples": [{ "text": "x" }] });
+        let mut frustration = part(4);
+        frustration["api"] = part(9);
+        let digest = usage_digest(&json!({ "frustration": frustration }));
+        assert_eq!((&digest["frustration"]["prompts"], &digest["frustration"]["viaApi"]), (&json!(4), &part(9)));
+        frustration["api"] = part(0);
+        assert_eq!(usage_digest(&json!({ "frustration": frustration }))["frustration"], part(4));
     }
 
     #[test]

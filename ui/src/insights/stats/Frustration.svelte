@@ -32,6 +32,8 @@
   let picked = $state<number | null>(null);
 
   const f = $derived(report.frustration);
+  /** Prompts through the API, shown apart: a person or a program may have written them. */
+  const api = $derived(f.api?.prompts ? f.api : null);
   const days = $derived(report.days);
   const written = (d: InsightDay) => d.personPrompts ?? d.prompts;
   const share = (i: number) => (written(days[i]) ? days[i].flagged / written(days[i]) : 0);
@@ -51,10 +53,11 @@
 
   /** The day whose prompts are listed: the clicked one, or the only one when a day filter is set. */
   const day = $derived(picked !== null && days.some((d) => d.start === picked) ? picked : days.length === 1 ? days[0].start : null);
-  const examples = $derived.by((): FlaggedPrompt[] => {
+  const examples = $derived.by((): (FlaggedPrompt & { api: boolean })[] => {
     if (day === null) return [];
     const end = addDays(day, 1);
-    return f.examples.filter((e) => e.ts >= day && e.ts < end);
+    const tag = (list: FlaggedPrompt[], api: boolean) => list.filter((e) => e.ts >= day && e.ts < end).map((e) => ({ ...e, api }));
+    return [...tag(f.examples, false), ...tag(api?.examples ?? [], true)].sort((a, b) => b.ts - a.ts);
   });
   const dayRow = $derived(days.find((d) => d.start === day));
 
@@ -81,10 +84,11 @@
     omp checks every prompt you send for frustration signals: <b>CAPS</b> (yelling), <b>swearing</b>, <b>anguish</b>, <b>negation</b>
     (“no, not that”), <b>repetition</b> (repeating an earlier prompt) and <b>blame</b>. A prompt with at least one signal is flagged.
     Share per day = flagged prompts / prompts. Only what a person wrote counts: messages and reports from agents, scheduled prompts,
-    started cards and Coocoo's own messages do not. Source: omp's <code>~/.omp/stats.db</code>; the prompt text shown here comes from there
+    started cards and Coocoo's own messages do not. <b>Via the API</b> are prompts from outside Coocoo's own apps: a person may have
+    written them in another app, or a program on its own. Coocoo cannot tell, so they are counted apart. Source: omp's <code>~/.omp/stats.db</code>; the prompt text shown here comes from there
     and is never written to Coocoo's usage log.
   {/snippet}
-  {#if f.prompts === 0}
+  {#if f.prompts === 0 && !api}
     <div class="none faint">No prompts in this period.</div>
   {:else}
     <div class="chart" bind:clientWidth={width}>
@@ -111,18 +115,26 @@
       {/if}
     </div>
     <div class="legend">
-      <span class="lead">{pct(f.flagged / f.prompts)} of prompts flagged <span class="faint">({f.flagged} of {f.prompts})</span></span>
+      <span class="lead"
+        >{f.prompts ? pct(f.flagged / f.prompts) : 'None'} of prompts flagged <span class="faint">({f.flagged} of {f.prompts})</span></span
+      >
       {#each Object.entries(SIGNALS) as [k, label] (k)}
         <span>{label} {f.signals[k as keyof FrustrationSignals]}</span>
       {/each}
       {#if peak >= 0 && day === null}<span class="faint">peak {shortDate(days[peak].start)} — click a day for its prompts</span>{/if}
     </div>
+    {#if api}
+      <div class="legend">
+        <span class="lead">Via the API: {pct(api.flagged / api.prompts)} flagged <span class="faint">({api.flagged} of {api.prompts})</span></span>
+        <span class="faint">by a person in another app or by a program; not in the chart</span>
+      </div>
+    {/if}
 
     {#if day !== null}
       <div class="examples">
         <div class="ehead">
           <b>{new Date(day).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</b>
-          <span class="faint">{dayRow?.flagged ?? 0} of {dayRow ? written(dayRow) : 0} prompts flagged</span>
+          <span class="faint">{dayRow?.flagged ?? 0} of {dayRow ? written(dayRow) : 0} prompts flagged{dayRow?.apiPrompts ? ` · via the API ${dayRow.apiFlagged ?? 0} of ${dayRow.apiPrompts}` : ''}</span>
           {#if picked !== null}<button class="link" onclick={() => (picked = null)}>Close</button>{/if}
         </div>
         {#each examples as e, k (k)}
@@ -137,12 +149,13 @@
                 >
               {/if}
               {#each e.signals as s (s)}<span class="sig">{signalLabel(s)}</span>{/each}
+              {#if e.api}<span class="faint">via the API</span>{/if}
             </div>
             <div class="text">{e.text}</div>
           </div>
         {:else}
           <div class="faint small">
-            {dayRow?.flagged ? `Only the newest ${f.examples.length} flagged prompts are kept for the list; none of them is from this day.` : 'No flagged prompts on this day.'}
+            {dayRow?.flagged || dayRow?.apiFlagged ? `Only the newest ${f.examples.length + (api?.examples.length ?? 0)} flagged prompts are kept for the list; none of them is from this day.` : 'No flagged prompts on this day.'}
           </div>
         {/each}
       </div>
@@ -161,6 +174,7 @@
     {:else}
       <div class="foot">No prompts</div>
     {/if}
+    {#if d.apiPrompts}<div class="row">Via the API<b>{d.apiFlagged ?? 0} of {d.apiPrompts}</b></div>{/if}
   </Tip>
 {/if}
 

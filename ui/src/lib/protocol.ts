@@ -1222,6 +1222,9 @@ export interface InsightDay {
   personPrompts?: number;
   /** Of `personPrompts`: those with a frustration signal. */
   flagged: number;
+  /** Prompts through the API (person or program), and the flagged ones among them. */
+  apiPrompts?: number;
+  apiFlagged?: number;
   cardsDone: number;
   cardsDoneApprox: number;
 }
@@ -1294,6 +1297,13 @@ export interface InsightAgentRow {
   dayCost: number[];
 }
 
+export interface FlaggedPrompts {
+  prompts: number;
+  flagged: number;
+  signals: FrustrationSignals;
+  examples: FlaggedPrompt[];
+}
+
 export interface FlaggedPrompt {
   ts: number;
   hostId: string;
@@ -1325,7 +1335,8 @@ export interface UsageReport {
   tools: { name: string; calls: number; errors: number }[];
   /** Prompts by local weekday (0 = Monday) × hour (0–23). */
   heatmap: number[][];
-  frustration: { prompts: number; flagged: number; signals: FrustrationSignals; examples: FlaggedPrompt[] };
+  /** Prompts a person wrote in Coocoo; `api`: through the API, by a person or a program. */
+  frustration: FlaggedPrompts & { api?: FlaggedPrompts };
   /** Models with requests in the period (ignores the model filter). */
   allModels: string[];
 }

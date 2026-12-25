@@ -166,9 +166,10 @@ never stores prompt texts, arguments, file contents or paths, stays on the host 
 over your own fleet links (and to the model provider of an *Analyze patterns* agent, which reads
 the aggregated numbers). Switch it off or delete it under *Hosts & Settings → Usage log*. The
 Stats tab itself reads omp's own `~/.omp/stats.db` (read-only); its frustration drill-down shows
-prompt texts from there, only of prompts a person wrote. For tool errors by omp version (agents ask with
-`coocoo_insights`), Coocoo also reads omp's session files, but keeps only versions, call ids and a
-rough class per error in `<data dir>/insights/tool-facts.json`.
+prompt texts from there, only of prompts a person wrote; prompts through the API, where Coocoo
+cannot tell a person from a program, are counted apart. For tool errors by omp version (agents ask
+with `coocoo_insights`), Coocoo also reads omp's session files, but keeps only versions, call ids
+and a rough class per error in `<data dir>/insights/tool-facts.json`.
 
 ## Project actions
 

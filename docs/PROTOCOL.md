@@ -815,7 +815,7 @@ compare? (default true: also the equally long period before `from`) }`.
 
 | Method | Params | Result |
 |---|---|---|
-| `insights.usage` | `InsightsQuery` | `UsageReport` — `hosts` (per host: `statsDb`, `syncedAt`, `schema` = omp's `rollup_version`, `statsError`, `logSince`, `logEnabled`), `totals` / `prev` (cost split input/output/cache read/cache write, tokens, requests, failed, aborted, prompts, commits, lines, agents, subagents, activeMs, activeDays, streak, cardsDone), `days` (every local day: cost/tokens/requests per model, commits, prompts, `personPrompts` (those a person wrote; absent from older hosts), flagged, cardsDone), `models` (cacheHit, ttft, tps, failed), `projects`, `agents` (cost by main/subagents/advisor, session files, commits with `match`, `dayCost`, `deleted`), `tools`, `heatmap` (weekday × hour prompts), `frustration` (`prompts` a person wrote and the `flagged` ones among them, with omp's signals; `examples` carry the prompt text, ≤ 400 chars), `allModels` |
+| `insights.usage` | `InsightsQuery` | `UsageReport` — `hosts` (per host: `statsDb`, `syncedAt`, `schema` = omp's `rollup_version`, `statsError`, `logSince`, `logEnabled`), `totals` / `prev` (cost split input/output/cache read/cache write, tokens, requests, failed, aborted, prompts, commits, lines, agents, subagents, activeMs, activeDays, streak, cardsDone), `days` (every local day: cost/tokens/requests per model, commits, prompts, `personPrompts` (those a person wrote; absent from older hosts), flagged, `apiPrompts`, `apiFlagged`, cardsDone), `models` (cacheHit, ttft, tps, failed), `projects`, `agents` (cost by main/subagents/advisor, session files, commits with `match`, `dayCost`, `deleted`), `tools`, `heatmap` (weekday × hour prompts), `frustration` (`prompts` a person wrote in Coocoo and the `flagged` ones among them, with omp's signals; `api`: the same for prompts through the API; `examples` carry the prompt text, ≤ 400 chars), `allModels` |
 | `insights.tools` | `InsightsQuery & { tool? }` | `ToolReport` — tool calls and errors by omp version, see “Tool errors” below: `tools` (per tool over all hosts: `calls`, `errors`, `cancelled`, `classes`, `prev`, and `hosts`/`versions`/`models` each split by that one property), `rows` (every combination of host, tool, version and model), `hosts` as in `insights.usage`, plus `unreadSessions` |
 | `insights.workflows` | `InsightsQuery` | `WorkflowReport` — `kpis` (agents started, prompts per agent, autonomy, needs-you wait, abort rate, agent → commit; with `prev`), `journey` and `kanban` funnels (count, median time to the next stage, `stuck` examples), `shapes`, `sequences` (3–5 step n-grams per agent or 30-min client session), `features`, `friction`, `lastAnalyze`, `logSince`, `events`/`reconstructed` counts. Examples are `ExampleRef { hostId, agentId?, projectId?, cardId?, label?, ts }` |
 | `insights.events` | `InsightsQuery & { limit? (10 000) }` | `{ events: InsightEvent[], truncated, hosts }` — the recorded log, oldest first, newest `limit` kept |
@@ -845,8 +845,13 @@ a text that begins like one of Coocoo's own messages (header of a message or rep
 restart, secret, daily round, card …) is not a person's, and neither is one whose nearest cause in
 the 10 minutes before is a schedule, a card or the start by another agent. What is left counts as a
 person's: prompts older than the log and text typed in a terminal outside Coocoo. omp checks a
-handoff note, Forum notice or the news of a coordinator's name in front of a prompt with it, so such a prompt counts but is never
-`flagged`.
+handoff note, a Forum notice or the news of a coordinator's name in front of a prompt with it, so
+such a prompt counts but is never `flagged`.
+
+A user's request without a `device` came through an interface: the OpenAI-compatible API or a
+WebSocket client that sends no `client` in `system.hello`. There a person's own app and a program
+prompting by itself look the same, so these prompts are never counted as a person's but apart:
+`frustration.api`, `apiPrompts`, `apiFlagged` and the friction signal `apiFlagged`.
 
 **Tool errors.** `insights.tools` counts the calls in omp's `tool_calls` over all omp sessions of a
 host, with subagents and sessions outside Coocoo; with `project` only those of its agents. omp's

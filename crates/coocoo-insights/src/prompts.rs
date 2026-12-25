@@ -1,4 +1,4 @@
-//! Which prompts a person wrote.
+//! Who wrote a prompt.
 //!
 //! omp's statistics hold every user message of a session, also those other agents, schedules and
 //! Coocoo itself sent. Only the usage log knows who caused a prompt, but not which of omp's rows
@@ -9,6 +9,9 @@
 //! 2. A text that begins like one of Coocoo's own messages ([`is_automatic`]): not a person's.
 //! 3. A cause shortly before that does not tell the length (a schedule's run, a started card, the
 //!    agent's creation) or whose text changed on the way: its actor decides.
+//!    Requests of a user without a device came through the interface (OpenAI-compatible API, a
+//!    WebSocket client that is not Coocoo's): a person writing in an app of their own and a server
+//!    prompting on its own look the same there, so they are told apart from both ([`Author::Api`]).
 //! 4. Nothing known (older than the log, log off, typed in a terminal): a person's.
 
 use std::collections::HashMap;
@@ -24,18 +27,29 @@ const SLACK_MS: i64 = 1_000;
 /// A schedule's run is recorded after its prompt was sent.
 const LATE_MS: i64 = 5_000;
 
+/// Who is behind a prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Author {
+    /// A person, in one of Coocoo's clients (or in a terminal, see the module docs).
+    Person,
+    /// Whoever uses the interface: a person or a program.
+    Api,
+    /// Another agent, a schedule or Coocoo itself.
+    Automatic,
+}
+
 /// Something that made Coocoo send an agent a prompt.
 pub struct Cause {
     ts: i64,
-    person: bool,
+    author: Author,
     /// Length of the prompt in characters, when recorded.
     chars: Option<u64>,
 }
 
 impl Cause {
     /// The creation of an agent, which usually comes with its first prompt.
-    pub fn created(ts: i64, person: bool) -> Self {
-        Self { ts, person, chars: None }
+    pub fn created(ts: i64, author: Author) -> Self {
+        Self { ts, author, chars: None }
     }
 }
 
@@ -45,17 +59,22 @@ pub fn causes(events: &[InsightEvent]) -> HashMap<&str, (Vec<Cause>, bool)> {
     for e in events.iter().filter(|e| e.ok) {
         let Some(agent) = e.agent_id.as_deref() else { continue };
         let meta = |key: &str| e.meta.get(key).and_then(|v| v.as_str());
-        let user = e.actor == Actor::User;
-        let (person, chars) = match e.kind.as_str() {
-            "agents.prompt" => (user, e.meta.get("chars").and_then(|v| v.as_u64())),
-            "prompt.daemon" => (false, e.meta.get("chars").and_then(|v| v.as_u64())),
-            "schedule.run" if meta("target") == Some("agent") && meta("outcome") == Some("started") => (false, None),
-            "boards.cardStart" | "boards.cardRefine" => (false, None),
-            "agent.created" => (user && meta("source") == Some("user"), None),
+        let author = match (e.actor, &e.device) {
+            (Actor::User, Some(_)) => Author::Person,
+            (Actor::User, None) => Author::Api,
+            _ => Author::Automatic,
+        };
+        let (author, chars) = match e.kind.as_str() {
+            "agents.prompt" => (author, e.meta.get("chars").and_then(|v| v.as_u64())),
+            "prompt.daemon" => (Author::Automatic, e.meta.get("chars").and_then(|v| v.as_u64())),
+            "schedule.run" if meta("target") == Some("agent") && meta("outcome") == Some("started") => (Author::Automatic, None),
+            "boards.cardStart" | "boards.cardRefine" => (Author::Automatic, None),
+            "agent.created" if meta("source") == Some("user") => (author, None),
+            "agent.created" => (Author::Automatic, None),
             _ => continue,
         };
         let entry = out.entry(agent).or_default();
-        entry.0.push(Cause { ts: e.ts, person, chars });
+        entry.0.push(Cause { ts: e.ts, author, chars });
         entry.1 |= e.kind == "agent.created";
     }
     out
@@ -69,16 +88,16 @@ pub struct Prompt<'a> {
     pub text: &'a str,
 }
 
-/// For each of one agent's `prompts` (oldest first) whether a person wrote it.
-pub fn by_person(prompts: &[Prompt], causes: &[Cause]) -> Vec<bool> {
+/// Who wrote each of one agent's `prompts` (oldest first).
+pub fn authors(prompts: &[Prompt], causes: &[Cause]) -> Vec<Author> {
     let mut used = vec![false; causes.len()];
     // The latest unused cause that fits.
     let mut take = |fits: &dyn Fn(&Cause) -> bool| {
         let i = (0..causes.len()).filter(|&i| !used[i] && fits(&causes[i])).max_by_key(|&i| causes[i].ts)?;
         used[i] = true;
-        Some(causes[i].person)
+        Some(causes[i].author)
     };
-    let exact: Vec<Option<bool>> = prompts
+    let exact: Vec<Option<Author>> = prompts
         .iter()
         .map(|p| {
             let text = without_notes(p.text);
@@ -92,17 +111,17 @@ pub fn by_person(prompts: &[Prompt], causes: &[Cause]) -> Vec<bool> {
         .iter()
         .zip(exact)
         .map(|(p, exact)| {
-            if let Some(person) = exact {
-                return person;
+            if let Some(author) = exact {
+                return author;
             }
             if is_automatic(without_notes(p.text)) {
-                return false;
+                return Author::Automatic;
             }
             take(&|c| {
                 let slack = if c.chars.is_some() { SLACK_MS } else { LATE_MS };
                 (p.ts - NEAR_MS..=p.ts + slack).contains(&c.ts)
             })
-            .unwrap_or(true)
+            .unwrap_or(Author::Person)
         })
         .collect()
 }
@@ -166,7 +185,8 @@ mod tests {
     const SECRET: &str = "Coocoo restarted your session: the secrets API_KEY, API_SECRET are now set as $API_KEY, $API_SECRET.";
 
     fn event(kind: &str, ts: i64, actor: Actor, meta: serde_json::Value) -> InsightEvent {
-        InsightEvent { ts, actor, meta: meta.as_object().cloned().unwrap_or_default(), ..InsightEvent::new(kind).agent("a1") }
+        let device = (actor == Actor::User).then(|| "desktop".to_owned());
+        InsightEvent { ts, actor, device, meta: meta.as_object().cloned().unwrap_or_default(), ..InsightEvent::new(kind).agent("a1") }
     }
 
     fn prompted(ts: i64, actor: Actor, text: &str) -> InsightEvent {
@@ -177,7 +197,20 @@ mod tests {
         let mut found = causes(events);
         let (causes, _) = found.remove("a1").unwrap_or_default();
         let prompts: Vec<Prompt> = prompts.iter().map(|&(ts, text)| Prompt { ts, chars: utf16(text), text }).collect();
-        by_person(&prompts, &causes)
+        authors(&prompts, &causes).into_iter().map(|a| a == Author::Person).collect()
+    }
+
+    #[test]
+    fn prompts_through_the_interface_are_neither() {
+        let api = |e: InsightEvent| InsightEvent { device: None, ..e };
+        let events = [
+            api(event("agent.created", T, Actor::User, json!({ "source": "user" }))),
+            api(prompted(T + 60_000, Actor::User, "Heartbeat")),
+            prompted(T + 120_000, Actor::User, "Heartbeat"),
+        ];
+        let found = causes(&events);
+        let prompts = [(T + 900, "hello"), (T + 60_100, "Heartbeat"), (T + 120_100, "Heartbeat")].map(|(ts, text)| Prompt { ts, chars: utf16(text), text });
+        assert_eq!(authors(&prompts, &found["a1"].0), [Author::Api, Author::Api, Author::Person]);
     }
 
     #[test]

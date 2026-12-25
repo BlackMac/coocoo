@@ -14,7 +14,7 @@ use crate::LocalContext;
 use crate::git;
 use crate::ledger::LedgerAgent;
 use crate::omp::{Db, Synced, UserRow};
-use crate::prompts::{self, Cause, Prompt};
+use crate::prompts::{self, Author, Cause, Prompt};
 use crate::report::*;
 use crate::time::{date, day_index, day_start, weekday_hour};
 
@@ -288,8 +288,8 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
             }
             match db.user_messages(lo, q.to, |f| sessions.main.contains_key(f)) {
                 Ok(rows) => {
-                    let persons = by_person(&rows, &sessions, &agents, &inp.events);
-                    for (u, person) in rows.into_iter().zip(persons) {
+                    let authors = authors(&rows, &sessions, &agents, &inp.events);
+                    for (u, author) in rows.into_iter().zip(authors) {
                         let Some(&ai) = sessions.main.get(&u.session_file) else { continue };
                         if !model_ok(u.model.as_deref()) {
                             continue;
@@ -300,9 +300,9 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
                         a.facts.prompt_ts.push(u.ts);
                         // omp looks for signals in the whole message: with a note of Coocoo's in
                         // front, which quotes earlier prompts, they say nothing about this one.
-                        let flagged = person && u.signals.any() && prompts::without_notes(&u.text).len() == u.text.len();
+                        let flagged = author != Author::Automatic && u.signals.any() && prompts::without_notes(&u.text).len() == u.text.len();
                         if flagged {
-                            a.facts.flagged_ts.push(u.ts);
+                            if author == Author::Person { &mut a.facts.flagged_ts } else { &mut a.facts.api_flagged_ts }.push(u.ts);
                         }
                         if !cur(u.ts) {
                             prev.prompts += 1;
@@ -318,16 +318,18 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
                         row.prompts += 1;
                         let (wd, hour) = weekday_hour(u.ts, tz);
                         heatmap[wd][hour] += 1;
-                        if !person {
-                            continue;
-                        }
-                        *row.person_prompts.get_or_insert(0) += 1;
-                        frustration.prompts += 1;
+                        let (f, day_prompts, day_flagged) = match author {
+                            Author::Automatic => continue,
+                            Author::Person => (&mut frustration.person, row.person_prompts.get_or_insert(0), &mut row.flagged),
+                            Author::Api => (&mut frustration.api, &mut row.api_prompts, &mut row.api_flagged),
+                        };
+                        *day_prompts += 1;
+                        f.prompts += 1;
                         if flagged {
-                            row.flagged += 1;
-                            frustration.flagged += 1;
-                            frustration.signals.add(&u.signals);
-                            frustration.examples.push(FlaggedPrompt {
+                            *day_flagged += 1;
+                            f.flagged += 1;
+                            f.signals.add(&u.signals);
+                            f.examples.push(FlaggedPrompt {
                                 ts: u.ts,
                                 host_id: host.clone(),
                                 agent_id: Some(a.id.clone()),
@@ -596,8 +598,8 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
     (report, facts)
 }
 
-/// For each of `rows` (oldest first) whether a person wrote it.
-fn by_person(rows: &[UserRow], sessions: &Sessions, agents: &[Agent], events: &[InsightEvent]) -> Vec<bool> {
+/// Who wrote each of `rows` (oldest first).
+fn authors(rows: &[UserRow], sessions: &Sessions, agents: &[Agent], events: &[InsightEvent]) -> Vec<Author> {
     let mut of_agent: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, u) in rows.iter().enumerate() {
         if let Some(&ai) = sessions.main.get(&u.session_file) {
@@ -605,16 +607,16 @@ fn by_person(rows: &[UserRow], sessions: &Sessions, agents: &[Agent], events: &[
         }
     }
     let mut causes = prompts::causes(events);
-    let mut out = vec![true; rows.len()];
+    let mut out = vec![Author::Person; rows.len()];
     for (ai, indices) in of_agent {
         let a = &agents[ai];
         let (mut causes, created) = causes.remove(a.id.as_str()).unwrap_or_default();
         if !created {
-            causes.push(Cause::created(a.created_at, a.parent_id.is_none()));
+            causes.push(Cause::created(a.created_at, if a.parent_id.is_none() { Author::Person } else { Author::Automatic }));
         }
         let prompts: Vec<Prompt> = indices.iter().map(|&i| Prompt { ts: rows[i].ts, chars: rows[i].chars, text: &rows[i].text }).collect();
-        for (i, person) in indices.into_iter().zip(prompts::by_person(&prompts, &causes)) {
-            out[i] = person;
+        for (i, author) in indices.into_iter().zip(prompts::authors(&prompts, &causes)) {
+            out[i] = author;
         }
     }
     out
@@ -696,6 +698,8 @@ mod tests {
             ("Coocoo restarted your session: the secret API_KEY is now set as $API_KEY.", 1),
             (quoting.as_str(), 1),
             (noted, 1),
+            ("NEIN, NICHT SO", 1),
+            ("Heartbeat", 0),
         ];
         for (i, (text, yelling)) in prompts.iter().enumerate() {
             conn.execute(
@@ -704,10 +708,11 @@ mod tests {
             )
             .unwrap();
         }
-        let logged = InsightEvent {
-            ts: T + 4 * 60_000 - 300,
+        let logged = |i: i64, device: Option<&str>| InsightEvent {
+            ts: T + i * 60_000 - 300,
             actor: coocoo_proto::insights::Actor::User,
-            ..InsightEvent::new("agents.prompt").agent("a").meta("chars", quoting.chars().count())
+            device: device.map(str::to_owned),
+            ..InsightEvent::new("agents.prompt").agent("a").meta("chars", prompts[i as usize].0.chars().count())
         };
         let inputs = Inputs {
             ctx: LocalContext { host_id: "h".into(), host_name: "h".into(), projects: Vec::new(), agents: Vec::new() },
@@ -725,7 +730,7 @@ mod tests {
             boards: Vec::new(),
             stats: path.clone(),
             db: Db::open(&path),
-            events: vec![logged],
+            events: vec![logged(4, Some("phone")), logged(6, None), logged(7, None)],
             log_since: None,
             log_enabled: true,
         };
@@ -733,10 +738,17 @@ mod tests {
         let (report, facts) = collect(&inputs, &q, Synced { at: None, error: None });
         std::fs::remove_file(&path).unwrap();
         assert_eq!(report.hosts[0].stats_error, None);
-        let f = &report.frustration;
-        assert_eq!((report.totals.prompts, f.prompts, f.flagged, f.signals.yelling), (6, 4, 2, 2));
+        let (f, api) = (&report.frustration.person, &report.frustration.api);
+        assert_eq!((report.totals.prompts, f.prompts, f.flagged, f.signals.yelling), (8, 4, 2, 2));
+        assert_eq!((api.prompts, api.flagged, api.signals.yelling, api.examples[0].text.as_str()), (2, 1, 1, prompts[6].0));
+        assert_eq!(report.days.iter().fold((0, 0), |a, d| (a.0 + d.api_prompts, a.1 + d.api_flagged)), (2, 1));
+        // An older host's answer has no `api`; today's keeps the shape older hosts read.
+        let json = serde_json::to_value(&report.frustration).unwrap();
+        assert_eq!((&json["prompts"], &json["api"]["prompts"]), (&serde_json::json!(4), &serde_json::json!(2)));
+        let old: Frustration = serde_json::from_value(serde_json::json!({ "prompts": 9, "flagged": 1, "signals": json["signals"], "examples": [] })).unwrap();
+        assert_eq!((old.person.prompts, old.api.prompts), (9, 0));
         assert_eq!(f.examples.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), [prompts[1].0, quoting.as_str()]);
-        assert_eq!(report.days.iter().map(|d| (d.prompts, d.person_prompts.unwrap(), d.flagged)).fold((0, 0, 0), |a, d| (a.0 + d.0, a.1 + d.1, a.2 + d.2)), (6, 4, 2));
-        assert_eq!((facts[0].prompt_ts.len(), facts[0].flagged_ts.len()), (6, 2));
+        assert_eq!(report.days.iter().map(|d| (d.prompts, d.person_prompts.unwrap(), d.flagged)).fold((0, 0, 0), |a, d| (a.0 + d.0, a.1 + d.1, a.2 + d.2)), (8, 4, 2));
+        assert_eq!((facts[0].prompt_ts.len(), facts[0].flagged_ts.len(), facts[0].api_flagged_ts.len()), (8, 2, 1));
     }
 }
