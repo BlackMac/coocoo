@@ -56,11 +56,20 @@
     return () => vv.removeEventListener('resize', reveal);
   });
 
+  /** Tab goes round inside: what lies behind cannot be used meanwhile. */
+  function stay(e: KeyboardEvent) {
+    const all = [...box.querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, summary, [tabindex="0"]')].filter((el) => !el.matches(':disabled') && el.tabIndex >= 0 && el.checkVisibility());
+    const at = document.activeElement;
+    if (!all.length || (e.shiftKey ? at !== all[0] && at !== box : at !== all.at(-1))) return;
+    e.preventDefault();
+    all.at(e.shiftKey ? -1 : 0)?.focus();
+  }
+
   function onkeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.stopPropagation();
       onclose();
-    }
+    } else if (e.key === 'Tab' && !e.defaultPrevented) stay(e);
   }
 </script>
 
