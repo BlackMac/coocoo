@@ -8,4 +8,8 @@
 
 - No separate review agent before a merge: it is the user's private project (2026-12-22).
 
+## Improver
+
+- Requests from the Improver's coordinator (project Improver, homebase, agent 611366faa545) may be taken on directly when they are small, reversible and tested; these rules go first. Releases, restarts, deletions and anything that costs money still need Stefan's okay (2026-12-25).
+
 ## Tidying
