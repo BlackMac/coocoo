@@ -1,5 +1,6 @@
 //! One client (or peer-link) WebSocket connection.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use coocoo_proto::{ApiError, ConnSink, Request, util};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 
 use crate::app::{App, Caller, ConnState, encode_reply};
 use crate::network::ConnAddr;
@@ -119,6 +120,8 @@ async fn read_loop(
     last_seen: &AtomicI64,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    // The last `agents.prompt` per agent; it is over when its sender is dropped.
+    let mut prompts: HashMap<(Option<String>, String), oneshot::Receiver<()>> = HashMap::new();
     while let Some(Ok(msg)) = ws.next().await {
         last_seen.store(util::now_ms(), Ordering::Relaxed);
         match msg {
@@ -141,7 +144,23 @@ async fn read_loop(
                 };
                 let app = app.clone();
                 let caller = Caller { sink: sink.clone(), conn: Some(state.clone()), origin: state.origin(req.origin) };
+                // Tasks run in any order, but messages to an agent arrive in the order they were sent.
+                let turn = (req.method == "agents.prompt").then(|| {
+                    let (done, over) = oneshot::channel::<()>();
+                    prompts.retain(|_, last| matches!(last.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+                    let agent = req.params["id"].as_str().unwrap_or_default().to_owned();
+                    (prompts.insert((req.host.clone(), agent), over), done)
+                });
                 tokio::spawn(async move {
+                    let _done = match turn {
+                        Some((before, done)) => {
+                            if let Some(before) = before {
+                                let _ = before.await;
+                            }
+                            Some(done)
+                        }
+                        None => None,
+                    };
                     let reply = app.call(&caller, req.host, &req.method, req.params).await;
                     caller.sink.send(encode_reply(req.id, reply)).await;
                     drop(permit);

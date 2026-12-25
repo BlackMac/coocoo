@@ -243,6 +243,9 @@ pub(crate) struct Shared {
 	v2:    AtomicBool,
 	tools: Mutex<Vec<HostTool>>,
 	uris:  Mutex<Vec<HostUri>>,
+	/// The last call per tool and [`HostTool::in_order`] key: it ends when the
+	/// sender is dropped.
+	calls: Mutex<HashMap<(String, String), Receiver<()>>>,
 }
 
 impl Shared {
@@ -566,7 +569,20 @@ impl Shared {
 		};
 		let context =
 			HostToolContext { tool_call_id, request_id: id, cancelled, shared: Arc::clone(self) };
+		// Queued here, on the reader thread: threads start in any order.
+		let turn = tool.order_key(&arguments).map(|key| {
+			let (done, ended) = mpsc::channel::<()>();
+			let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+			calls.retain(|_, last| !matches!(last.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+			(calls.insert((tool_name, key), ended), done)
+		});
 		thread::spawn(move || {
+			let _done = turn.map(|(before, done)| {
+				if let Some(before) = before {
+					let _ = before.recv();
+				}
+				done
+			});
 			let outcome = catch_unwind(AssertUnwindSafe(|| tool.run(arguments, &context)));
 			let shared = &context.shared;
 			let id = context.request_id.clone();
@@ -816,6 +832,7 @@ impl Client {
 			v2:    AtomicBool::new(false),
 			tools: Mutex::new(Vec::new()),
 			uris:  Mutex::new(Vec::new()),
+			calls: Mutex::new(HashMap::new()),
 		});
 		let writer_shared = Arc::downgrade(&shared);
 		let writer: Box<dyn Write + Send> = Box::new(writer);
@@ -908,16 +925,22 @@ impl Client {
 		self.default_timeout = timeout;
 	}
 
-	fn next_id(&self) -> String {
+	/// A request id for [`Self::call_as`], unique in this client.
+	pub fn next_id(&self) -> String {
 		format!("req_{}", self.next_id.fetch_add(1, Ordering::Relaxed))
 	}
 
 	/// Sends `command` and waits for its response. The deadline covers both
 	/// the write and the response.
 	pub fn call<C: Command>(&self, command: &C) -> Result<C::Output, Error> {
-		let id = self.next_id();
+		self.call_as(&self.next_id(), command)
+	}
+
+	/// [`Self::call`] with an id of [`Self::next_id`], for a caller that has to
+	/// know it before the first frame about it (`prompt_result`) can arrive.
+	pub fn call_as<C: Command>(&self, id: &str, command: &C) -> Result<C::Output, Error> {
 		let timeout = C::TIMEOUT_MS.map_or(self.default_timeout, Duration::from_millis);
-		let response = self.request(&id, C::NAME, &encode_command(&id, command)?, timeout)?;
+		let response = self.request(id, C::NAME, &encode_command(id, command)?, timeout)?;
 		Ok(C::decode(response.data)?)
 	}
 

@@ -25,12 +25,14 @@ pub type HostToolError = Box<dyn std::error::Error + Send + Sync>;
 type Handler = dyn Fn(Map<String, Value>, &HostToolContext) -> Result<HostToolOutput, HostToolError>
 	+ Send
 	+ Sync;
+type OrderKey = dyn Fn(&Map<String, Value>) -> Option<String> + Send + Sync;
 
 /// A tool definition plus the handler that runs it on the host.
 #[derive(Clone)]
 pub struct HostTool {
 	definition: HostToolDefinition,
 	handler:    Arc<Handler>,
+	order:      Option<Arc<OrderKey>>,
 }
 
 impl HostTool {
@@ -56,11 +58,22 @@ impl HostTool {
 				reads_skill_uris: Some(false),
 			},
 			handler:    Arc::new(handler),
+			order:      None,
 		}
 	}
 
 	pub fn label(mut self, label: impl Into<String>) -> Self {
 		self.definition.label = Some(label.into());
+		self
+	}
+
+	/// Calls of this tool with the same `key` run one after another, in the
+	/// order the server made them; `None` runs at once.
+	pub fn in_order(
+		mut self,
+		key: impl Fn(&Map<String, Value>) -> Option<String> + Send + Sync + 'static,
+	) -> Self {
+		self.order = Some(Arc::new(key));
 		self
 	}
 
@@ -83,6 +96,10 @@ impl HostTool {
 	/// The definition sent with `set_host_tools`.
 	pub fn definition(&self) -> &HostToolDefinition {
 		&self.definition
+	}
+
+	pub(crate) fn order_key(&self, arguments: &Map<String, Value>) -> Option<String> {
+		self.order.as_ref().and_then(|key| key(arguments))
 	}
 
 	pub(crate) fn run(

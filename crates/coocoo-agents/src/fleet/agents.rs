@@ -165,6 +165,8 @@ impl Agents {
     pub(super) async fn fleet_agent_stop(&self, p: AgentStopParams) -> ApiResult<Value> {
         let role = self.fleet_caller()?;
         let agent = self.get(&p.agent_id)?;
+        // Before the turn ends: a message omp drops with it is not sent again.
+        self.hold_outbox(&agent).await;
         if agent.id == role.agent_id {
             return Err(ApiError::invalid("that is yourself: end your turn by answering"));
         }

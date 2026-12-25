@@ -23,7 +23,7 @@ use crate::relay::{By, End};
 use crate::state::{Agent, ContextMode, Delivery, Life, PendingPrompt, State};
 use crate::timeline;
 use crate::title::{self, TitleFrom};
-use crate::{Agents, branch, transcript, usage, write_meta};
+use crate::{Agents, branch, outbox, transcript, usage, write_meta};
 
 /// `agents.models` cache lifetime.
 const MODELS_TTL: Duration = Duration::from_secs(600);
@@ -577,12 +577,16 @@ impl Agents {
         state.title_from = Some(title_from);
         if prompt.is_some() || !p.images.is_empty() {
             let images = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
-            state.pending.push(PendingPrompt { message: prompt.unwrap_or_default(), images, delivery: Delivery::FollowUp });
+            state.outbox.push(PendingPrompt { message: prompt.unwrap_or_default(), images, delivery: Delivery::FollowUp }, false);
             state.begin_prompt();
         }
         let agent = Arc::new(Agent::new(self.root.join(&id), state));
         let persisted = agent.clone();
-        tokio::task::spawn_blocking(move || write_meta(&persisted)).await.map_err(ApiError::internal)?;
+        let written = move || {
+            write_meta(&persisted);
+            outbox::save(&persisted);
+        };
+        tokio::task::spawn_blocking(written).await.map_err(ApiError::internal)?;
         self.agents.write().insert(id, agent.clone());
         self.watch(p.report.as_deref(), &agent);
         self.announce_newcomer(&agent);
@@ -610,7 +614,7 @@ impl Agents {
             let me = self.clone();
             tokio::spawn(async move {
                 // Failures are recorded on the agent (status error + timeline item).
-                let _ = me.ensure_live(&agent).await;
+                me.start_agent(&agent).await;
             });
         }
         Ok(summary)
@@ -676,6 +680,9 @@ impl Agents {
         }
         let images: Option<Vec<ImageContent>> = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
         let slash = p.message.trim_start().starts_with('/');
+        let queued;
+        // Until omp has it: the next message goes after it.
+        let _turn = agent.sending.lock().await;
         {
             // Prompts are accepted one at a time, so none lands between two sessions.
             let _gate = agent.prompt_gate.lock().await;
@@ -693,6 +700,7 @@ impl Agents {
                 st.title_from_first(&p.message);
                 let had_session = st.summary.session_file.is_some();
                 let fresh = st.fresh_start(context, slash, now_ms())?;
+                queued = delivery == Delivery::FollowUp && st.busy();
                 if !matches!(p.trigger, Some("report" | RESTART)) {
                     st.news = None;
                 }
@@ -725,26 +733,20 @@ impl Agents {
         if watched {
             p.message.push_str(crate::tools::REPORTED_NOTE);
         }
-        if let Err(err) = self.deliver(&agent, PendingPrompt { message: p.message, images, delivery }).await {
+        // Told that the restart is over, an agent goes on with its task before it gets what waits.
+        let first = p.trigger == Some(RESTART);
+        if let Err(err) = self.deliver(&agent, PendingPrompt { message: p.message, images, delivery }, first).await {
             self.unwatch(p.report.as_deref());
             return Err(err);
         }
-        Ok(if p.report.is_some() { json!({ "watched": watched }) } else { json!({}) })
-    }
-
-    /// Send a prompt whose `outstanding` slot is reserved (`State::begin_prompt`), starting the
-    /// agent's process first when it has none.
-    pub(crate) async fn deliver(self: &Arc<Self>, agent: &Arc<Agent>, prompt: PendingPrompt) -> ApiResult<()> {
-        self.changed(agent);
-        let client = match self.ensure_live(agent).await {
-            Ok(client) => client,
-            Err(err) => {
-                agent.state.lock().cancel_prompt();
-                self.changed(agent);
-                return Err(err);
-            }
-        };
-        self.send_prompt(agent, client, prompt).await
+        let mut result = json!({});
+        if queued {
+            result["queued"] = json!(true);
+        }
+        if p.report.is_some() {
+            result["watched"] = json!(watched);
+        }
+        Ok(result)
     }
 
     /// Prompt (or queue a follow-up for) agent `id` with plain text.
@@ -809,6 +811,7 @@ impl Agents {
     async fn abort(&self, p: IdParams) -> ApiResult<Value> {
         let agent = self.get(&p.id)?;
         if let Some(client) = agent.client() {
+            self.hold_outbox(&agent).await;
             call(client, AbortCommand {}).await?;
         }
         Ok(json!({}))
@@ -817,9 +820,27 @@ impl Agents {
     /// Withdraw a steering or follow-up message the agent has not received yet.
     async fn remove_queued(&self, p: RemoveQueuedParams) -> ApiResult<Value> {
         let agent = self.get(&p.id)?;
-        let Some(client) = agent.client() else { return Ok(json!({ "removed": false })) };
-        let result = call(client, RemoveQueuedMessageCommand { message: p.message, queue: p.queue }).await?;
-        Ok(json!({ "removed": result.removed }))
+        let client = agent.client();
+        let ours = {
+            let mut st = agent.state.lock();
+            let ours = st.outbox.withdraw(&p.message);
+            if let Some((_, false)) = ours {
+                st.cancel_prompt();
+            }
+            ours
+        };
+        let removed = match (&ours, client) {
+            (Some((_, false)), _) => Ok(true),
+            (_, Some(client)) => call(client, RemoveQueuedMessageCommand { message: p.message, queue: p.queue }).await.map(|result| result.removed),
+            _ => Ok(false),
+        };
+        if let Some((id, _)) = ours {
+            agent.state.lock().outbox.withdrawn(&id, matches!(removed, Ok(true)));
+            let persisted = agent.clone();
+            let _ = tokio::task::spawn_blocking(move || outbox::save(&persisted)).await;
+            self.changed(&agent);
+        }
+        Ok(json!({ "removed": removed? }))
     }
 
     /// `agents.respond`: the user answers a dialog in agent `p.id`'s chat, or a copy of another

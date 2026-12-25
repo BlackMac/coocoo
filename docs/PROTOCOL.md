@@ -218,9 +218,9 @@ fails, nothing hibernates in that round.
 | `agents.list` | `{ projectId? }` | `AgentSummary[]` |
 | `agents.get` | `{ id }` | `AgentDetail` |
 | `agents.create` | `{ projectId?, cwd?, title?, prompt?, images?: ImageInput[], worktree?: bool \| { branch?, base? }, model?, thinking?, parentId? }` | `AgentSummary` — one of `projectId`/`cwd` required; `images` go with the first prompt (alone when there is no `prompt`); `unavailable` while the daemon drains for a restart. Without `branch` the worktree's branch is `coocoo/<words>-<first 4 chars of the agent id>`, the words picked by omp's `smol` model from the given title and the prompt (`omp -p --model @smol`, up to 20 s), e.g. `coocoo/fix-login-timeout-1a2b`; when that fails or answers no name, the words come from the title (given, else the prompt's first line; card agents: the card title), e.g. `coocoo/git-status-push-pr-1a2b`. Either way lowercase ASCII words (ä/ö/ü/ß transliterated), at most 40 chars; `coocoo/<agent id>` without a usable title |
-| `agents.prompt` | `{ id, message, mode?: "auto" \| "steer" \| "aside" \| "followUp", images?: ImageInput[], context?: "keep" \| "auto" \| "fresh", handoff?: "auto" \| "none" }` | `{}` — `context`: whether the prompt starts a new task in a fresh omp session, see “Fresh context” below (default `keep`); `handoff: "none"` starts that session without Coocoo's handoff note. `auto`: prompt when idle, follow-up when running; `steer` interrupts a running turn after its running tool call (the step's remaining tool calls are skipped); `aside` reaches it at the next step without interrupting or skipping anything (no queue chip); idle agents start a turn in every mode; wakes hibernated agents; `unavailable` while the daemon drains for a restart (running agents are asked to pause, see ARCHITECTURE.md). A message over 200 kB (any prompt the daemon sends, also the first one of `agents.create`) is saved in full to `<agent dir>/messages/<ms>.txt`; the agent gets the path with the first and last 4 kB, and a `notice` item says where it went |
+| `agents.prompt` | `{ id, message, mode?: "auto" \| "steer" \| "aside" \| "followUp", images?: ImageInput[], context?: "keep" \| "auto" \| "fresh", handoff?: "auto" \| "none" }` | `{ queued? }` — `queued: true`: a follow-up of the turn the agent is in, which it reads once that ends; what happens to an accepted message is under “Delivery of messages” below. `context`: whether the prompt starts a new task in a fresh omp session, see “Fresh context” below (default `keep`); `handoff: "none"` starts that session without Coocoo's handoff note. `auto`: prompt when idle, follow-up when running; `steer` interrupts a running turn after its running tool call (the step's remaining tool calls are skipped); `aside` reaches it at the next step without interrupting or skipping anything (no queue chip); idle agents start a turn in every mode; wakes hibernated agents; `unavailable` while the daemon drains for a restart (running agents are asked to pause, see ARCHITECTURE.md). A message over 200 kB (any prompt the daemon sends, also the first one of `agents.create`) is saved in full to `<agent dir>/messages/<ms>.txt`; the agent gets the path with the first and last 4 kB, and a `notice` item says where it went |
 | `agents.abort` | `{ id }` | `{}` |
-| `agents.removeQueued` | `{ id, queue: "steering" \| "followUp", message }` | `{ removed }` — withdraws a queued steer or follow-up before the agent gets it; `message` is the entry's text as `AgentDetail.queuedSteering`/`queuedFollowUp` lists it. The first `AgentDetail.queuedLiveSteered` steering entries already reached the running model and cannot be removed. `removed: false` once it was delivered (or the process is gone) |
+| `agents.removeQueued` | `{ id, queue: "steering" \| "followUp", message }` | `{ removed }` — withdraws a queued steer or follow-up before the agent gets it; `message` is the entry's text as `AgentDetail.queuedSteering`/`queuedFollowUp` lists it. The first `AgentDetail.queuedLiveSteered` steering entries already reached the running model and cannot be removed. `removed: false` once it was delivered. Without a process it withdraws a message waiting for the next one |
 | `agents.respond` | `{ id, requestId, response }` | `{}` — see `UiRequest` docs for `response` shapes; for a `secret` request only `{ cancelled: true }` (decline) is accepted, the value goes through `secrets.provide`; a copy passed on (`UiRequest.relay`, see `coordinators`) answers the original, also on a linked host (`relay.hostId`; `unavailable` while that is offline), first answer wins (an error once it was answered elsewhere). `forbidden` for agents, as is `secrets.provide` |
 | `agents.timeline` | `{ id, before?: seq, limit? (200) }` | `TimelinePage` — a `user` item's `images` (`TimelineImage[]`: `name`, `mime`, `size`, `width?`, `height?`) are the message's images as the agent got them (omp scales them to at most 1568 px and usually re-encodes them as WebP); a `tool` item's `images` are the images of its result (browser screenshots, image files the agent read), likewise as the agent got them. A tool item that started subagents also carries the images their tool calls returned (`subagent`: its id, `toolCall`: the call's item id in `agents.subagentTimeline`, `title`: the call's intent or tool name), read from their session files (omp's blob store for `blob:sha256:` data) on each update of the item, so they arrive while the subagents run. Fetch each with `agents.image`. Items from before images were stored end in `[N image(s)]` (tool output: `[image]`) instead |
 | `agents.output` | `{ id }` | `{ status: AgentStatus, text: String?, requests: UiRequest[] }` — full last assistant text and the agent's open dialogs |
@@ -258,6 +258,28 @@ fails, nothing hibernates in that round.
 Titles that are too long are shortened after a whole word with “…” (also schedules, 100 characters);
 only a single longer word is cut. Cards refuse them, see `boards`. For agents from 0.25 or earlier `titleFrom` is absent:
 their title counts as provisional only if it is exactly what their first message made it.
+
+**Delivery of messages.** `agents.prompt` returns once omp has acknowledged the message, or once it
+waits behind another one whose turn omp still prepares (it may compact the context first). From
+then on Coocoo answers for it: it stays in the agent's `outbox.json` until it shows up in the
+session, whoever sent it (the user, an agent, a report, a schedule, a card).
+
+- **Order**: messages to an agent go to omp one after another in the order they came in; those of
+  one connection, and `coocoo_send` calls of one agent, keep the order they were sent in. `steer`
+  and `aside` still overtake a waiting follow-up, that is what they are for.
+- **Dropped by omp**: a message whose `prompt_result` arrives although the agent never read it (not
+  in the event stream, not in the session file) is sent once more. If that fails too, if omp gives
+  an error, or if the user stopped the agent before it read the message, the chat gets an `error`
+  item “Message not delivered: …” with the text; except after a stop the agent also shows
+  the error in `AgentSummary.error`, and so do the reports on that turn.
+- **End of the process**: unread messages survive it. After a crash, or a restart or crash of the
+  daemon, the agent is started again for them. Messages left when the agent was stopped or
+  hibernated do not wake it: they go out in front of its next message and are listed in
+  `AgentDetail.queuedSteering`/`queuedFollowUp` until then.
+- **Failed start**: when a new agent cannot start, its first prompt ends as “not delivered” in the
+  chat; `agents.prompt` returns the error instead.
+- **Slash commands** are followed only until omp acknowledges them: they leave no message in the
+  session that could be checked.
 
 **Fresh context.** A session re-reads its whole context on every request, and after a pause
 writes it into the provider's prompt cache again, although a new task rarely needs the earlier

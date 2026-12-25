@@ -106,6 +106,7 @@ impl Agents {
         let agent = self.get(id)?;
         self.refuse_while_draining()?;
         let gone = || ApiError::conflict("there is no fresh start to take back");
+        let _turn = agent.sending.lock().await;
         let prompt = {
             let _gate = agent.prompt_gate.lock().await;
             {
@@ -122,6 +123,10 @@ impl Agents {
                 let mut st = agent.state.lock();
                 let images = st.cut_images.take();
                 let cut = st.rejoin_session(now_ms()).ok_or_else(gone)?;
+                // Sent below, whether the fresh session had read it or not.
+                let plain = |message: &str| message.trim_end_matches(crate::tools::REPORTED_NOTE).to_owned();
+                let prompt = plain(&cut.prompt);
+                st.outbox.retain(|e| plain(&e.message) != prompt);
                 st.begin_prompt();
                 (cut, images)
             };
@@ -129,7 +134,7 @@ impl Agents {
         };
         self.push_item(&agent, ItemKind::Notice, "Back to the full context: the earlier session continues".to_owned()).await;
         self.record_agent(&agent, "context.keep", |event| event);
-        self.deliver(&agent, prompt).await?;
+        self.deliver(&agent, prompt, false).await?;
         Ok(agent.summary())
     }
 

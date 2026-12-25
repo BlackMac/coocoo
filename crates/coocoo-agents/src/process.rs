@@ -17,8 +17,8 @@ use coocoo_proto::{
     TodoTask, UiRequest, events,
 };
 use omp_rpc::{
-    Client, ClientOptions, Command, ContextUsage, Event, GetSessionStatsCommand, GetStateCommand, ImageContent, PromptAck, SessionState,
-    SessionStats, SetAskDialogCommand, SetSubagentSubscriptionCommand, SubagentSubscriptionLevel,
+    Client, ClientOptions, Command, ContextUsage, Event, GetSessionStatsCommand, GetStateCommand, ImageContent, PromptAck, PromptStatus,
+    SessionState, SessionStats, SetAskDialogCommand, SetSubagentSubscriptionCommand, SubagentSubscriptionLevel,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ use crate::Agents;
 use crate::mapper::{Effect, Mapper, Sink};
 use crate::transcript::{FoundImage, ImageScan};
 use crate::secret::Redactor;
+use crate::outbox::{self, Outgoing};
 use crate::state::{Agent, Delivery, Life, PendingPrompt, Proc, State, Turn};
 use crate::title::TitleFrom;
 
@@ -509,7 +510,7 @@ impl Agents {
 
         let client = Arc::new(spawned.client);
         self.name_fresh_session(agent, &client, resume).await;
-        let (generation, pending, model_change) = {
+        let (generation, waiting, model_change) = {
             let mut st = agent.state.lock();
             st.generation += 1;
             st.proc = Some(Proc { client: client.clone(), pid: client.pid().unwrap_or(0), redactor: secrets.redactor.clone(), stamp: spawned.stamp, _cgroup: spawned.cgroup });
@@ -520,7 +521,7 @@ impl Agents {
             }
             let model_change = spawned.state.map(|s| apply_session_state(&mut st, s)).unwrap_or_default();
             st.sync();
-            (st.generation, std::mem::take(&mut st.pending), model_change)
+            (st.generation, st.outbox.due(), model_change)
         };
         let me = self.clone();
         let thread_agent = agent.clone();
@@ -549,10 +550,9 @@ impl Agents {
         self.changed(agent);
         self.ensure_hibernator();
 
-        for prompt in pending {
-            if let Err(err) = self.send_prompt(agent, client.clone(), prompt).await {
-                self.push_item(agent, ItemKind::Error, format!("Prompt not delivered: {}", err.message)).await;
-            }
+        if waiting {
+            // Unless whoever started the process sends it, holding `agent.sending`.
+            self.wake_waiting(agent, false);
         }
         Ok(client)
     }
@@ -616,9 +616,18 @@ impl Agents {
     /// The first prompt of a fresh session carries the handoff note in front
     /// ([`crate::handoff`]), and any prompt what mentions the agent in the Forum; both stay for
     /// the next prompt when this one does not reach the agent.
-    pub(crate) async fn send_prompt(&self, agent: &Arc<Agent>, client: Arc<Client>, prompt: PendingPrompt) -> ApiResult<()> {
+    ///
+    /// `entry`: its place in the outbox ([`crate::outbox`]), which then follows it; one that was
+    /// sent before goes out as it did then.
+    pub(crate) async fn send_prompt(&self, agent: &Arc<Agent>, client: Arc<Client>, prompt: PendingPrompt, entry: Option<&Outgoing>) -> ApiResult<()> {
         let slash = prompt.message.trim_start().starts_with('/').then(|| (agent.timeline.lock().alloc(), prompt.message.trim().to_owned()));
-        let message = match self.shorten_long_message(agent, prompt.message).await {
+        let earlier = entry.and_then(|entry| entry.sent.as_ref()).map(|sent| sent.text.clone());
+        let repeated = earlier.is_some();
+        let message = match earlier {
+            Some(text) => Ok(text),
+            None => self.shorten_long_message(agent, prompt.message).await,
+        };
+        let message = match message {
             Ok(message) => message,
             Err(err) => {
                 agent.state.lock().cancel_prompt();
@@ -626,7 +635,7 @@ impl Agents {
                 return Err(err);
             }
         };
-        let (note, mentions, renamed) = if slash.is_none() {
+        let (note, mentions, renamed) = if slash.is_none() && !repeated {
             let mut st = agent.state.lock();
             let renamed = std::mem::take(&mut st.renamed).then(|| st.summary.title.clone());
             (st.handoff.take(), std::mem::take(&mut st.mentions), renamed)
@@ -642,8 +651,28 @@ impl Agents {
             Some(note) => crate::handoff::wrap(note, &message),
             None => message,
         };
+        let request = client.next_id();
+        if let Some(entry) = entry {
+            // Written down first: omp may start on it before it answers, and the daemon may die.
+            {
+                let mut st = agent.state.lock();
+                let opening = !st.streaming;
+                st.outbox.launch(&entry.id, &message, &request, opening);
+            }
+            let persisted = agent.clone();
+            let _ = tokio::task::spawn_blocking(move || outbox::save(&persisted)).await;
+        }
         let command = Prompt { message, images: prompt.images, delivery: prompt.delivery };
-        let result = call(client, command).await;
+        let sent = tokio::task::spawn_blocking(move || client.call_as(&request, &command)).await.map_err(join_error);
+        let result = match sent {
+            // omp has it and is slow to say so; the outbox learns what becomes of it.
+            Ok(Err(omp_rpc::Error::Timeout { .. })) if entry.is_some() && slash.is_none() => {
+                tracing::warn!(agent = %agent.id, "omp has not acknowledged a prompt in time");
+                Ok(PromptAck { agent_invoked: None })
+            }
+            Ok(sent) => sent.map_err(client_error),
+            Err(err) => Err(err),
+        };
         if matches!(&result, Ok(ack) if ack.agent_invoked != Some(false)) {
             if !mentions.is_empty() {
                 let told = format!("With this message the agent learned of its mentions in the Forum:\n{}", mentions.join("\n"));
@@ -659,7 +688,17 @@ impl Agents {
         }
         match &result {
             Ok(ack) if ack.agent_invoked == Some(false) => {
-                agent.state.lock().cancel_prompt();
+                {
+                    let mut st = agent.state.lock();
+                    st.cancel_prompt();
+                    if let Some(entry) = entry {
+                        st.outbox.take(&entry.id);
+                    }
+                }
+                if entry.is_some() {
+                    let persisted = agent.clone();
+                    let _ = tokio::task::spawn_blocking(move || outbox::save(&persisted)).await;
+                }
                 if let Some((seq, text)) = slash {
                     let item = TimelineItem {
                         seq,
@@ -727,7 +766,7 @@ impl Agents {
             Some(detail) => format!("omp exited unexpectedly: {detail}"),
             None => "omp exited unexpectedly".to_owned(),
         };
-        let (proc, requests) = {
+        let (proc, requests, waiting) = {
             let mut st = agent.state.lock();
             if st.generation != generation || st.deleted {
                 return;
@@ -737,15 +776,21 @@ impl Agents {
             st.summary.unread = true;
             st.summary.last_activity_at = now_ms();
             st.sync();
-            taken
+            (taken.0, taken.1, st.outbox.due())
         };
         tracing::warn!(agent = %agent.id, %message, "agent process crashed");
         // Reaps the process group; this is a plain thread, so blocking is fine.
         drop(proc);
         self.record_agent(agent, "agent.crash", |event| event);
         self.requests_dropped(agent, &requests);
-        self.push_item_blocking(agent, ItemKind::Error, format!("{message}. Send a message to resume the session."));
+        let next = if waiting { "Starting it again for what it had not read yet." } else { "Send a message to resume the session." };
+        self.push_item_blocking(agent, ItemKind::Error, format!("{message}. {next}"));
         self.changed(agent);
+        if waiting {
+            // The end of that turn is reported, unless nothing is left to send.
+            self.wake_waiting(agent, true);
+            return;
+        }
         self.run_ended(agent);
         self.report_turn_end(agent, None);
     }
@@ -1030,8 +1075,10 @@ impl Sink for LiveSink<'_> {
                 let mut started = false;
                 if self.update(|st| {
                     started = st.on_agent_start();
+                    st.outbox.turn_began();
                     true
                 }) {
+                    agents.wake_if_due(agent);
                     if started {
                         agents.record_agent(agent, "turn.start", |event| event);
                     }
@@ -1039,7 +1086,22 @@ impl Sink for LiveSink<'_> {
                     agents.deliver_notices(agent);
                 }
             }
-            Effect::PromptResult { status, settled, error } => {
+            Effect::Read(text) => {
+                let mut ours = false;
+                self.update(|st| {
+                    ours = st.outbox.seen(&text);
+                    ours
+                });
+                if ours {
+                    outbox::save(agent);
+                    // It may have opened its turn inside a run that was going on.
+                    agents.wake_if_due(agent);
+                }
+            }
+            Effect::PromptResult { request, status, settled, error } => {
+                // Dropped by omp and sent again: that is no outcome of the turn.
+                let again = self.update(|_| true) && agents.prompt_over(agent, request.as_deref(), Some(status), settled, error.as_deref());
+                let status = if again { PromptStatus::Completed } else { status };
                 let (mut started, mut finished, mut ended) = (false, false, None);
                 if self.update(|st| {
                     // A prompt that failed before the agent started opens (and ends) its turn here.
@@ -1066,6 +1128,9 @@ impl Sink for LiveSink<'_> {
                 }
             }
             Effect::Settled => {
+                if self.update(|_| true) {
+                    agents.prompt_over(agent, None, None, true, None);
+                }
                 let (mut finished, mut ended) = (false, None);
                 if self.update(|st| {
                     finished = st.on_settled();

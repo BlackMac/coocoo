@@ -1761,7 +1761,8 @@ export interface Methods {
    *  `keep` (default) goes on in the agent's session. */
   'agents.prompt': [
     { id: string; message: string; mode?: 'auto' | 'steer' | 'aside' | 'followUp'; images?: ImageInput[]; context?: PromptContext; handoff?: 'auto' | 'none' },
-    Ok,
+    /** `queued`: a follow-up of the turn the agent is in, which it reads once that ends. */
+    { queued?: boolean },
   ];
   /** Takes the latest fresh start back (`AgentSummary.freshUndo`): the earlier session continues
    *  and gets the prompt the fresh one started with. */

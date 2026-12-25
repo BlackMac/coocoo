@@ -538,6 +538,27 @@ fn host_tool_success_with_an_update() {
 }
 
 #[test]
+fn host_tool_calls_with_one_key_run_in_order() {
+	let (release, held) = mpsc::channel::<()>();
+	let held = Mutex::new(held);
+	let tool = HostTool::new("send", "", Map::new(), move |args, _| {
+		if args["text"] == "a1" {
+			held.lock().unwrap().recv().unwrap();
+		}
+		Ok(args["text"].as_str().unwrap().into())
+	})
+	.in_order(|args| args["to"].as_str().map(str::to_owned));
+	let (_client, _events, mut server) = connect(ready_v2(), vec![tool]);
+	for (id, to, text) in [("h1", "a", "a1"), ("h2", "a", "a2"), ("h3", "a", "a3"), ("h4", "b", "b1")] {
+		server.send(&json!({"type": "host_tool_call", "id": id, "toolCallId": id, "toolName": "send", "arguments": {"to": to, "text": text}}));
+	}
+	let mut order = vec![server.expect("host_tool_result")["id"].clone()];
+	release.send(()).unwrap();
+	order.extend((0..3).map(|_| server.expect("host_tool_result")["id"].clone()));
+	assert_eq!(order, ["h4", "h1", "h2", "h3"], "another key does not wait");
+}
+
+#[test]
 fn host_tool_definitions_are_registered() {
 	let (client, _events, mut server) = connect(ready_v2(), Vec::new());
 	let script = thread::spawn(move || {
