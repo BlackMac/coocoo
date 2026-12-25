@@ -841,6 +841,7 @@ fn request_timeout(method: &str) -> Duration {
         // May sync omp's statistics first (up to 60 s).
         "insights.usage",
         "insights.workflows",
+        "insights.tools",
         "insights.analyze",
     ];
     if matches!(method, "projects.add" | "fleet.projectAdd") {

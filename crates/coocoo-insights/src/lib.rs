@@ -3,6 +3,7 @@
 //! - [`log`]: the usage log, `<data_dir>/events/YYYY-MM.jsonl` (content-free events).
 //! - [`ledger`]: `<data_dir>/insights/ledger.jsonl`, so deleted agents stay in the statistics.
 //! - [`omp`]: omp's `~/.omp/stats.db` (tokens, cost, tool calls, prompts), read-only.
+//! - [`tools`]: tool calls and errors by omp version, with what only the session files know.
 //! - [`git`]: commits per project, attributed to agents by [`usage`].
 //! - [`prompts`]: which of omp's user messages a person wrote.
 //! - [`usage`]: one host's part of the Stats tab ([`UsageReport`]).
@@ -19,11 +20,13 @@ pub mod prompts;
 pub mod reconstruct;
 pub mod report;
 pub mod time;
+pub mod tools;
 pub mod usage;
 pub mod workflows;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use coocoo_proto::AgentSummary;
 use coocoo_proto::insights::{InsightEvent, LedgerEntry};
@@ -33,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 
 pub use report::*;
+pub use tools::ToolReport;
 
 use crate::ledger::Ledger;
 use crate::log::EventLog;
@@ -98,6 +102,7 @@ pub struct Insights {
     ledger: Ledger,
     stats: Arc<OmpStats>,
     analyze: Mutex<Option<AnalyzeRecord>>,
+    tool_facts: tools::Facts,
     handle: Handle,
 }
 
@@ -112,6 +117,7 @@ impl Insights {
             ledger: Ledger::open(data_dir.join("insights").join("ledger.jsonl")),
             stats: Arc::new(OmpStats::new(omp)),
             analyze: Mutex::new(analyze),
+            tool_facts: tools::Facts::new(data_dir.join("insights").join("tool-facts.json")),
             handle,
         })
     }
@@ -224,6 +230,26 @@ impl Insights {
             });
             let host = report.hosts.into_iter().next().unwrap_or_default();
             WorkflowPartial { host, events, agents, cards, analyze }
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// This host's part of `insights.tools` (merge with the others, then [`ToolReport::finish`]).
+    pub async fn tools(self: &Arc<Self>, q: Query, ctx: LocalContext) -> ToolReport {
+        let started = Instant::now();
+        let synced = self.stats.sync(false).await;
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let input = tools::Input {
+                ctx: &ctx,
+                ledger: &me.ledger.agents(),
+                db: me.stats.open(),
+                stats: &me.stats.path,
+                facts: &me.tool_facts,
+                deadline: started + tools::ANSWER_WITHIN,
+            };
+            tools::collect(input, &q, synced)
         })
         .await
         .unwrap_or_default()

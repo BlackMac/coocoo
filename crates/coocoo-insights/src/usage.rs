@@ -65,14 +65,20 @@ struct Agent {
 }
 
 /// Session file → agent, for main sessions and everything under `<main without .jsonl>/`.
-struct Sessions {
+#[derive(Default)]
+pub(crate) struct Sessions {
     main: HashMap<String, usize>,
     stems: HashMap<String, usize>,
 }
 
 impl Sessions {
+    pub(crate) fn add(&mut self, agent: usize, file: &str) {
+        self.main.insert(file.to_owned(), agent);
+        self.stems.insert(file.strip_suffix(".jsonl").unwrap_or(file).to_owned(), agent);
+    }
+
     /// `(agent index, is a main session)`.
-    fn resolve(&self, path: &str) -> Option<(usize, bool)> {
+    pub(crate) fn resolve(&self, path: &str) -> Option<(usize, bool)> {
         if let Some(&i) = self.main.get(path) {
             return Some((i, true));
         }
@@ -129,11 +135,10 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
         }
     }
     let in_scope = |a: &Agent| q.project.is_none() || a.project_id == q.project;
-    let mut sessions = Sessions { main: HashMap::new(), stems: HashMap::new() };
+    let mut sessions = Sessions::default();
     for (i, a) in agents.iter().enumerate().filter(|(_, a)| in_scope(a)) {
         for file in &a.session_files {
-            sessions.main.insert(file.clone(), i);
-            sessions.stems.insert(file.strip_suffix(".jsonl").unwrap_or(file).to_owned(), i);
+            sessions.add(i, file);
         }
     }
 
@@ -570,6 +575,7 @@ pub fn collect(inp: &Inputs, q: &Query, synced: Synced) -> (UsageReport, Vec<Age
         synced_at: synced.at,
         schema,
         stats_error,
+        unread_sessions: None,
         log_since: inp.log_since,
         log_enabled: inp.log_enabled,
     };

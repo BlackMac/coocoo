@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use coocoo_insights::{Insights, LocalContext, ProjectRef, Query, UsageReport, WorkflowPartial, WorkflowReport, workflows};
+use coocoo_insights::{Insights, LocalContext, ProjectRef, Query, ToolReport, UsageReport, WorkflowPartial, WorkflowReport, workflows};
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::insights::{Actor, InsightEvent, InsightsSink, LedgerEntry, Origin, slash_name};
 use coocoo_proto::util::now_ms;
@@ -325,6 +325,10 @@ impl App {
                 }
                 ok(self.workflows(q).await)
             }
+            "insights.tools" => {
+                let q: Query = params(p)?;
+                ok(self.tool_report(q).await)
+            }
             "insights.events" => {
                 let EventsParams { query, limit } = params(p)?;
                 ok(self.events(query, limit.unwrap_or(10_000).clamp(1, 200_000)).await)
@@ -413,7 +417,7 @@ impl App {
                 }
                 match tokio::time::timeout(PEER_QUERY, peer.request(method, params)).await {
                     Ok(Ok(raw)) => serde_json::from_str::<T>(raw.get()).map_err(|e| missing(format!("unreadable answer: {e}"))),
-                    Ok(Err(e)) if e.code == "unknown_method" => Err(missing("its Coocoo is too old for statistics; update it".to_owned())),
+                    Ok(Err(e)) if e.code == "unknown_method" => Err(missing("its Coocoo is too old for these numbers; update it".to_owned())),
                     Ok(Err(e)) => Err(missing(e.message)),
                     Err(_) => Err(missing(format!("no answer within {} s", PEER_QUERY.as_secs()))),
                 }
@@ -432,6 +436,26 @@ impl App {
         }
         let (local, remote) = tokio::join!(local, self.fan_out::<UsageReport>("insights.usage", &q));
         let mut report = UsageReport { query: Some(q.clone()), prev: q.compare.then(Default::default), ..UsageReport::default() };
+        for part in local.into_iter().map(Ok).chain(remote) {
+            match part {
+                Ok(part) => report.merge(part),
+                Err(source) => report.hosts.push(source),
+            }
+        }
+        report.finish();
+        report
+    }
+
+    async fn tool_report(self: &Arc<Self>, q: Query) -> ToolReport {
+        let local = async {
+            let (me, _) = self.targets(q.hosts.as_deref());
+            if me || q.local_only { Some(self.insights.tools(q.clone(), self.local_context().await).await) } else { None }
+        };
+        if q.local_only {
+            return local.await.unwrap_or_default();
+        }
+        let (local, remote) = tokio::join!(local, self.fan_out::<ToolReport>("insights.tools", &q));
+        let mut report = ToolReport { query: Some(q.clone()), ..ToolReport::default() };
         for part in local.into_iter().map(Ok).chain(remote) {
             match part {
                 Ok(part) => report.merge(part),

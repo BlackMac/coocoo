@@ -926,6 +926,7 @@ dependencies = [
  "parking_lot",
  "qrcode",
  "rand_core 0.6.4",
+ "rusqlite",
  "rust-embed",
  "serde",
  "serde_json",
@@ -968,6 +969,7 @@ name = "coocoo-insights"
 version = "0.24.0"
 dependencies = [
  "coocoo-proto",
+ "memchr",
  "parking_lot",
  "rusqlite",
  "serde",

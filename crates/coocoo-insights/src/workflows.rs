@@ -1185,6 +1185,7 @@ mod tests {
 
     fn query(compare: bool) -> Query {
         Query {
+            tool: None,
             from: FROM,
             to: FROM + 7 * DAY,
             tz_offset: 0,

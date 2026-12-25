@@ -807,6 +807,7 @@ compare? (default true: also the equally long period before `from`) }`.
 | Method | Params | Result |
 |---|---|---|
 | `insights.usage` | `InsightsQuery` | `UsageReport` — `hosts` (per host: `statsDb`, `syncedAt`, `schema` = omp's `rollup_version`, `statsError`, `logSince`, `logEnabled`), `totals` / `prev` (cost split input/output/cache read/cache write, tokens, requests, failed, aborted, prompts, commits, lines, agents, subagents, activeMs, activeDays, streak, cardsDone), `days` (every local day: cost/tokens/requests per model, commits, prompts, `personPrompts` (those a person wrote; absent from older hosts), flagged, cardsDone), `models` (cacheHit, ttft, tps, failed), `projects`, `agents` (cost by main/subagents/advisor, session files, commits with `match`, `dayCost`, `deleted`), `tools`, `heatmap` (weekday × hour prompts), `frustration` (`prompts` a person wrote and the `flagged` ones among them, with omp's signals; `examples` carry the prompt text, ≤ 400 chars), `allModels` |
+| `insights.tools` | `InsightsQuery & { tool? }` | `ToolReport` — tool calls and errors by omp version, see “Tool errors” below: `tools` (per tool over all hosts: `calls`, `errors`, `cancelled`, `classes`, `prev`, and `hosts`/`versions`/`models` each split by that one property), `rows` (every combination of host, tool, version and model), `hosts` as in `insights.usage`, plus `unreadSessions` |
 | `insights.workflows` | `InsightsQuery` | `WorkflowReport` — `kpis` (agents started, prompts per agent, autonomy, needs-you wait, abort rate, agent → commit; with `prev`), `journey` and `kanban` funnels (count, median time to the next stage, `stuck` examples), `shapes`, `sequences` (3–5 step n-grams per agent or 30-min client session), `features`, `friction`, `lastAnalyze`, `logSince`, `events`/`reconstructed` counts. Examples are `ExampleRef { hostId, agentId?, projectId?, cardId?, label?, ts }` |
 | `insights.events` | `InsightsQuery & { limit? (10 000) }` | `{ events: InsightEvent[], truncated, hosts }` — the recorded log, oldest first, newest `limit` kept |
 | `insights.track` | `{ clientId, device, events: [{ ts, kind ("ui.…"), agentId?, projectId?, cardId?, meta? }] }` | `{}` — client events, recorded by the home daemon (≤ 500 per call; meta values are cut to short strings, numbers and booleans) |
@@ -837,6 +838,21 @@ the 10 minutes before is a schedule, a card or the start by another agent. What 
 person's: prompts older than the log and text typed in a terminal outside Coocoo. omp checks a
 handoff note or Forum notice in front of a prompt with it, so such a prompt counts but is never
 `flagged`.
+
+**Tool errors.** `insights.tools` counts the calls in omp's `tool_calls` over all omp sessions of a
+host, with subagents and sessions outside Coocoo; with `project` only those of its agents. omp's
+statistics know neither the version nor the kind of an error, so Coocoo takes both from the session
+files the period touches: `runtime.version` of the messages (omp 18.12.3 and later; without it, or
+when the file was gone before it was read, the version is `unknown`) and one class per failed call.
+`<data_dir>/insights/tool-facts.json` keeps versions, call ids and classes, so each query reads only
+what is new. A host stops reading 70 s after the query came in and says in `unreadSessions` how many
+files are left; until the next query their versions and classes are `unknown`. Classes:
+`staleAnchor` (`edit`: lines not read, or changed since), `invalidArguments`, `notFound`, `timeout`,
+`nonZeroExit` (`bash`), `codeError` (`eval`: the code threw), `network`, `other` (none of these) and
+`unknown` (omp dropped the text). `cancelled` calls (by the user or a new message) are not in
+`errors`. Only names, versions and counts leave the host, never texts, arguments or paths; a tool
+name that is not a plain name becomes `(invalid name)`. Hosts that are offline or too old for the
+method are in `hosts` with `ok: false` and are not in the totals.
 
 **Usage log.** `<data_dir>/events/YYYY-MM.jsonl` (UTC months), append-only, buffered ≤ 2 s,
 months older than `retentionDays` (default 365, 0 = forever) are deleted. One `InsightEvent` per

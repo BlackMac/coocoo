@@ -181,6 +181,16 @@ pub struct ToolCallRow {
     pub error: bool,
 }
 
+/// A tool call with the id its result has in the session file.
+pub struct ToolResultRow {
+    pub session_file: String,
+    pub call_id: String,
+    pub tool: String,
+    pub model: String,
+    pub ts: i64,
+    pub error: bool,
+}
+
 pub struct UserRow {
     pub session_file: String,
     pub ts: i64,
@@ -284,6 +294,30 @@ impl Db {
             });
         }
         Ok(out)
+    }
+
+    /// Calls of `tool` (of every tool without one), from every session on this host.
+    pub fn tool_results(&self, from: i64, to: i64, tool: Option<&str>) -> Result<Vec<ToolResultRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT session_file, tool_call_id, tool_name, model, timestamp, is_error FROM tool_calls \
+                 WHERE timestamp >= ?1 AND timestamp < ?2 AND (?3 IS NULL OR tool_name = ?3)",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![from, to, tool], |r| {
+                Ok(ToolResultRow {
+                    session_file: r.get(0)?,
+                    call_id: r.get(1)?,
+                    tool: r.get(2)?,
+                    model: r.get(3)?,
+                    ts: r.get(4)?,
+                    error: r.get::<_, Option<i64>>(5)?.unwrap_or(0) != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
     pub fn user_messages(&self, from: i64, to: i64, mut keep: impl FnMut(&str) -> bool) -> Result<Vec<UserRow>, String> {

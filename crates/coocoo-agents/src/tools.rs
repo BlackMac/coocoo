@@ -28,6 +28,10 @@ const DONE_STATUSES: &[&str] = &["idle", "error", "hibernated", "stopped"];
 const DAY_MS: i64 = 86_400_000;
 /// Longest period `coocoo_insights` accepts, in days.
 const MAX_INSIGHT_DAYS: u64 = 3660;
+/// Tools `coocoo_insights` lists without a tool filter, most calls first.
+const MAX_TOOLS: usize = 40;
+/// Combinations `coocoo_insights` lists for one tool, most calls first.
+const MAX_TOOL_ROWS: usize = 100;
 /// Agents `coocoo_insights` lists in the usage section, most expensive first.
 const TOP_AGENTS: usize = 20;
 const FRUSTRATION_EXAMPLES: usize = 10;
@@ -1578,14 +1582,18 @@ impl ToolEnv {
         if let Some(host) = str_arg(&args, "host") {
             query["hosts"] = json!([host]);
         }
+        if let Some(tool) = str_arg(&args, "tool") {
+            query["tool"] = Value::String(tool);
+        }
         let mut report = match section.as_str() {
             "usage" => usage_digest(&self.call(None, "insights.usage", query)?),
             "workflows" | "friction" | "features" | "sequences" => workflow_digest(&self.call(None, "insights.workflows", query)?, &section),
+            "tools" => tools_digest(self.call(None, "insights.tools", query)?),
             "events" => {
                 query["limit"] = json!(args.get("limit").and_then(Value::as_u64).unwrap_or(DEFAULT_EVENTS).clamp(1, MAX_EVENTS));
                 self.call(None, "insights.events", query)?
             }
-            other => return Err(err(format!("unknown section `{other}` (usage, workflows, friction, features, sequences, events)"))),
+            other => return Err(err(format!("unknown section `{other}` (usage, tools, workflows, friction, features, sequences, events)"))),
         };
         if let Some(map) = report.as_object_mut() {
             map.insert("period".to_owned(), json!({ "from": from, "to": to, "unit": "Unix ms, UTC, `to` exclusive" }));
@@ -1666,7 +1674,7 @@ fn parse_date(date: &str) -> Option<i64> {
 fn hosts_digest(report: &Value) -> Value {
     let hosts = report["hosts"].as_array().into_iter().flatten().map(|h| {
         let mut host = Map::new();
-        for key in ["hostId", "name", "ok", "error", "syncedAt", "statsError", "logSince", "logEnabled"] {
+        for key in ["hostId", "name", "ok", "error", "syncedAt", "statsError", "unreadSessions", "logSince", "logEnabled"] {
             if let Some(value) = h.get(key) {
                 host.insert(key.to_owned(), value.clone());
             }
@@ -1744,6 +1752,67 @@ fn usage_digest(report: &Value) -> Value {
         },
         "hosts": hosts_digest(report),
     })
+}
+
+/// `insights.tools` for an agent: the totals per tool, by version; with a tool filter also by
+/// model and every combination. Zeros and what is empty are left out.
+fn tools_digest(mut report: Value) -> Value {
+    fn drop_zeros(value: &mut Value) {
+        match value {
+            Value::Array(list) => list.iter_mut().for_each(drop_zeros),
+            Value::Object(map) => {
+                map.values_mut().for_each(drop_zeros);
+                map.retain(|key, v| key == "calls" || !(v.as_u64() == Some(0) || v.as_object().is_some_and(Map::is_empty)));
+                // A period before without any call.
+                if map.get("prev").is_some_and(|p| p["calls"] == 0) {
+                    map.remove("prev");
+                }
+            }
+            _ => {}
+        }
+    }
+    let one = report.pointer("/query/tool").is_some_and(Value::is_string);
+    let mut tools = report["tools"].take();
+    let mut digest = json!({ "note": "Counts of 0 are left out. `errors` does not include `cancelled`." });
+    if let Some(list) = tools.as_array_mut() {
+        if list.len() > MAX_TOOLS {
+            digest["leftOut"] = json!(format!("{} tools with the fewest calls; ask for one with `tool`", list.len() - MAX_TOOLS));
+            list.truncate(MAX_TOOLS);
+        }
+        for tool in list.iter_mut().filter_map(Value::as_object_mut) {
+            if !one {
+                tool.remove("models");
+            }
+            if tool.get("hosts").and_then(Value::as_object).is_some_and(|h| h.len() == 1) {
+                tool.remove("hosts");
+            }
+        }
+    }
+    drop_zeros(&mut tools);
+    digest["tools"] = tools;
+    if one {
+        let mut rows = report["rows"].take();
+        if let Some(list) = rows.as_array_mut().filter(|list| list.len() > MAX_TOOL_ROWS) {
+            digest["leftOut"] = json!(format!("{} rows with the fewest calls; filter by project, host or a shorter period", list.len() - MAX_TOOL_ROWS));
+            list.truncate(MAX_TOOL_ROWS);
+        }
+        drop_zeros(&mut rows);
+        digest["rows"] = rows;
+    }
+    let missing: Vec<String> = report["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| {
+            let why = h.get("error").or_else(|| h.get("statsError"))?.as_str()?;
+            Some(format!("{}: {why}", h["name"].as_str().unwrap_or_default()))
+        })
+        .collect();
+    if !missing.is_empty() {
+        digest["incomplete"] = json!(missing);
+    }
+    digest["hosts"] = hosts_digest(&report);
+    digest
 }
 
 /// `insights.workflows` for an agent: everything (`workflows`) or one part of it.
@@ -2189,12 +2258,13 @@ Without a column the card goes to the bottom of todo: use that only for work the
             json!({
                 "type": "object",
                 "properties": {
-                    "section": { "type": "string", "enum": ["usage", "workflows", "friction", "features", "sequences", "events"] },
+                    "section": { "type": "string", "enum": ["usage", "tools", "workflows", "friction", "features", "sequences", "events"] },
                     "days": { "type": "integer", "minimum": 1, "maximum": MAX_INSIGHT_DAYS, "description": "Period length in days, ending with `to` (default 30); ignored with `from`." },
                     "from": { "type": "string", "description": "First day, YYYY-MM-DD (UTC)." },
                     "to": { "type": "string", "description": "Last day, inclusive, YYYY-MM-DD (UTC); default today." },
                     "project": { "type": "string", "description": "Only this project (id from coocoo_projects)." },
                     "host": { "type": "string", "description": "Only this host (id from coocoo_hosts); default all hosts." },
+                    "tool": { "type": "string", "description": "tools: only this tool, with every combination of host, version and model." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_EVENTS, "description": "events: at most this many (default 200)." }
                 },
                 "required": ["section"],
@@ -2522,6 +2592,7 @@ Write one or two sentences in the user's language: the goal and its scope, not y
 
 const INSIGHTS_DOC: &str = "Usage statistics of the Coocoo agents on all hosts: the same numbers as the Stats and Workflows tabs of the Coocoo UI. Sections: \
 `usage`: cost (API equivalent), tokens, requests, prompts, commits and finished cards, per model, project, agent (top 20 by cost) and tool, plus frustration signals with a few flagged prompts; \
+`tools`: calls, errors by class and cancelled calls per tool, omp version, model and host, with the period before (`prev`), over all omp sessions of a host; \
 `workflows`: KPIs, the agent journey (created → prompted → changed files → reviewed → committed → closed), Kanban flow, session shapes, frequent action sequences, feature usage and friction; \
 `friction`, `features`, `sequences`: only that part of `workflows`; \
 `events`: the raw usage log (kinds, ids, durations and small metadata; no prompt texts, arguments, paths or file contents). \
@@ -2581,6 +2652,29 @@ mod tests {
         assert_eq!(without_login("https://me:t0ken@example.org/a@b.git"), "https://example.org/a@b.git");
         assert_eq!(without_login("https://example.org/x.git"), "https://example.org/x.git");
         assert_eq!(without_login("git@example.org:x.git"), "git@example.org:x.git");
+    }
+
+    #[test]
+    fn tool_errors_name_the_missing_hosts() {
+        let report = |tool: Option<&str>| {
+            json!({
+                "query": { "tool": tool },
+                "tools": [{
+                    "tool": "edit", "calls": 200, "errors": 3, "cancelled": 0, "classes": { "other": 3 }, "prev": { "calls": 0, "errors": 0, "cancelled": 0 },
+                    "hosts": { "a": { "calls": 200 } }, "models": { "m": { "calls": 200 } }, "versions": { "1": { "calls": 0, "prev": { "calls": 4, "errors": 0 } } },
+                }],
+                "rows": vec![json!({ "calls": 1 }); MAX_TOOL_ROWS + 5],
+                "hosts": [{ "hostId": "a", "name": "A", "ok": true }, { "hostId": "b", "name": "B", "ok": false, "error": "offline" }],
+            })
+        };
+        let all = tools_digest(report(None));
+        assert_eq!((&all["incomplete"], all.get("rows")), (&json!(["B: offline"]), None));
+        let edit = json!({ "tool": "edit", "calls": 200, "errors": 3, "classes": { "other": 3 }, "versions": { "1": { "calls": 0, "prev": { "calls": 4 } } } });
+        assert_eq!(all["tools"], json!([edit]));
+        let one = tools_digest(report(Some("edit")));
+        assert_eq!(one["rows"].as_array().unwrap().len(), MAX_TOOL_ROWS);
+        assert_eq!(one["tools"][0]["models"], json!({ "m": { "calls": 200 } }));
+        assert!(one["leftOut"].as_str().unwrap().starts_with("5 rows"));
     }
 
     #[test]

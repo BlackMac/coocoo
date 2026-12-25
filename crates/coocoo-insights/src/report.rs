@@ -28,6 +28,9 @@ pub struct Query {
     /// Model name as omp records it (`claude-opus-5-5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Only this tool (`insights.tools`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
     /// Host ids to include; absent = every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosts: Option<Vec<String>>,
@@ -72,6 +75,9 @@ pub struct HostSource {
     /// Why token/cost numbers are missing (no database, unknown schema, sync failed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats_error: Option<String>,
+    /// Session files `insights.tools` has yet to read; the next query goes on with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_sessions: Option<u64>,
     /// Oldest entry of the usage log (Unix ms); older workflow data is reconstructed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_since: Option<i64>,
