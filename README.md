@@ -402,6 +402,12 @@ Until you do, there is no agent, nothing runs, and nothing about it stands in an
   Improver, also between hosts.
 - **Either way** its instructions tell it to ask you before releases, restarts, deletions and anything
   that costs money. That is an instruction, not a lock.
+- **The feed** (*Improver* in the sidebar, once it is on or has written something): short posts, the
+  latest first, with before and after numbers and details to unfold. What is new is marked, on all your
+  devices alike. *More of this* and *Less of this* tell it what to write about: it sees that on its next
+  round. An order in the field at the top wakes it at once; below it stands what became of it. Off, or
+  while its host is out of reach, the posts stay readable. The bar shows costs, agents at work and
+  memory; `?` is unknown, `≥` means a host is missing.
 - **Its host:** with several linked hosts you pick one, or *Automatic*. Then Coocoo compares free memory,
   load and how often each host was off or asleep over the last days, and says in one sentence where it
   runs and why. It moves only for a lasting reason, once a week at most, never while it works, and takes
@@ -415,14 +421,13 @@ Until you do, there is no agent, nothing runs, and nothing about it stands in an
   delete or to schedule runs. The rest (measuring first, taking back what does not help, what counts as
   small) its instructions say: like every agent it has a shell of your account.
 - **Costs:** the dialog shows what its last round and the last 30 days would have cost at API prices,
-  with the agents it started. What a project's coordinator uses for its orders counts there.
+  with the agents it started. What coordinators use for its orders
+  is a line of its own in the feed's bar, as an estimate: their other work at that time is in it.
 - **Your own rules** for it are in the same dialog and add to the built-in ones.
 - **Switching off** stops its work and that of the agents it started, and ends the rounds. Findings,
   posts, chat and settings stay, and it goes on with them when you switch it on again.
 - **There is one** for all linked hosts. If two meet when you link hosts, the dialog shows both and you
   switch one off. Hosts with an older Coocoo are named; it cannot do anything there but look.
-
-Its findings and posts are stored by Coocoo; a feed to read them in the app is not there yet.
 
 ## Development
 

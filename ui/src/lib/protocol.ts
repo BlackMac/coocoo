@@ -782,6 +782,60 @@ export interface ImproverState {
   moving?: { hostId: string; hostName: string; state: 'waiting' | 'paused' | 'returning'; error?: string };
   /** When this host got its copy of what belongs to the Improver of another one: it can take over. */
   copyAt?: number;
+  /** Posts this host has, and those the user has not seen on any device. */
+  posts?: number;
+  unseen?: number;
+}
+
+/** A post of the Improver. All texts are an agent's. */
+export interface ImproverPost {
+  id: string;
+  at: number;
+  kind: 'finding' | 'order' | 'result' | 'question';
+  title: string;
+  text: string;
+  metric?: { value: string; before?: string; label: string };
+  /** Without `hostId`: about every host. */
+  place?: { hostId?: string; hostName?: string; projectId?: string; projectName?: string };
+  /** Markdown. */
+  details?: string;
+  /** Id of the earlier post it goes on with. */
+  follows?: string;
+  finding?: string;
+  reaction?: 'more' | 'less';
+  reactedAt?: number;
+  seenAt?: number;
+}
+
+/** What the user asked it for in the feed. */
+export interface ImproverOrder {
+  id: string;
+  at: number;
+  text: string;
+  /** Id of the post it is about. */
+  post?: string;
+  /** When it reached the Improver. */
+  takenAt?: number;
+  answer?: string;
+  doneAt?: number;
+}
+
+export interface ImproverFeed {
+  /** The latest first. */
+  posts: ImproverPost[];
+  /** How many older ones there are. */
+  older: number;
+  /** Ids of those that are new in this visit. */
+  new: string[];
+  /** When the user looked last before that, on any device. */
+  since?: number;
+  /** Posts that some of `posts` go on with and that are not among them. */
+  earlier: { id: string; at: number; title: string }[];
+  /** The open ones first. */
+  orders: ImproverOrder[];
+  moreOrders: number;
+  /** From this host's copy of what is on another one. */
+  copy?: { hostId: string; hostName: string; at: number };
 }
 
 /** Where the Improver can run (`improver.hosts`). */
@@ -805,6 +859,15 @@ export interface ImproverCost {
 }
 
 export interface ImproverCosts {
+  /** When it was added up; absent: not yet. */
+  at?: number;
+  /** It is being added up: ask again. */
+  refreshing?: boolean;
+  /** Of all agents of all hosts; absent: unknown. */
+  today?: number;
+  all30?: number;
+  /** Estimate for 30 days: coordinators at work on its orders (`own`) and the agents they started then. */
+  orders: ImproverCost;
   round?: ImproverRound;
   lastRound?: ImproverCost;
   days30: ImproverCost;
@@ -1803,7 +1866,15 @@ export interface Methods {
   /** This host has it go on, from its copy; refused while its present host can be reached. */
   'improver.take': [Empty | undefined, ImproverState];
   'improver.release': [Empty | undefined, ImproverState];
-  'improver.costs': [Empty | undefined, ImproverCosts];
+  /** What is known, at once; `today` is the caller's last midnight. */
+  'improver.costs': [{ today?: number } | undefined, ImproverCosts];
+  /** What the user reads: the latest `limit` posts (20), and back to the post `until`. */
+  'improver.feed': [{ limit?: number; until?: string } | undefined, ImproverFeed];
+  /** The user looks at the feed and sees these posts. */
+  'improver.seen': [{ ids: string[] }, Empty];
+  'improver.react': [{ postId: string; reaction: 'more' | 'less' | null }, ImproverPost];
+  'improver.orderAdd': [{ text: string; postId?: string }, ImproverOrder];
+  'improver.orders': [{ offset?: number; limit?: number }, { orders: ImproverOrder[]; more: number }];
   /** Threads, latest first (with `query`: best match first). `scope`: `all` (default for the user),
    *  `host` or a project id, whose host-wide threads `hostWide: false` leaves out. `state` is
    *  `open` by default, with a `query` `all`. `partial`: no thread has every word. */
@@ -1879,6 +1950,8 @@ export interface Events {
   'project.coordinator': Coordinator;
   'fleet.updated': FleetState;
   'improver.updated': ImproverState;
+  'improver.post': ImproverPost;
+  'improver.order': ImproverOrder;
   /** Without its replies. */
   'forum.thread': ForumThread;
   'forum.removed': { id: string };

@@ -17,6 +17,7 @@
   const crumbs = $derived.by<Crumb[]>(() => {
     const r = router.route;
     if (r.name === 'overview') return [{ label: 'Overview' }];
+    if (r.name === 'improver') return [{ label: 'Improver' }];
     if (r.name === 'stats') return [{ label: 'Overview', href: '#/' }, { label: 'Stats' }];
     if (r.name === 'workflows') return [{ label: 'Overview', href: '#/' }, { label: 'Workflows' }];
     if (r.name === 'swarm') return [{ label: 'Swarm' }];

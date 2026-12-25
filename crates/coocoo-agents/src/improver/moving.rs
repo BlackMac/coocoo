@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use coocoo_proto::util::{new_id, read_json, write_json_atomic};
 use coocoo_proto::{
-    AUTOMATIC, HostChoice, HostInfo, ImproverHost, ImproverHosts, ImproverMove, ImproverMoveState, ImproverNext, ImproverSeat, LoadHistory,
+    AUTOMATIC, HostChoice, HostInfo, ImproverHost, ImproverHosts, ImproverMove, ImproverMoveState, ImproverNext, ImproverFeed, FeedCopy, ImproverSeat, ImproverVisit, LoadHistory,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLockReadGuard;
@@ -55,6 +55,8 @@ pub(crate) struct Bundle {
     agent_ids: Vec<String>,
     #[serde(default)]
     round: Option<ImproverRound>,
+    #[serde(default)]
+    visit: Option<ImproverVisit>,
     times: Vec<String>,
     timezone: String,
     #[serde(default)]
@@ -173,6 +175,7 @@ pub(super) struct Arrival {
     pub id: String,
     pub agent_ids: Vec<String>,
     pub round: Option<ImproverRound>,
+    pub visit: Option<ImproverVisit>,
     pub name: Option<String>,
     /// For the chat, and for its first prompt.
     pub notice: String,
@@ -215,6 +218,9 @@ struct CandidateState {
 #[derive(Serialize, Deserialize)]
 struct Has {
     ids: Vec<String>,
+    /// The Improver there, which this host follows from now on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<FleetRole>,
 }
 
 /// `text` with a full stop.
@@ -279,6 +285,30 @@ impl Agents {
         {
             tracing::warn!(%err, "could not delete the copy of the Improver's data");
         }
+    }
+
+    /// The feed as this host has it: its own, else the copy of one that is on another host.
+    pub(super) fn improver_feed(&self, limit: usize, until: Option<&str>) -> ImproverFeed {
+        {
+            let store = self.improver_store.lock();
+            if let Some(home) = store.present() {
+                return super::store::feed(store.entries(), home.visit, limit, until, now_ms());
+            }
+        }
+        match read_copy(&self.improver_moving.copy_file) {
+            Some(c) => ImproverFeed {
+                copy: Some(FeedCopy { host_id: c.host_id, host_name: c.host_name, at: c.at }),
+                ..super::store::feed(c.bundle.entries, c.bundle.visit, limit, until, now_ms())
+            },
+            None => super::store::feed(Entries::default(), None, limit, until, now_ms()),
+        }
+    }
+
+    /// What the costs of an Improver elsewhere are added up from, as the copy knows it.
+    pub(super) fn improver_copied(&self) -> Option<Spent> {
+        let Bundle { agent_ids, round, entries, .. } = read_copy(&self.improver_moving.copy_file)?.bundle;
+        // The round may have been on yet another host.
+        Some(Spent { agent_ids, round, moved_at: Some(i64::MAX), findings: entries.into_findings() })
     }
 
     fn improver_problem(&self, error: Option<String>) {
@@ -467,6 +497,7 @@ impl Agents {
             host: home.host,
             agent_ids: home.agent_ids,
             round: home.round,
+            visit: home.visit,
             times: std::iter::once(c.time).chain(c.more_times).collect(),
             timezone: c.timezone,
             model: summary.as_ref().and_then(|s| s.model.clone()),
@@ -486,6 +517,7 @@ impl Agents {
             host: None,
             agent_ids: Vec::new(),
             round: None,
+            visit: None,
             times: DEFAULT_TIMES.map(str::to_owned).to_vec(),
             timezone: cron::host_zone(),
             model: None,
@@ -500,7 +532,7 @@ impl Agents {
     /// Set it up here with what `bundle` brings, from `from` (a host's name). The caller holds
     /// `fleet_setup`.
     async fn improver_arrive(self: &Arc<Self>, id: String, bundle: Bundle, from: &str, notice: String) -> ApiResult<()> {
-        let Bundle { seat, mode, host, agent_ids, round, times, timezone, model, thinking, name, rules, said, entries } = bundle;
+        let Bundle { seat, mode, host, agent_ids, round, visit, times, timezone, model, thinking, name, rules, said, entries } = bundle;
         let home = self.improver_store.lock().home.clone();
         let project = self.improver_project(home.as_ref()).await?;
         if !rules.is_empty() || self.coordinator_rules(&project.id).await?.exists {
@@ -523,7 +555,7 @@ impl Agents {
             thinking,
             host: None,
         };
-        Box::pin(self.improver_on(set, host, seat, Some(Arrival { id, agent_ids, round, name, notice, note }))).await
+        Box::pin(self.improver_on(set, host, seat, Some(Arrival { id, agent_ids, round, visit, name, notice, note }))).await
     }
 
     // ─── hosts to choose from ─────────────────────────────────────────────────────────────
@@ -688,7 +720,7 @@ impl Agents {
         let (method, bundle) = match &h.bundle {
             Some(bundle) => ("improver.start", bundle.clone()),
             // First switched on elsewhere: nothing was ever here.
-            None if self.improver_seat().is_none() => return self.improver_done(),
+            None if self.improver_seat().is_none() => return self.improver_done(None),
             None => ("improver.merge", self.improver_bundle().await?),
         };
         let call = json!({ "id": h.id, "hostName": host_name, "bundle": bundle });
@@ -703,7 +735,7 @@ impl Agents {
                     self.improver_problem(Some(format!("{missing} entries are missing on {}", h.host_name)));
                     return Ok(());
                 }
-                self.improver_done()
+                self.improver_done(has.role.filter(|r| r.host_id == h.host_id))
             }
             Err(err) if first.is_some() && !unreachable(&err) && err.code != "internal" => {
                 let why = format!("{} refused it: {}", h.host_name, err.message);
@@ -742,9 +774,10 @@ impl Agents {
         }
     }
 
-    /// The other host has everything.
-    fn improver_done(&self) -> ApiResult<()> {
-        let role = self.improver.lock().role().cloned();
+    /// The other host has everything; `there`: the Improver on it, unless this host has heard since.
+    fn improver_done(&self, there: Option<FleetRole>) -> ApiResult<()> {
+        let known = self.improver.lock().role().cloned();
+        let role = known.or(there);
         self.improver_store.lock().give_up()?;
         *self.improver_moving.error.lock() = None;
         self.store_lead(Lead::Improver, role, None)
@@ -794,7 +827,7 @@ impl Agents {
         if arrived {
             // It may be on yet another host by now, with all of it.
             let gone = self.improver_seat().is_none();
-            return Ok(if gone { Has { ids: bundle.entries.ids().into_iter().map(str::to_owned).collect() } } else { self.improver_has() });
+            return Ok(if gone { Has { ids: bundle.entries.ids().into_iter().map(str::to_owned).collect(), role: None } } else { self.improver_has() });
         }
         if let Some(other) = self.improver.lock().role().cloned().filter(|r| r.host_id != peer) {
             let same = other.seat.as_ref().is_some_and(|s| bundle.seat.outranks(self.host_id(), s, &other.host_id));
@@ -820,7 +853,8 @@ impl Agents {
     }
 
     fn improver_has(&self) -> Has {
-        Has { ids: self.improver_store.lock().entries().ids().into_iter().map(str::to_owned).collect() }
+        let ids = self.improver_store.lock().entries().ids().into_iter().map(str::to_owned).collect();
+        Has { ids, role: self.improver.lock().role().filter(|r| r.host_id == self.host_id()).cloned() }
     }
 
     /// `improver.merge`: the calling host had this Improver before a takeover; its entries join
@@ -839,6 +873,7 @@ impl Agents {
             store.import(bundle.entries)?;
             let mut home = store.present().cloned().ok_or_else(|| ApiError::conflict("the Improver is not here"))?;
             // Those of before it came here, for its costs; the latest stays last.
+            home.visit = home.visit.into_iter().chain(bundle.visit).max_by_key(|v| v.last);
             let before: Vec<String> = bundle.agent_ids.into_iter().filter(|id| !home.agent_ids.contains(id)).collect();
             home.agent_ids.splice(0..0, before);
             store.set_home(home.clone())?;

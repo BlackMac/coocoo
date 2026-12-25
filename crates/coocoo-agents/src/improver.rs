@@ -61,6 +61,8 @@ pub(crate) const PROJECT_NAME: &str = "Improver";
 /// Entries of a list.
 const PAGE: usize = 20;
 const MAX_PAGE: usize = 200;
+/// Posts the feed shows at most.
+const MAX_FEED: usize = 1000;
 /// How long the user's switching off waits for a linked host.
 const REMOTE: Duration = Duration::from_secs(20);
 
@@ -211,6 +213,19 @@ struct ReactParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FeedParams {
+    limit: Option<usize>,
+    /// Back to this post at least.
+    until: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SeenParams {
+    ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OrderAddParams {
     text: String,
     post_id: Option<String>,
@@ -260,6 +275,34 @@ pub fn descends(id: &str, roots: &[String], parents: &HashMap<&str, &str>) -> bo
     root(at) && at != id
 }
 
+/// [`Agents::improver_spending`].
+#[derive(Debug, Clone)]
+pub struct Spending {
+    /// Every agent that was the Improver.
+    pub agent_ids: Vec<String>,
+    pub round: Option<ImproverRound>,
+    pub moved_at: Option<i64>,
+    pub orders: Vec<HandOut>,
+}
+
+/// What [`Spending`] is made of, from this host's Improver or its copy of another one's.
+struct Spent {
+    agent_ids: Vec<String>,
+    round: Option<ImproverRound>,
+    moved_at: Option<i64>,
+    findings: Vec<coocoo_proto::Finding>,
+}
+
+/// Work the Improver handed out.
+#[derive(Debug, Clone)]
+pub struct HandOut {
+    pub host_id: String,
+    pub agent_id: String,
+    pub from: i64,
+    /// `None`: under way.
+    pub to: Option<i64>,
+}
+
 impl Agents {
     pub(crate) async fn improver_method(self: &Arc<Self>, method: &str, mut p: Value) -> ApiResult<Value> {
         match method {
@@ -282,6 +325,20 @@ impl Agents {
                 self.emitter.emit(events::IMPROVER_POST, &post);
                 self.improver_wake();
                 ok(post)
+            }
+            "improver.feed" => {
+                self.refuse_agent("reading the feed as the user")?;
+                let FeedParams { limit, until } = if p.is_null() { params(json!({}))? } else { params(p)? };
+                ok(self.improver_feed(limit.unwrap_or(PAGE).clamp(1, MAX_FEED), until.as_deref()))
+            }
+            "improver.seen" => {
+                self.require_user(Lead::Improver)?;
+                let SeenParams { ids } = params(p)?;
+                let _here = self.improver_settled().await?;
+                if self.improver_store.lock().see(&ids, now_ms())? {
+                    self.emitter.emit(events::IMPROVER_UPDATED, &self.improver_state());
+                }
+                Ok(json!({}))
             }
             "improver.orderAdd" => {
                 self.require_user(Lead::Improver)?;
@@ -354,7 +411,11 @@ impl Agents {
         let date = |at: i64| cron::format_time(at, &zone);
         let time = |text: Option<String>| text.filter(|t| !t.trim().is_empty()).map(|t| cron::parse_time(&t, &zone).map_err(ApiError::invalid)).transpose();
         let finding = match method {
-            "improver.overview" => return Ok(self.improver_overview(now)),
+            "improver.overview" => {
+                let overview = self.improver_overview(now);
+                self.improver_orders_taken(None);
+                return Ok(overview);
+            }
             "improver.findingAdd" => {
                 let FindingAddParams { text, host, project_id, before } = params(p)?;
                 let place = self.improver_place(host, project_id).await?;
@@ -401,10 +462,12 @@ impl Agents {
         let store = self.improver_store.lock();
         let running: Vec<_> = store.findings().into_iter().filter(|f| f.state == FindingState::Running).collect();
         let due: Vec<&String> = running.iter().filter(|f| f.check_at.is_some_and(|at| at <= now)).map(|f| &f.id).collect();
-        let reactions: Vec<Value> = store
-            .posts()
+        let mut reacted = store.posts();
+        reacted.retain(|p| p.reacted_at.is_some());
+        // The latest reaction first, however old its post is.
+        reacted.sort_by_key(|p| std::cmp::Reverse(p.reacted_at));
+        let reactions: Vec<Value> = reacted
             .iter()
-            .filter(|p| p.reacted_at.is_some())
             .take(PAGE)
             .map(|p| json!({ "post": p.id, "title": p.title, "reaction": p.reaction, "at": p.reacted_at }))
             .collect();
@@ -549,11 +612,66 @@ impl Agents {
     }
 
     pub(crate) fn improver_handed_out(&self, finding: &str, host: Option<&str>, agent_id: &str) {
-        let to = HandedOut { host_id: host.unwrap_or(self.host_id()).to_owned(), agent_id: agent_id.to_owned(), at: now_ms() };
+        let to = HandedOut { host_id: host.unwrap_or(self.host_id()).to_owned(), agent_id: agent_id.to_owned(), at: now_ms(), done_at: None };
         match self.improver_store.lock().handed_out(finding, to) {
             Ok(finding) => self.emitter.emit(events::IMPROVER_FINDING, &finding),
             Err(err) => tracing::warn!(%finding, %err, "could not note who got the work"),
         }
+    }
+
+    /// The Improver `owner` got the final report of `agent_id`.
+    pub(crate) fn improver_handed_back(&self, owner: &str, agent_id: &str) {
+        if !self.is_improver(owner) {
+            return;
+        }
+        match self.improver_store.lock().handed_back(agent_id, now_ms()) {
+            Ok(findings) => findings.iter().for_each(|f| self.emitter.emit(events::IMPROVER_FINDING, f)),
+            Err(err) => tracing::warn!(agent = %agent_id, %err, "could not note that the work came back"),
+        }
+    }
+
+    /// Orders of the user the Improver knows of now: `message` of its chat brings one, `None`: it
+    /// looked at all open ones.
+    fn improver_orders_taken(&self, message: Option<&str>) {
+        let id = match message {
+            Some(text) => match text.strip_prefix(FEED_HEADER).and_then(|rest| rest.strip_prefix(", id ")).and_then(|rest| rest.split([',', ']']).next()) {
+                Some(id) => Some(id),
+                None => return,
+            },
+            None => None,
+        };
+        match self.improver_store.lock().take_orders(id, now_ms()) {
+            Ok(orders) => orders.iter().for_each(|o| self.emitter.emit(events::IMPROVER_ORDER, o)),
+            Err(err) => tracing::warn!(%err, "could not note that the Improver has an order"),
+        }
+    }
+
+    /// A message reached `agent`'s chat.
+    pub(crate) fn improver_got(&self, agent: &str, message: &str) {
+        if message.starts_with(FEED_HEADER) && self.is_improver(agent) {
+            self.improver_orders_taken(Some(message));
+            self.improver_wake();
+        }
+    }
+
+    /// What its costs are added up from.
+    pub fn improver_spending(&self) -> Option<Spending> {
+        let own = {
+            let store = self.improver_store.lock();
+            store.present().map(|home| Spent { agent_ids: home.agent_ids.clone(), round: home.round, moved_at: home.moved_at, findings: store.findings() })
+        };
+        let Spent { agent_ids, round, moved_at, findings } = own.or_else(|| self.improver_copied())?;
+        let waited: HashSet<String> = agent_ids.last().and_then(|id| self.summary(id)).map(|s| s.awaiting.into_iter().collect()).unwrap_or_default();
+        let orders = findings
+            .iter()
+            .flat_map(|f| f.handed_out.iter().map(move |h| (f, h)))
+            .map(|(f, h)| {
+                // One nobody waits for any more ended without a report.
+                let end = h.done_at.or_else(|| (!waited.contains(&h.agent_id)).then(|| f.updated_at.max(h.at)));
+                HandOut { host_id: h.host_id.clone(), agent_id: h.agent_id.clone(), from: h.at, to: end }
+            })
+            .collect();
+        Some(Spending { agent_ids, round, moved_at, orders })
     }
 
     // ─── on and off ───────────────────────────────────────────────────────────────────────
@@ -561,8 +679,11 @@ impl Agents {
     pub fn improver_state(&self) -> ImproverState {
         let state = self.lead_state(Lead::Improver);
         let copy_at = self.improver_copy_from().filter(|(host, _)| state.role.as_ref().is_some_and(|r| r.host_id == *host)).map(|(_, at)| at);
-        let home = self.improver_store.lock().present().cloned();
-        ImproverState { hosts: state.hosts, home, moving: self.improver_move(), copy_at, role: state.role }
+        let (home, (posts, unseen)) = {
+            let store = self.improver_store.lock();
+            (store.present().cloned(), store.counts())
+        };
+        ImproverState { posts, unseen, hosts: state.hosts, home, moving: self.improver_move(), copy_at, role: state.role }
     }
 
     /// Whether `project_id` is the project of the Improver while it is on here.
@@ -682,13 +803,14 @@ impl Agents {
             .await?;
         let agent = self.get(&c.agent_id)?;
         let mode = p.mode.or(home.as_ref().map(|h| h.mode)).unwrap_or_default();
-        let (mut agent_ids, mut round, mut moved_at, mut arrival) = home.map(|h| (h.agent_ids, h.round, h.moved_at, h.arrival)).unwrap_or_default();
+        let (mut agent_ids, mut round, mut moved_at, mut arrival, mut visit) = home.map(|h| (h.agent_ids, h.round, h.moved_at, h.arrival, h.visit)).unwrap_or_default();
         let mut notice = None;
         if let Some(came) = came {
             let fresh = !came.agent_ids.contains(&c.agent_id);
             agent_ids.retain(|id| !came.agent_ids.contains(id));
             agent_ids.extend(came.agent_ids);
             (round, moved_at, arrival, notice) = (came.round.or(round), Some(now_ms()), Some(came.id), Some(came.notice));
+            visit = came.visit.or(visit);
             if fresh {
                 agent.state.lock().handoff = came.note;
             }
@@ -706,6 +828,7 @@ impl Agents {
             moved_at,
             arrival,
             next,
+            visit,
             gone: false,
         })?;
 

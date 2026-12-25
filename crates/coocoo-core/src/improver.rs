@@ -1,16 +1,25 @@
-//! What the Improver costs (`improver.costs`), from the usage statistics of every linked host.
+//! What the Improver costs (`improver.costs`), from the usage statistics of every linked host. What
+//! coordinators spend on its orders cannot be told apart from their other work: an estimate, all they
+//! used from getting an order until they reported back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use coocoo_agents::descends;
-use coocoo_insights::{AgentRow, HostSource, Query};
+use coocoo_agents::{Spending, descends};
+use coocoo_insights::{AgentRow, HostSource, Query, UsageReport};
+use coocoo_proto::error::params;
 use coocoo_proto::util::now_ms;
 use coocoo_proto::{ApiResult, ImproverCost, ImproverCosts, ImproverRound};
 
+use serde::Deserialize;
+use serde_json::{Value, json};
+
 use crate::app::App;
 
-const DAYS_30: i64 = 30 * 86_400_000;
+const DAY: i64 = 86_400_000;
+const DAYS_30: i64 = 30 * DAY;
+/// Numbers this young are not added up again.
+const FRESH: i64 = 10 * 60_000;
 
 /// The cost of the agents `roots` and, of those they started, the ones `wanted`.
 fn cost(rows: &[AgentRow], roots: &[String], parents: &HashMap<&str, &str>, wanted: impl Fn(&AgentRow) -> bool) -> ImproverCost {
@@ -30,34 +39,108 @@ fn missing(hosts: &[HostSource]) -> Vec<String> {
     hosts.iter().filter_map(|h| Some(format!("{}: {}", h.name, h.error.as_ref().or(h.stats_error.as_ref())?))).collect()
 }
 
+/// Spans of time, sorted, those that overlap as one.
+fn merged(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    spans.retain(|(from, to)| from < to);
+    spans.sort_unstable();
+    let mut all: Vec<(i64, i64)> = Vec::new();
+    for (from, to) in spans {
+        match all.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => all.push((from, to)),
+        }
+    }
+    all
+}
+
+/// The numbers of the latest call, and whether newer ones are on their way.
+#[derive(Default)]
+pub(crate) struct Costs {
+    /// Midnight of whoever asked.
+    today: i64,
+    known: Option<ImproverCosts>,
+    running: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CostsParams {
+    /// Unix ms of the caller's last midnight.
+    today: Option<i64>,
+}
+
 impl App {
+    /// `improver.costs`: what is known, at once; older than [`FRESH`] it is added up anew behind it.
+    pub(crate) fn improver_costs(self: &Arc<Self>, p: Value) -> ApiResult<ImproverCosts> {
+        let CostsParams { today } = params(if p.is_null() { json!({}) } else { p })?;
+        let now = now_ms();
+        let today = today.filter(|t| (now - DAY..=now).contains(t)).unwrap_or(now - now.rem_euclid(DAY));
+        let mut costs = self.improver_costs.lock();
+        let mut known = costs.known.clone().unwrap_or_default();
+        if costs.today != today {
+            known.today = None;
+        }
+        let fresh = costs.today == today && known.at.is_some_and(|at| now - at < FRESH);
+        if !fresh && !costs.running {
+            costs.running = true;
+            let app = self.clone();
+            tokio::spawn(async move {
+                let added = app.add_up(today).await;
+                *app.improver_costs.lock() = Costs { today, known: Some(added), running: false };
+            });
+        }
+        known.refreshing = costs.running;
+        Ok(known)
+    }
+
     /// The last 30 days, and the last round: what it used while it ran, with all that the agents
     /// it started then used until now.
-    pub(crate) async fn improver_costs(self: &Arc<Self>) -> ApiResult<ImproverCosts> {
-        let Some(home) = self.agents.improver_state().home else { return Ok(ImproverCosts::default()) };
+    async fn add_up(self: &Arc<Self>, today: i64) -> ImproverCosts {
         let now = now_ms();
         let query = |from: i64, to: i64| Query { from, to, tz_offset: 0, project: None, model: None, tool: None, hosts: None, local_only: false, compare: false };
         let month = self.usage(query(now - DAYS_30, now)).await;
+        let day = self.usage(query(today, now)).await;
+        // A host without omp's statistics answers with zeros.
+        let total = |r: &UsageReport| r.hosts.iter().any(|h| h.ok && h.schema.is_some()).then_some(r.totals.cost.total);
+        let mut costs = ImproverCosts { at: Some(now), today: total(&day), all30: total(&month), missing: missing(&month.hosts), ..ImproverCosts::default() };
+        let Some(Spending { agent_ids: roots, round, moved_at, orders }) = self.agents.improver_spending() else { return costs };
         let known = self.agents.summaries();
         let parents: HashMap<&str, &str> = known
             .iter()
             .filter_map(|a| Some((a.id.as_str(), a.parent_id.as_deref()?)))
             .chain(month.agents.iter().filter_map(|a| Some((a.id.as_str(), a.parent_id.as_deref()?))))
             .collect();
-        let roots = &home.agent_ids;
-        let round = home.round.filter(|r| r.at > now - DAYS_30);
-        let last_round = match round {
-            Some(ImproverRound { at, ended_at }) => {
-                let end = ended_at.unwrap_or(now);
-                // It runs on this host, unless that round was before it came here.
-                let hosts = home.moved_at.is_none_or(|moved| moved <= at).then(|| vec![self.host_id.clone()]);
-                let during = self.usage(Query { hosts, ..query(at, end) }).await;
-                let own = cost(&during.agents, roots, &parents, |_| false).own;
-                Some(ImproverCost { own, ..cost(&month.agents, roots, &parents, |a| (at..=end).contains(&a.created_at)) })
+        costs.days30 = cost(&month.agents, &roots, &parents, |_| true);
+        costs.round = round.filter(|r| r.at > now - DAYS_30);
+        if let Some(ImproverRound { at, ended_at }) = costs.round {
+            let end = ended_at.unwrap_or(now);
+            // It runs on this host, unless that round was before it came here.
+            let hosts = moved_at.is_none_or(|moved| moved <= at).then(|| vec![self.host_id.clone()]);
+            let during = self.usage(Query { hosts, ..query(at, end) }).await;
+            let own = cost(&during.agents, &roots, &parents, |_| false).own;
+            costs.last_round = Some(ImproverCost { own, ..cost(&month.agents, &roots, &parents, |a| (at..=end).contains(&a.created_at)) });
+        }
+
+        // Its own agents are counted above.
+        let mut spans: BTreeMap<(String, String), Vec<(i64, i64)>> = BTreeMap::new();
+        for o in orders.into_iter().filter(|o| !descends(&o.agent_id, &roots, &parents)) {
+            spans.entry((o.host_id, o.agent_id)).or_default().push((o.from.max(now - DAYS_30), o.to.unwrap_or(now)));
+        }
+        let mut started: HashSet<&str> = HashSet::new();
+        for ((host, agent), spans) in spans {
+            let root = [agent];
+            for (from, to) in merged(spans) {
+                let during = self.usage(Query { hosts: Some(vec![host.clone()]), ..query(from, to) }).await;
+                costs.orders.own += cost(&during.agents, &root, &parents, |_| false).own;
+                for a in month.agents.iter().filter(|a| (from..=to).contains(&a.created_at) && descends(&a.id, &root, &parents) && !descends(&a.id, &roots, &parents)) {
+                    if started.insert(&a.id) {
+                        costs.orders.agents += a.cost.total;
+                        costs.orders.agent_count += 1;
+                    }
+                }
             }
-            None => None,
-        };
-        Ok(ImproverCosts { round, last_round, days30: cost(&month.agents, roots, &parents, |_| true), missing: missing(&month.hosts) })
+        }
+        costs
     }
 }
 
@@ -69,6 +152,11 @@ mod tests {
         let mut row = AgentRow { id: id.into(), parent_id: parent.map(str::to_owned), created_at, ..AgentRow::default() };
         row.cost.total = total;
         row
+    }
+
+    #[test]
+    fn time_is_counted_once() {
+        assert_eq!(merged(vec![(5, 9), (1, 3), (8, 12), (3, 4), (20, 20)]), [(1, 4), (5, 12)]);
     }
 
     #[test]

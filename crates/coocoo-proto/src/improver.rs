@@ -44,9 +44,24 @@ pub struct ImproverHome {
     /// The host it goes to as soon as its work is done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<ImproverNext>,
+    /// When the user looks at its feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit: Option<ImproverVisit>,
     /// It went to another host, with all that belongs to it; its project and chats stay here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gone: bool,
+}
+
+/// The user's latest visit to the feed, on whatever device: looking at it again within half an hour
+/// is the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImproverVisit {
+    pub start: i64,
+    pub last: i64,
+    /// When the one before ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
 }
 
 /// [`ImproverHome::host`] when Coocoo picks the host.
@@ -112,6 +127,16 @@ pub struct ImproverState {
     /// When this host got its copy of what belongs to an Improver elsewhere: it can take over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_at: Option<i64>,
+    /// Posts it has here, and those the user has not seen on any device.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub posts: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unseen: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde hands a reference")]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +246,9 @@ pub struct HandedOut {
     pub host_id: String,
     pub agent_id: String,
     pub at: i64,
+    /// When its final report came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +347,49 @@ pub struct ImproverPost {
     pub reaction: Option<Reaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reacted_at: Option<i64>,
+    /// When the user first saw it, on any device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<i64>,
+}
+
+/// `improver.feed`: what the user reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImproverFeed {
+    /// The latest first.
+    pub posts: Vec<ImproverPost>,
+    /// How many older ones there are.
+    pub older: usize,
+    /// Ids of posts that are new in this visit.
+    pub new: Vec<String>,
+    /// When the user looked last before that; `None`: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
+    /// Earlier posts that some of `posts` go on with and that are not among them.
+    pub earlier: Vec<EarlierPost>,
+    /// The open ones first, each group with the latest first.
+    pub orders: Vec<ImproverOrder>,
+    /// Of all, how many are not in `orders`.
+    pub more_orders: usize,
+    /// From this host's copy of what is on another one, which cannot be changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<FeedCopy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EarlierPost {
+    pub id: String,
+    pub at: i64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedCopy {
+    pub host_id: String,
+    pub host_name: String,
+    pub at: i64,
 }
 
 /// What the user asked the Improver for in its feed (also the payload of `improver.order`).
@@ -331,6 +402,9 @@ pub struct ImproverOrder {
     /// The post it was written under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post: Option<String>,
+    /// When it reached the Improver in its chat or on a round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<i64>,
     /// What came of it; `None` while it is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
@@ -348,10 +422,24 @@ pub struct ImproverCost {
     pub agent_count: usize,
 }
 
-/// `improver.costs`.
+/// `improver.costs`: what is known now. Adding it up may take a minute, which nobody waits for.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImproverCosts {
+    /// When it was added up; `None`: not yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    /// It is being added up; ask again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refreshing: bool,
+    /// Of all agents on all hosts, since the caller's midnight and in 30 days; `None`: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all30: Option<f64>,
+    /// An estimate, in 30 days: what coordinators (`own`) and the agents they started then used
+    /// from getting an order of the Improver until they reported back.
+    pub orders: ImproverCost,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<ImproverRound>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

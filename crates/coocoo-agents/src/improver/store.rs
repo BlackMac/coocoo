@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use coocoo_proto::util::{new_id, read_json, write_json_atomic};
 use coocoo_proto::{
     ApiError, ApiResult, Finding, FindingNote, FindingResult, FindingState, HandedOut, ImproverHome, ImproverOrder, ImproverPlace, ImproverPost,
-    ImproverPostKind, Measure, PostMetric, Reaction,
+    ImproverFeed, EarlierPost, ImproverPostKind, ImproverVisit, Measure, PostMetric, Reaction,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -24,6 +24,10 @@ const MAX_POST: usize = 240;
 const MAX_DETAILS: usize = 8000;
 const MAX_TEXT: usize = 2000;
 const MAX_LINE: usize = 300;
+/// Looking again within this time goes on with the same visit.
+const VISIT_GAP: i64 = 30 * 60_000;
+/// Orders that come along with the feed.
+const FEED_ORDERS: usize = 20;
 
 /// A finding as it comes in.
 #[derive(Debug, Default)]
@@ -97,6 +101,35 @@ fn limit_measure(name: &str, m: &Measure) -> ApiResult<()> {
     limit(&format!("{name}.period"), &m.period, MAX_LINE)
 }
 
+/// What the user reads: the latest `limit` posts, and further ones back to the post `until`.
+pub(super) fn feed(entries: Entries, visit: Option<ImproverVisit>, limit: usize, until: Option<&str>, now: i64) -> ImproverFeed {
+    let Entries { mut posts, mut orders, .. } = entries;
+    posts.sort_by_key(|p| std::cmp::Reverse(p.at));
+    orders.sort_by_key(|o| (o.done_at.is_some(), std::cmp::Reverse(o.at)));
+    let back_to = until.and_then(|id| posts.iter().position(|p| p.id == id)).map_or(0, |at| at + 1);
+    let rest = posts.split_off(limit.max(back_to).min(posts.len()));
+    let visit_now = visit.filter(|v| now - v.last < VISIT_GAP);
+    let new = |p: &&ImproverPost| p.seen_at.is_none_or(|at| visit_now.is_some_and(|v| at >= v.start));
+    let mut earlier: Vec<EarlierPost> = Vec::new();
+    for id in posts.iter().filter_map(|p| p.follows.as_ref()) {
+        if let Some(p) = rest.iter().find(|p| p.id == *id).filter(|_| !earlier.iter().any(|e| e.id == *id)) {
+            earlier.push(EarlierPost { id: p.id.clone(), at: p.at, title: p.title.clone() });
+        }
+    }
+    let more_orders = orders.len().saturating_sub(FEED_ORDERS);
+    orders.truncate(FEED_ORDERS);
+    ImproverFeed {
+        new: posts.iter().filter(new).map(|p| p.id.clone()).collect(),
+        since: visit.and_then(|v| if visit_now.is_some() { v.before } else { Some(v.last) }),
+        older: rest.len(),
+        posts,
+        earlier,
+        orders,
+        more_orders,
+        copy: None,
+    }
+}
+
 /// Everything it wrote and was told, as it goes to another host.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub(crate) struct Entries {
@@ -109,6 +142,10 @@ impl Entries {
     pub(super) fn ids(&self) -> Vec<&str> {
         let findings = self.findings.iter().map(|f| f.id.as_str());
         findings.chain(self.posts.iter().map(|p| p.id.as_str())).chain(self.orders.iter().map(|o| o.id.as_str())).collect()
+    }
+
+    pub(super) fn into_findings(self) -> Vec<Finding> {
+        self.findings
     }
 
     /// “3 findings, 2 posts and 1 order”.
@@ -188,7 +225,11 @@ impl Store {
         for theirs in new.findings {
             let entry = match self.findings.get(&theirs.id) {
                 Some(ours) => {
-                    let (notes, handed_out) = (union(&ours.notes, &theirs.notes, |n| n.at), union(&ours.handed_out, &theirs.handed_out, |h| h.at));
+                    let notes = union(&ours.notes, &theirs.notes, |n| n.at);
+                    let mut handed_out = union(&ours.handed_out, &theirs.handed_out, |h| h.at);
+                    // One may know that it is done.
+                    handed_out.sort_by_key(|h| (h.at, h.agent_id.clone(), h.done_at.is_none()));
+                    handed_out.dedup_by(|b, a| (a.at, &a.agent_id) == (b.at, &b.agent_id));
                     let later = if theirs.updated_at > ours.updated_at { theirs } else { ours.clone() };
                     Finding { notes, handed_out, ..later }
                 }
@@ -197,12 +238,20 @@ impl Store {
             self.put_finding(entry)?;
         }
         for theirs in new.posts {
-            if self.posts.get(&theirs.id).is_none_or(|ours| theirs.reacted_at > ours.reacted_at) {
-                self.put_post(theirs)?;
+            let entry = match self.posts.get(&theirs.id) {
+                Some(ours) => {
+                    let seen_at = ours.seen_at.into_iter().chain(theirs.seen_at).min();
+                    let later = if theirs.reacted_at > ours.reacted_at { theirs } else { ours.clone() };
+                    ImproverPost { seen_at, ..later }
+                }
+                None => theirs,
+            };
+            if self.posts.get(&entry.id) != Some(&entry) {
+                self.put_post(entry)?;
             }
         }
         for theirs in new.orders {
-            if self.orders.get(&theirs.id).is_none_or(|ours| theirs.done_at > ours.done_at) {
+            if self.orders.get(&theirs.id).is_none_or(|ours| (theirs.done_at, theirs.taken_at) > (ours.done_at, ours.taken_at)) {
                 self.put_order(theirs)?;
             }
         }
@@ -459,6 +508,7 @@ impl Store {
             finding,
             reaction: None,
             reacted_at: None,
+            seen_at: None,
         };
         self.put_post(post)
     }
@@ -473,6 +523,28 @@ impl Store {
     pub(super) fn react(&mut self, id: &str, reaction: Option<Reaction>, now: i64) -> ApiResult<ImproverPost> {
         let post = self.posts.get(id).ok_or_else(|| ApiError::not_found(format_args!("post {id}")))?;
         self.put_post(ImproverPost { reaction, reacted_at: Some(now), ..post.clone() })
+    }
+
+    // ─── what the user has seen ───────────────────────────────────────────────────────────
+
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.posts.len(), self.posts.values().filter(|p| p.seen_at.is_none()).count())
+    }
+
+    /// The user looks at the feed and sees the posts `ids`; whether one of them was new.
+    pub(super) fn see(&mut self, ids: &[String], now: i64) -> ApiResult<bool> {
+        let mut home = self.present().cloned().ok_or_else(|| ApiError::conflict("there is no Improver on this host"))?;
+        home.visit = Some(match home.visit {
+            Some(visit) if now - visit.last < VISIT_GAP => ImproverVisit { last: now, ..visit },
+            earlier => ImproverVisit { start: now, last: now, before: earlier.map(|v| v.last) },
+        });
+        self.set_home(home)?;
+        let new: Vec<ImproverPost> = ids.iter().filter_map(|id| self.posts.get(id)).filter(|p| p.seen_at.is_none()).cloned().collect();
+        let any = !new.is_empty();
+        for post in new {
+            self.put_post(ImproverPost { seen_at: Some(now), ..post })?;
+        }
+        Ok(any)
     }
 
     // ─── orders ───────────────────────────────────────────────────────────────────────────
@@ -492,7 +564,7 @@ impl Store {
         if let Some(id) = post.as_ref().filter(|id| !self.posts.contains_key(*id)) {
             return Err(ApiError::not_found(format_args!("post {id}")));
         }
-        self.put_order(ImproverOrder { id: new_id(), at: now, text: text.to_owned(), post, answer: None, done_at: None })
+        self.put_order(ImproverOrder { id: new_id(), at: now, text: text.to_owned(), post, taken_at: None, answer: None, done_at: None })
     }
 
     fn put_order(&mut self, order: ImproverOrder) -> ApiResult<ImproverOrder> {
@@ -501,13 +573,31 @@ impl Store {
         Ok(order)
     }
 
+    /// The Improver knows of the order `id` now (`None`: of every open one); those that were news.
+    pub(super) fn take_orders(&mut self, id: Option<&str>, now: i64) -> ApiResult<Vec<ImproverOrder>> {
+        let fresh = |o: &&ImproverOrder| o.taken_at.is_none() && o.done_at.is_none() && id.is_none_or(|id| o.id == id);
+        let new: Vec<ImproverOrder> = self.orders.values().filter(fresh).cloned().collect();
+        new.into_iter().map(|o| self.put_order(ImproverOrder { taken_at: Some(now), ..o })).collect()
+    }
+
+    /// Agent `agent_id` reported back about all that was handed out to it; the findings it was for.
+    pub(super) fn handed_back(&mut self, agent_id: &str, now: i64) -> ApiResult<Vec<Finding>> {
+        let mine = |h: &HandedOut| h.agent_id == agent_id && h.done_at.is_none();
+        let open: Vec<Finding> = self.findings.values().filter(|f| f.handed_out.iter().any(mine)).cloned().collect();
+        let close = |mut f: Finding| {
+            f.handed_out.iter_mut().filter(|h| h.agent_id == agent_id && h.done_at.is_none()).for_each(|h| h.done_at = Some(now));
+            self.put_finding(f)
+        };
+        open.into_iter().map(close).collect()
+    }
+
     pub(super) fn finish_order(&mut self, id: &str, answer: Option<String>, now: i64) -> ApiResult<ImproverOrder> {
         let order = self.orders.get(id.trim()).ok_or_else(|| ApiError::not_found(format_args!("order {id}")))?.clone();
         let mut needed = Needed(Vec::new());
         let answer = needed.take("text", "what came of it, for the user", answer);
         needed.check()?;
         limit("text", &answer, MAX_TEXT)?;
-        self.put_order(ImproverOrder { answer: Some(answer), done_at: Some(now), ..order })
+        self.put_order(ImproverOrder { answer: Some(answer), taken_at: order.taken_at.or(Some(now)), done_at: Some(now), ..order })
     }
 }
 
@@ -516,6 +606,63 @@ mod tests {
     use super::*;
 
     const DAY: i64 = 86_400_000;
+
+    fn bare(id: &str, at: i64) -> ImproverPost {
+        serde_json::from_value(serde_json::json!({ "id": id, "at": at, "kind": "finding", "title": format!("t{id}"), "text": "x" })).unwrap()
+    }
+
+    #[test]
+    fn the_feed_comes_in_pages_and_says_what_is_new() {
+        let min = 60_000;
+        let mut posts: Vec<ImproverPost> = (0..300).map(|n| bare(&n.to_string(), n)).collect();
+        (posts[299].follows, posts[298].follows) = (Some("10".into()), Some("297".into()));
+        for p in &mut posts[..297] {
+            p.seen_at = Some(5 * min);
+        }
+        let order = |id: &str, at, done_at: Option<i64>| ImproverOrder { id: id.into(), at, text: "x".into(), post: None, taken_at: None, answer: None, done_at };
+        let mut orders: Vec<ImproverOrder> = (0..30).map(|n| order(&n.to_string(), n, Some(n))).collect();
+        orders.push(order("open", -1, None));
+        let entries = Entries { findings: Vec::new(), posts, orders };
+        let visit = ImproverVisit { start: 5 * min, last: 5 * min, before: Some(1) };
+
+        // Long after that visit: only what nobody saw is new, since then.
+        let f = feed(entries.clone(), Some(visit), 40, None, 100 * min);
+        assert_eq!((f.posts.len(), f.older, f.posts[0].id.as_str(), f.since), (40, 260, "299", Some(5 * min)));
+        assert_eq!(f.new, ["299", "298", "297"]);
+        assert_eq!(f.earlier.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["10"], "the other one is on the page");
+        assert_eq!((f.orders[0].id.as_str(), f.orders.len(), f.more_orders), ("open", FEED_ORDERS, 11));
+        // Within it: what was seen in it still counts as new.
+        let f = feed(entries.clone(), Some(visit), 2, Some("10"), 20 * min);
+        assert_eq!((f.posts.len(), f.older, f.new.len(), f.since, f.earlier.len()), (290, 10, 290, Some(1), 0));
+        // Never looked, more asked for than there is, a post that is gone.
+        let f = feed(entries, None, 1000, Some("nope"), 0);
+        assert_eq!((f.posts.len(), f.older, f.since), (300, 0, None));
+    }
+
+    #[test]
+    fn a_visit_is_the_same_for_half_an_hour() {
+        let dir = temp();
+        let mut s = Store::load(&dir);
+        assert!(s.see(&[], 0).is_err(), "nothing here");
+        s.set_home(serde_json::from_value(serde_json::json!({ "projectId": "p", "mode": "suggest", "agentIds": [] })).unwrap()).unwrap();
+        s.put_post(bare("a", 1)).unwrap();
+        s.put_post(bare("b", 2)).unwrap();
+        assert_eq!(s.counts(), (2, 2));
+        let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        assert!(s.see(&ids(&["a", "gone"]), 1000).unwrap());
+        assert!(!s.see(&ids(&["a"]), 1000 + VISIT_GAP - 1).unwrap(), "seen before");
+        assert_eq!(s.present().unwrap().visit, Some(ImproverVisit { start: 1000, last: 1000 + VISIT_GAP - 1, before: None }));
+        s.see(&ids(&["b"]), 1000 + 3 * VISIT_GAP).unwrap();
+        let visit = s.present().unwrap().visit.unwrap();
+        assert_eq!((visit.start, visit.before), (1000 + 3 * VISIT_GAP, Some(1000 + VISIT_GAP - 1)));
+        // Kept over a restart, and the earliest look counts when two hosts put theirs together.
+        let mut s = Store::load(&dir);
+        assert_eq!((s.counts(), s.posts["a"].seen_at), ((2, 0), Some(1000)));
+        let theirs = ImproverPost { seen_at: Some(7), reaction: Some(Reaction::More), reacted_at: Some(8), ..bare("a", 1) };
+        s.import(Entries { posts: vec![theirs, ImproverPost { seen_at: Some(9_999_999), ..bare("b", 2) }], ..Entries::default() }).unwrap();
+        assert_eq!((s.posts["a"].seen_at, s.posts["a"].reaction, s.posts["b"].seen_at), (Some(7), Some(Reaction::More), Some(1000 + 3 * VISIT_GAP)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn temp() -> PathBuf {
         std::env::temp_dir().join(format!("coocoo-improver-{}", new_id()))

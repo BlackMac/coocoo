@@ -57,6 +57,7 @@ pub(crate) struct App {
     detached: ConnSink,
     /// Last logged `browser.input` per client and profile (logged at most every 10 min).
     pub input_logged: Mutex<std::collections::HashMap<String, i64>>,
+    pub improver_costs: Mutex<crate::improver::Costs>,
 }
 
 /// Per-connection flags shared between the connection loop and request handlers.
@@ -168,6 +169,7 @@ impl App {
             next_conn: AtomicU64::new(1),
             detached: ConnSink::new(0, detached_tx),
             input_logged: Mutex::new(std::collections::HashMap::new()),
+            improver_costs: Mutex::default(),
         })
     }
 
@@ -294,7 +296,7 @@ impl App {
             "projects" if method == "projects.remove" && params["id"].as_str().is_some_and(|id| self.agents.is_improver_project(id)) => {
                 Err(ApiError::conflict("this is the Improver's project: switch the Improver off first (Settings)"))
             }
-            "improver" if method == "improver.costs" => ok(self.improver_costs().await?),
+            "improver" if method == "improver.costs" => ok(self.improver_costs(params)?),
             "fleet" if method == "fleet.projectAdd" => self.fleet_project_add(params).await,
             "fleet" if method == "fleet.projectSet" => self.fleet_project_set(params).await,
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,

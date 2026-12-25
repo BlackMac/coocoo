@@ -29,6 +29,7 @@
   const StatsView = () => import('./views/StatsView.svelte');
   const WorkflowsView = () => import('./views/WorkflowsView.svelte');
   const SwarmView = () => import('./views/SwarmView.svelte');
+  const ImproverView = () => import('./views/ImproverView.svelte');
   const VibeView = () => import('./views/VibeView.svelte');
 
   const endpoint = resolveEndpoint();
@@ -150,6 +151,8 @@
           {#key `${route.host}:${route.id}`}<AgentView host={route.host} id={route.id} />{/key}
         {:else if route.name === 'forum'}
           <ForumView host={route.host} thread={route.id} />
+        {:else if route.name === 'improver'}
+          {#await ImproverView() then m}<m.default />{/await}
         {:else if route.name === 'settings'}
           <SettingsView />
         {/if}

@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
-pub use crate::improver::descends;
+pub use crate::improver::{HandOut, Spending, descends};
 use crate::state::{Agent, Life, Meta, RestartMark, State};
 
 /// `[agents]` section of `config.toml`.

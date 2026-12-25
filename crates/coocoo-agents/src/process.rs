@@ -987,6 +987,11 @@ impl Sink for LiveSink<'_> {
                 if let Err(err) = agent.timeline.lock().upsert(&item) {
                     tracing::warn!(agent = %agent.id, %err, "timeline write failed");
                 }
+                if item.kind == ItemKind::User
+                    && let Some(text) = &item.text
+                {
+                    agents.improver_got(&agent.id, text);
+                }
                 agents.emit_item(&agent.id, item);
             }
             Effect::Progress(mut item) => {

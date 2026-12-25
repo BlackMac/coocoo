@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod feed;
 mod moving;
 
 const ARRANGE: &str = "arrange";
@@ -231,6 +232,7 @@ async fn it_suggests_or_arranges_as_the_user_says() {
     assert!(std::fs::read_to_string(f.home_b.0.join("p/.record")).unwrap().contains("The Improver improves the projects for the user"), "started anew with the sentence");
     let kept = f.ui.ok(None, "improver.findings", json!({ "state": "running" })).await;
     assert_eq!(kept["findings"][0]["handedOut"][0]["agentId"], json!(f.c), "{kept}");
+    assert!(kept["findings"][0]["handedOut"][0]["doneAt"].is_i64(), "its report came: {kept}");
 
     // An agent of its own only where no coordinator is; for a finding; stopped with it.
     let spawn = |finding: Option<&str>| json!([at("coocoo_spawn", b, &f.p, json!({ "prompt": "RUN [{\"sleep\": 15}]", "finding": finding }))]);

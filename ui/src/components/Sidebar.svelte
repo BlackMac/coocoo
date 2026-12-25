@@ -6,7 +6,7 @@
   import { agentState, namedRole, STATE_RANK, unnamed, type AgentState } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import type { AgentSummary, Project } from '../lib/protocol';
-  import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, MessagesSquare, Moon, Plus, Search, Server, Sun, Bot, Waypoints } from '../lib/icons';
+  import { ChevronRight, Download, Ellipsis, FolderGit2, LayoutDashboard, MessagesSquare, Moon, Plus, Search, Server, Sprout, Sun, Bot, Waypoints } from '../lib/icons';
   import { agentMenu, projectMenu, renameAgent, renameProject } from '../lib/menus';
   import StatusDot from './StatusDot.svelte';
   import HostDot from './HostDot.svelte';
@@ -245,6 +245,13 @@
       <MessagesSquare size={15} />
       <span>Forum</span>
     </a>
+    {#if fleet.improverShown}
+      <a class="row" class:active={route.name === 'improver'} href="#/improver">
+        <Sprout size={15} />
+        <span>Improver</span>
+        {#if fleet.improverUnseen}<span class="badge" title="New posts">{fleet.improverUnseen}</span>{/if}
+      </a>
+    {/if}
     <button class="row" onclick={() => (ui.paletteOpen = true)}>
       <Search size={15} />
       <span>Jump to…</span>

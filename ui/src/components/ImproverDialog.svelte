@@ -95,10 +95,16 @@
 
   $effect(() => {
     if (!home) return;
-    fleet.call('improver.costs', undefined, hostId, 200_000).then(
-      (c) => (costs = c),
-      (e) => (costsError = said(e)),
-    );
+    let again: ReturnType<typeof setTimeout>;
+    const addUp = () =>
+      fleet.improverCosts(hostId).then(
+        (c) => {
+          costs = c;
+          if (c.refreshing) again = setTimeout(addUp, 3000);
+        },
+        (e) => (costsError = said(e)),
+      );
+    addUp();
     fleet.coordinatorRules(hostId, home.projectId).then(
       (r) => {
         rules = r;
@@ -106,6 +112,7 @@
       },
       (e) => (rulesError = said(e)),
     );
+    return () => clearTimeout(again);
   });
 
   const sum = (c: ImproverCost) => c.own + c.agents;
@@ -315,12 +322,12 @@
       {#if home}
         <div class="field">
           <span>Costs</span>
-          {#if costs}
+          {#if costs?.at}
             <div class="costs">
               {@render amount(costs.round ? costs.round.endedAt || !wasOn ? `Last round, ${dateTime(costs.round.at)}` : 'This round, so far' : 'Last round', costs.lastRound, 'none in the last 30 days')}
               {@render amount('Last 30 days', costs.days30, '')}
             </div>
-            <span class="hint">API equivalent: what the tokens would cost at API prices, a subscription is billed differently. What a project's coordinator uses for its orders counts there, not here.</span>
+            <span class="hint">API equivalent: what the tokens would cost at API prices, a subscription is billed differently. What coordinators use for its orders counts there, not here (about {cost(sum(costs.orders))} in 30 days).</span>
             {#if costs.missing?.length}<span class="hint warn">May be incomplete: {costs.missing.join('; ')}</span>{/if}
           {:else if costsError}
             <span class="hint err">{costsError}</span>

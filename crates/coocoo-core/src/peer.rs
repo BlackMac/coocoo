@@ -821,8 +821,6 @@ fn request_timeout(method: &str) -> Duration {
         "improver.hosts",
         "improver.candidate",
         "improver.orderAdd",
-        // Reads the usage statistics of every host.
-        "improver.costs",
         "git.commit",
         "git.merge",
         "git.fetch",

@@ -501,6 +501,8 @@ impl Agents {
                     return Received::NotYet;
                 }
                 report.foreign |= report.outcome == Outcome::Waiting && !self.is_fleet_coordinator(&owner.id);
+                let from = report.agent_id.clone();
+                let ended;
                 {
                     let mut st = owner.state.lock();
                     let Some(at) = st.awaiting.iter().position(|a| a.watch.as_deref() == Some(watch.as_str()) && a.seen < mail.seq) else {
@@ -514,7 +516,11 @@ impl Agents {
                         st.awaiting.remove(at);
                     }
                     st.sync_awaiting();
+                    ended = !st.awaiting.iter().any(|a| a.watch.as_deref() == Some(watch.as_str()));
                     st.reports.push(report);
+                }
+                if ended {
+                    self.improver_handed_back(&owner.id, &from);
                 }
                 Received::Stored(owner)
             }

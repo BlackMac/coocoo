@@ -324,6 +324,7 @@
             Paused: {improver.hostName}, where it runs, cannot be reached. In Config another host can take over.
           {:else if improver}
             On, on {fleet.host(improver.hostId)?.name ?? improver.hostName}: {improver.mode === 'arrange' ? 'arranges small things itself' : 'only suggests'}.
+            <a class="chat" href="#/improver">Read its feed</a> ·
             <a class="chat" href={href({ name: 'agent', host: improver.hostId, id: improver.agentId })}>Open its chat</a>
           {:else}
             Off. It watches your agents on all linked hosts, measures where things snag, gets small improvements made and reports briefly.

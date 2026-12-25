@@ -12,6 +12,7 @@ import type {
   CoordinatorRules,
   FleetRole,
   FleetState,
+  ImproverCosts,
   ImproverState,
   HostInfo,
   HostStats,
@@ -218,6 +219,8 @@ export class Fleet {
   /** The same for the Improver: `improver.get` per host, kept current by `improver.updated`. */
   improvers = $state<Record<string, ImproverState>>({});
   improverRoles = $derived(latest(namedRoles(this.improvers)));
+  /** Counts what changed in the Improver's feed, on any host: the view loads it again. */
+  improverChanges = $state(0);
   /** Counts changes of each host's Forum (`forum.*` events): views showing it load again. */
   forumChanges = $state<Record<string, number>>({});
   /** Secrets (names and files, never values) per `host:projectId`, kept current by `project.secrets`. */
@@ -708,6 +711,26 @@ export class Fleet {
     return this.improverRoles[0]?.hostId ?? ran ?? this.homeId;
   }
 
+  /** The host whose feed to read: the Improver's own, else one with a copy. */
+  get improverFeedHost(): string | undefined {
+    const there = (host?: string) => !!host && !!this.hosts[host]?.online && !!this.improvers[host];
+    const owner = this.improverRoles[0]?.hostId;
+    if (there(owner)) return owner;
+    const hosts = Object.keys(this.improvers).filter(there);
+    const latest = (a: string, b: string) => (this.improvers[b].copyAt ?? 0) - (this.improvers[a].copyAt ?? 0);
+    return hosts.find((h) => this.improvers[h].home) ?? hosts.filter((h) => this.improvers[h].copyAt).sort(latest)[0];
+  }
+
+  /** The feed is worth a place in the navigation: the Improver is on, or has written something. */
+  get improverShown(): boolean {
+    return this.improverRoles.length > 0 || Object.values(this.improvers).some((s) => s.posts || s.moving);
+  }
+
+  get improverUnseen(): number {
+    const host = this.improverFeedHost;
+    return (host && this.improvers[host].unseen) || 0;
+  }
+
   /** Switches the Improver on or off, or changes its settings. */
   async setImprover(host: string, params: ParamsOf<'improver.set'>): Promise<void> {
     this.improvers[host] = await this.call('improver.set', params, host, 120_000);
@@ -716,6 +739,11 @@ export class Fleet {
   /** `host` has the Improver go on although its present host cannot be reached. */
   async takeImprover(host: string): Promise<void> {
     this.improvers[host] = await this.call('improver.take', undefined, host, 120_000);
+  }
+
+  /** Known costs, at once; `refreshing`: newer ones are being added up. */
+  improverCosts(host: string): Promise<ImproverCosts> {
+    return this.call('improver.costs', { today: new Date().setHours(0, 0, 0, 0) }, host);
   }
 
   /** Switches an Improver off; one out of reach is released by the hosts that follow it. */
@@ -1034,7 +1062,9 @@ export class Fleet {
     });
     c.on('improver.updated', (s, host) => {
       this.improvers[host] = s;
+      this.improverChanges++;
     });
+    for (const event of ['improver.post', 'improver.order'] as const) c.on(event, () => this.improverChanges++);
     for (const event of ['forum.thread', 'forum.removed', 'forum.settings'] as const) {
       c.on(event, (_, host) => {
         this.forumChanges[host] = (this.forumChanges[host] ?? 0) + 1;

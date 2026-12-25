@@ -399,6 +399,9 @@ impl Agents {
                     st.sync_awaiting();
                     st.reports.push(Report { quiet, ..report.clone() });
                 }
+                if !report.more {
+                    self.improver_handed_back(&owner.id, &agent.id);
+                }
                 self.changed(&owner);
                 self.deliver_reports(&owner);
             }

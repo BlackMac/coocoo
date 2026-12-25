@@ -784,15 +784,16 @@ to another host (“Its host” below).
 `ImproverState` = `{ role?: FleetRole (with mode), hosts?: FleetHost[], home?: { projectId, mode,
 agentIds (every agent it was, latest last), round?: { at, endedAt? }, seat?, host? ("auto" or a host
 id), movedAt?, arrival?, next?: { hostId, hostName, why, model?, thinking? } }, moving?: { hostId, hostName,
-state: "waiting" | "paused" | "returning", error? }, copyAt? }`; `seat` = `{ line, term }`; `mode` = `"suggest"`
+state: "waiting" | "paused" | "returning", error? }, copyAt?, posts?, unseen? }` (`posts` it has here,
+`unseen` of them by the user on any device); `seat` = `{ line, term }`; `mode` = `"suggest"`
 (default) | `"arrange"`. `Finding` = `{ id, at, updatedAt, state: "open" | "running" | "closed", text,
-place, before: Measure, change?, by?, startedAt?, checkAt?, handedOut?: { hostId, agentId, at }[],
+place, before: Measure, change?, by?, startedAt?, checkAt?, handedOut?: { hostId, agentId, at, doneAt? (its final report) }[],
 result?: "helped" | "didNotHelp" | "takenBack" | "dropped", after?: Measure, closedAt?, notes?: { at,
 text }[] }`, `Measure` = `{ value, source, period }`, `place` = `{ hostId? (absent: every host),
 hostName?, projectId?, projectName? }`. `ImproverPost` = `{ id, at, kind: "finding" | "order" |
 "result" | "question", title, text, metric?: { value, before?, label }, place?, details? (Markdown),
-follows? (post id), finding?, reaction?: "more" | "less", reactedAt? }`. `ImproverOrder` = `{ id, at,
-text, post?, answer?, doneAt? }`.
+follows? (post id), finding?, reaction?: "more" | "less", reactedAt?, seenAt? }`. `ImproverOrder` = `{ id, at,
+text, post?, takenAt? (it reached the Improver), answer?, doneAt? }`.
 
 | Method | Who | Params | Result |
 |---|---|---|---|
@@ -805,8 +806,10 @@ text, post?, answer?, doneAt? }`.
 | `improver.keep` | linked daemon | `{ hostName, bundle }` | `{}` |
 | `improver.release` | user | – | as `fleet.release` |
 | `improver.join` / `improver.leave` | linked daemon | `{ role }` / – | as `fleet.join`/`fleet.leave` |
-| `improver.costs` | all | – | `{ round?, lastRound?: Cost, days30: Cost, missing?: string[] }`, `Cost` = `{ own, agents, agentCount }` in API-equivalent dollars from the statistics of every host (`insights.usage`, so it may take a while). `agents`: those it started and theirs. `lastRound`: what it used from the round's start to its end, and what the agents it started then used until now. `missing` names hosts whose numbers are missing or may be out of date |
+| `improver.costs` | all | `{ today? (the caller's last midnight, Unix ms; default UTC) }` | `{ at?, refreshing?, today?, all30?, round?, lastRound?: Cost, days30: Cost, orders: Cost, missing?: string[] }`, `Cost` = `{ own, agents, agentCount }` in API-equivalent dollars from the statistics of every host. Answers at once with what is known (`at` absent: nothing yet) and adds up anew behind it when that is older than 10 minutes (`refreshing`: ask again). `today`, `all30`: all agents of all hosts, absent when unknown. `days30`, `lastRound`: the Improver and the agents it started, and theirs. `orders`: an estimate of what others spent on its orders in 30 days: all that the coordinators (`own`) used from getting one until their final report, other work included, and the agents they started in that time. `missing` names hosts whose numbers are missing or may be out of date |
 | `improver.findings` / `improver.posts` / `improver.orders` | user, Improver | `{ state? (findings only), offset?, limit? (20, ≤ 200) }` | `{ findings \| posts \| orders, more }`, latest first |
+| `improver.feed` | user | `{ limit? (20, ≤ 1000), until? (back to this post at least) }` | `{ posts (latest first), older: n, new: postId[], since?, earlier: { id, at, title }[] (what `posts` go on with, if not among them), orders (≤ 20, open ones first), moreOrders: n, copy?: { hostId, hostName, at } }` — from a host that only has a copy, that copy; see “The feed” |
+| `improver.seen` | user | `{ ids }` | `{}` — the user has these posts on the screen; `conflict` on a host that only has a copy and during a move |
 | `improver.react` | user | `{ postId, reaction: "more" \| "less" \| null }` | `ImproverPost` — `null` takes it back |
 | `improver.orderAdd` | user | `{ text, postId? }` | `ImproverOrder` — kept, and sent to its chat as `[Order from the user in the Improver's feed, id …]`; `conflict` while it is off |
 | `improver.board` / `improver.cardAdd` | Improver | as `fleet.board` / `fleet.cardAdd` | the same; cards go into the inbox only (`forbidden` otherwise) |
@@ -839,6 +842,11 @@ text, post?, answer?, doneAt? }`.
   At most two findings are `running`, and five posts are made per day in its time zone; more is
   `conflict`. A finding closed as `didNotHelp` can still become `takenBack`. Values of secrets its
   process knows are masked.
+- **The feed.** New is what the user has not seen on any device, and what they first saw in the visit
+  that is going on; looking again within 30 minutes is the same visit. `improver.updated`,
+  `improver.post` and `improver.order` say that it changed. `overview` gives the Improver the 20 latest
+  reactions (of `improver.react`) and the open orders, which count as taken from then on; so does an
+  order once its message is in the chat.
 - **Tools and instructions.** `coocoo_improver` (`action`: overview, findings, finding_add,
   finding_start, finding_note, finding_close, posts, post, orders, order_done), `projectId` and `host`
   for `kanban_list` and `kanban_add`, and in `arrange` `finding` for `coocoo_send` and `coocoo_spawn`.

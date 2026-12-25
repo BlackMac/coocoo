@@ -10,26 +10,26 @@ const B: &str = "imp-host-b";
 /// What happens to the next `method` that A sends: the link breaks before B gets it, or once B has
 /// done it.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Cut {
+pub(super) enum Cut {
     Before,
     AfterDone,
     /// B says no instead; the link holds.
     Refused,
 }
 
-struct Wire {
+pub(super) struct Wire {
     open: watch::Sender<bool>,
     cut: Mutex<Option<(&'static str, Cut)>>,
 }
 
 impl Wire {
-    fn set(&self, open: bool) {
+    pub(super) fn set(&self, open: bool) {
         self.open.send_replace(open);
     }
-    fn cut(&self, method: &'static str, when: Cut) {
+    pub(super) fn cut(&self, method: &'static str, when: Cut) {
         *self.cut.lock().unwrap() = Some((method, when));
     }
-    async fn broken(&self) {
+    pub(super) async fn broken(&self) {
         let mut open = self.open.subscribe();
         tokio::time::timeout(STEP, open.wait_for(|open| !*open)).await.expect("the link breaks").unwrap();
     }
@@ -106,20 +106,20 @@ fn history(home: &Home, hours: i64, load: f64, free_gb: u64) {
     std::fs::write(home.0.join("data/load.json"), json!({ "cpuCount": 4, "memTotal": 512u64 << 30, "hours": hours }).to_string()).unwrap();
 }
 
-struct Pair {
-    a: Option<Arc<Daemon>>,
-    b: Option<Arc<Daemon>>,
+pub(super) struct Pair {
+    pub(super) a: Option<Arc<Daemon>>,
+    pub(super) b: Option<Arc<Daemon>>,
     at: [String; 2],
-    ids: [String; 2],
-    ui: Client,
-    on_b: Client,
-    wire: Arc<Wire>,
-    home_a: Home,
-    home_b: Home,
+    pub(super) ids: [String; 2],
+    pub(super) ui: Client,
+    pub(super) on_b: Client,
+    pub(super) wire: Arc<Wire>,
+    pub(super) home_a: Home,
+    pub(super) home_b: Home,
 }
 
 impl Pair {
-    async fn new() -> Pair {
+    pub(super) async fn new() -> Pair {
         Self::with(Home::new("imp-host-a"), Home::new(B)).await
     }
 
@@ -134,32 +134,32 @@ impl Pair {
         Pair { a: Some(a), b: Some(b), at, ids, ui, on_b, wire, home_a, home_b }
     }
 
-    async fn stop_a(&mut self) {
+    pub(super) async fn stop_a(&mut self) {
         self.a.take().unwrap().shutdown().await;
     }
 
-    async fn stop_b(&mut self) {
+    pub(super) async fn stop_b(&mut self) {
         self.b.take().unwrap().shutdown().await;
     }
 
-    async fn start_a(&mut self) {
+    pub(super) async fn start_a(&mut self) {
         self.a = Some(self.home_a.start(&self.at[0]).await);
         self.ui = Client::connect(self.a.as_ref().unwrap()).await;
     }
 
-    async fn start_b(&mut self) {
+    pub(super) async fn start_b(&mut self) {
         self.b = Some(self.home_b.start(&self.at[1]).await);
         self.on_b = Client::connect(self.b.as_ref().unwrap()).await;
     }
 
-    async fn linked(&mut self) {
+    pub(super) async fn linked(&mut self) {
         self.wire.set(true);
         let [a, b] = self.ids.clone();
         self.ui.online(&b).await;
         self.on_b.online(&a).await;
     }
 
-    async fn stop(mut self) {
+    pub(super) async fn stop(mut self) {
         for daemon in [self.a.take(), self.b.take()].into_iter().flatten() {
             daemon.shutdown().await;
         }
@@ -167,7 +167,7 @@ impl Pair {
 
     /// Switched on on A with a finding under way, a post the user reacted to, an open order, rules
     /// and a name: its agent.
-    async fn filled(&mut self, extra: Value) -> String {
+    pub(super) async fn filled(&mut self, extra: Value) -> String {
         let (state, i) = on(&mut self.ui, None, extra).await;
         running(&mut self.ui, &i, "edit fails often").await;
         let host = self.ids[0].clone();
