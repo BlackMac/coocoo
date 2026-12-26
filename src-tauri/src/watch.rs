@@ -5,7 +5,7 @@
 //! external daemon. Baselines come from short-lived `agents.list` snapshots taken at startup,
 //! when a host comes online and after a lag/resync — never by polling.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,14 +31,21 @@ pub const TRAY_ID: &str = "main";
 pub const IDLE_LABEL: &str = "No agents active";
 
 /// Events the tracker reacts to; everything else is skipped before parsing.
-const RELEVANT: [&str; 6] = [
+const RELEVANT: [&str; 7] = [
     events::AGENT_UPDATED,
     events::AGENT_REMOVED,
     events::AGENT_REQUEST,
+    events::NEEDS_UPDATED,
     events::HOST_UPDATED,
     events::HOST_REMOVED,
     events::SYSTEM_RESYNC,
 ];
+/// Under this client id the daemon keeps the shell's notification settings (the UI changes them)
+/// and has its morning message (`push.poll`).
+const CLIENT_ID: &str = "desktop-app";
+const POLL_EVERY: Duration = Duration::from_secs(60);
+/// Longer than the daemon waits for linked hosts.
+const POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
 const NOTIFICATION_BODY_MAX: usize = 200;
@@ -74,6 +81,25 @@ enum Input {
     Snapshot { host: String, agents: Vec<AgentLite> },
     /// Refetch every host's agents.
     Resync,
+    /// Time to ask for the morning message.
+    Poll,
+    /// `None`: no answer.
+    Polled(Option<Poll>),
+}
+
+/// Answer of `push.poll`.
+#[derive(Deserialize)]
+struct Poll {
+    /// Finished turns wait for the morning message.
+    hold: bool,
+    #[serde(default)]
+    message: Option<Morning>,
+}
+
+#[derive(Deserialize)]
+struct Morning {
+    title: String,
+    body: String,
 }
 
 #[derive(Clone)]
@@ -112,6 +138,21 @@ struct RequestLite {
     agent_id: String,
     #[serde(default)]
     payload: Value,
+}
+
+#[derive(Deserialize)]
+struct NeedsLite {
+    #[serde(default)]
+    alert: bool,
+    #[serde(default)]
+    need: Option<NeedLite>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NeedLite {
+    #[serde(default)]
+    project_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +292,28 @@ async fn fetch_agents(conn: &Conn, host: Option<String>) -> anyhow::Result<Vec<(
     Ok(hosts.into_iter().zip(lists).map(|(host, list)| (host, list.unwrap_or_default())).collect())
 }
 
+/// Asks for the morning message and says which hosts something was held back of.
+async fn poll(conn: Conn, held: Vec<String>, tx: mpsc::Sender<Input>) {
+    let ask = async {
+        let mut ws = conn.connect().await?;
+        let request = json!({ "id": 1, "method": "push.poll", "params": { "clientId": CLIENT_ID, "device": "desktop", "held": held } });
+        ws.send(Message::text(request.to_string())).await?;
+        let answer: Poll = recv_result(&mut ws, 1).await?;
+        let _ = ws.close(None).await;
+        anyhow::Ok(answer)
+    };
+    let answer = match tokio::time::timeout(POLL_TIMEOUT, ask).await {
+        Ok(Ok(answer)) => Some(answer),
+        // An older daemon, or none: nobody would send a morning message.
+        Ok(Err(err)) => {
+            tracing::debug!("asking for the morning message failed: {err:#}");
+            None
+        }
+        Err(_) => None,
+    };
+    let _ = tx.send(Input::Polled(answer)).await;
+}
+
 async fn send(ws: &mut Ws, id: u64, method: &str, host: Option<&str>) -> anyhow::Result<()> {
     let mut request = json!({ "id": id, "method": method });
     if let Some(host) = host {
@@ -300,6 +363,8 @@ enum Effect {
     Notify { title: String, body: String },
     /// Fetch the agents of one host, or of all online hosts.
     Snapshot(Option<String>),
+    /// A finished turn waits for the morning message: tell the daemon.
+    Held,
 }
 
 /// Agent states of the whole fleet and the notification decisions derived from them.
@@ -308,6 +373,10 @@ struct Fleet {
     /// Keyed by `(host id, agent id)`.
     agents: HashMap<(String, String), Agent>,
     online: HashMap<String, bool>,
+    /// [`Poll::hold`]
+    hold: bool,
+    /// Hosts finished turns were held back of that the daemon has not heard of yet.
+    held: BTreeSet<String>,
 }
 
 impl Fleet {
@@ -320,6 +389,11 @@ impl Fleet {
                 None
             }
             events::AGENT_REQUEST => self.on_request(host, parse(json)?),
+            events::NEEDS_UPDATED => {
+                let NeedsLite { alert, need } = parse(json)?;
+                let body = need.and_then(|n| n.project_name).unwrap_or_default();
+                alert.then(|| Effect::Notify { title: "Urgent: needs you now".to_owned(), body })
+            }
             events::HOST_UPDATED => {
                 let info: HostLite = parse(json)?;
                 let was_online = self.online.insert(info.id.clone(), info.online).unwrap_or(false);
@@ -340,7 +414,7 @@ impl Fleet {
     }
 
     fn on_agent(&mut self, host: String, update: AgentLite) -> Option<Effect> {
-        let entry = self.agents.entry((host, update.id)).or_insert_with(|| Agent {
+        let entry = self.agents.entry((host.clone(), update.id)).or_insert_with(|| Agent {
             title: String::new(),
             status: update.status,
             pending: 0,
@@ -348,7 +422,7 @@ impl Fleet {
             input_notified: false,
         });
         let finished = matches!(entry.status, AgentStatus::Running | AgentStatus::Starting)
-            && update.status == AgentStatus::Idle
+            && matches!(update.status, AgentStatus::Idle | AgentStatus::Error)
             && update.unread;
         entry.title = update.title;
         entry.status = update.status;
@@ -359,10 +433,18 @@ impl Fleet {
         if update.pending_requests == 0 && update.status != AgentStatus::Waiting {
             entry.input_notified = false;
         }
-        if !finished || entry.finish_notified {
+        let failed = update.status == AgentStatus::Error;
+        if !finished || (entry.finish_notified && !failed) {
             return None;
         }
         entry.finish_notified = true;
+        if failed {
+            return Some(Effect::Notify { title: format!("Agent failed: {}", display_title(&entry.title)), body: update.preview.unwrap_or_default() });
+        }
+        if self.hold {
+            self.held.insert(host);
+            return Some(Effect::Held);
+        }
         Some(Effect::Notify {
             title: format!("Agent finished: {}", display_title(&entry.title)),
             body: update.preview.unwrap_or_default(),
@@ -406,6 +488,15 @@ impl Fleet {
         self.online.insert(host, true);
     }
 
+    /// Without an answer everything is announced at once.
+    fn on_poll(&mut self, answer: Option<Poll>) -> Option<Effect> {
+        self.hold = answer.as_ref().is_some_and(|a| a.hold);
+        let answer = answer?;
+        self.held.clear();
+        let Morning { title, body } = answer.message?;
+        Some(Effect::Notify { title, body })
+    }
+
     /// Tray summary line.
     fn label(&self) -> String {
         let (mut running, mut waiting) = (0usize, 0usize);
@@ -441,7 +532,20 @@ struct Tracker {
 
 impl Tracker {
     async fn run(mut self, mut rx: mpsc::Receiver<Input>) {
+        let tx = self.tx.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut every = tokio::time::interval(POLL_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                if tx.send(Input::Poll).await.is_err() {
+                    return;
+                }
+            }
+        });
         while let Some(input) = rx.recv().await {
+            // Shown also while the user looks at the app: nothing there says it.
+            let morning = matches!(input, Input::Polled(_));
             let effect = match input {
                 Input::Event { name, host, json } => self.fleet.on_event(&name, host, &json),
                 Input::Snapshot { host, agents } => {
@@ -449,9 +553,16 @@ impl Tracker {
                     None
                 }
                 Input::Resync => Some(Effect::Snapshot(None)),
+                Input::Poll => Some(Effect::Held),
+                Input::Polled(answer) => self.fleet.on_poll(answer),
             };
             match effect {
-                Some(Effect::Notify { title, body }) => self.notify(title, &body),
+                Some(Effect::Notify { title, body }) if morning || !self.focused.load(Ordering::Relaxed) => self.notify(title, &body),
+                Some(Effect::Notify { .. }) => {}
+                Some(Effect::Held) => {
+                    let held = self.fleet.held.iter().cloned().collect();
+                    tauri::async_runtime::spawn(poll(self.conn.clone(), held, self.tx.clone()));
+                }
                 Some(Effect::Snapshot(host)) => {
                     tauri::async_runtime::spawn(snapshot(self.conn.clone(), host, self.tx.clone()));
                 }
@@ -475,11 +586,7 @@ impl Tracker {
         self.label = label;
     }
 
-    /// Native notification, only while the user is not looking at the app.
     fn notify(&self, title: String, body: &str) {
-        if self.focused.load(Ordering::Relaxed) {
-            return;
-        }
         let mut builder = self.app.notification().builder().title(title);
         let body = truncate(body.trim(), NOTIFICATION_BODY_MAX);
         if !body.is_empty() {
@@ -563,6 +670,32 @@ mod tests {
         assert_eq!(update(&mut fleet, "a", "running", false, 0), None);
         assert_eq!(update(&mut fleet, "a", "idle", true, 0), Some(done));
         assert_eq!(fleet.label(), IDLE_LABEL);
+    }
+
+    #[test]
+    fn finished_turns_wait_for_the_morning_message_the_rest_does_not() {
+        let mut fleet = Fleet::default();
+        let poll = |json: Value| serde_json::from_value::<Option<Poll>>(json).unwrap();
+        assert_eq!(fleet.on_poll(poll(json!({ "hold": true, "message": null }))), None);
+        update(&mut fleet, "a", "running", false, 0);
+        assert_eq!(update(&mut fleet, "a", "idle", true, 0), Some(Effect::Held));
+        assert_eq!(fleet.held.iter().collect::<Vec<_>>(), ["h1"]);
+        // It fails while the finished turn is still unread.
+        update(&mut fleet, "a", "running", true, 0);
+        assert!(matches!(update(&mut fleet, "a", "error", true, 0), Some(Effect::Notify { title, .. }) if title == "Agent failed: Fix login"));
+        assert!(matches!(request(&mut fleet, "r", "b"), Some(Effect::Notify { .. })));
+        let need = |alert: bool| json!({ "event": "needs.updated", "host": "h1", "data": { "need": { "projectName": "Shop" }, "alert": alert } }).to_string();
+        let urgent = Effect::Notify { title: "Urgent: needs you now".into(), body: "Shop".into() };
+        assert_eq!(fleet.on_event(events::NEEDS_UPDATED, "h1".into(), &need(true)), Some(urgent));
+        assert_eq!(fleet.on_event(events::NEEDS_UPDATED, "h1".into(), &need(false)), None);
+
+        let message = poll(json!({ "hold": true, "message": { "title": "1 thing for you today", "body": "1 finished turn", "hash": "#/", "tag": "morning" } }));
+        assert_eq!(fleet.on_poll(message), Some(Effect::Notify { title: "1 thing for you today".into(), body: "1 finished turn".into() }));
+        assert!(fleet.held.is_empty());
+        // No answer (an older daemon): at once, as before.
+        fleet.on_poll(None);
+        update(&mut fleet, "c", "running", false, 0);
+        assert!(matches!(update(&mut fleet, "c", "idle", true, 0), Some(Effect::Notify { .. })));
     }
 
     #[test]

@@ -7,6 +7,10 @@
 // and `sw.js` shows it. Where Web Push is unavailable (plain HTTP LAN, no SW), the old
 // in-tab `new Notification` remains as the fallback.
 //
+// At once come only things somebody's work waits for. Finished turns are held back for the morning
+// message, as long as the daemon says that there is one (`push.poll`): with Web Push the daemon
+// sends it, else this page fetches and shows it.
+//
 // Presence: `push.ack { visible }` tells the daemon this device is actively looking at
 // Coocoo, so it skips pushing (the SW double-checks no window is visible).
 
@@ -48,12 +52,13 @@ export function notificationsEnabled(): boolean {
 
 /** The device's saved notification preferences, sent with the subscription. */
 export function pushPrefs(): PushPrefs {
-  const on = { needsYou: true, finished: true, agentNames: true };
+  const on = { needsYou: true, finished: true, agentNames: true, atOnce: false, morningAt: '08:00' };
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   try {
     const raw = localStorage.getItem(PUSH_PREFS_KEY);
-    return raw ? { ...on, ...(JSON.parse(raw) as Partial<PushPrefs>) } : on;
+    return { ...on, ...(raw ? (JSON.parse(raw) as Partial<PushPrefs>) : {}), timeZone };
   } catch {
-    return on;
+    return { ...on, timeZone };
   }
 }
 
@@ -64,13 +69,18 @@ export async function setPushPrefs(prefs: Partial<PushPrefs>): Promise<void> {
   } catch {
     /* storage unavailable */
   }
-  if (!swRegistration || !pushSubscription) return;
-  await fleet.call('push.setPrefs', { clientId: clientId(), prefs: merged }).catch(() => {});
+  // Sends them along, now and every minute until it succeeds.
+  if (notificationsEnabled()) await poll();
 }
 
 let swRegistration: ServiceWorkerRegistration | null = null;
 let pushSubscription: PushSubscription | null = null;
 let presenceTimer: number | undefined;
+let pollTimer: number | undefined;
+/** The daemon has a morning message for this client: finished turns wait for it. */
+let hold = false;
+/** Hosts something was held back of that the daemon has not heard of yet. */
+const held = new Set<string>();
 
 export async function setNotifications(on: boolean): Promise<boolean> {
   try {
@@ -79,6 +89,7 @@ export async function setNotifications(on: boolean): Promise<boolean> {
     /* storage unavailable */
   }
   if (!on) {
+    stopPolling();
     await disablePush().catch(() => {});
     return false;
   }
@@ -87,8 +98,60 @@ export async function setNotifications(on: boolean): Promise<boolean> {
     const answer = await Notification.requestPermission();
     if (answer !== 'granted') return false;
   }
-  if (pushAvailable()) await enablePush().catch(() => {});
+  await begin();
   return true;
+}
+
+/** Once per page load: notifications that are on go on. */
+export function resumeNotifications(): void {
+  if (!fleet.native && notificationsEnabled()) void begin();
+}
+
+async function begin(): Promise<void> {
+  if (pushAvailable()) await enablePush().catch(() => (pushSubscription = null));
+  stopPolling();
+  pollTimer = window.setInterval(poll, 60_000);
+  await poll();
+}
+
+function stopPolling(): void {
+  clearInterval(pollTimer);
+  hold = false;
+}
+
+async function poll(): Promise<void> {
+  const reported = [...held];
+  try {
+    const answer = await fleet.call('push.poll', { clientId: clientId(), device: device(), prefs: pushPrefs(), deviceKey: deviceKey(), held: reported });
+    for (const host of reported) held.delete(host);
+    hold = answer.hold;
+    if (answer.message) show(answer.message.title, answer.message.body, answer.message.hash, answer.message.tag);
+  } catch {
+    // Nobody would send a morning message: everything at once.
+    hold = false;
+  }
+}
+
+/**
+ * The same id on the pages of all hosts this browser may share a cookie with (hosts under one
+ * domain), so that daemons that are linked send this device one morning message, not one each.
+ */
+function deviceKey(): string {
+  const read = (name: string) => new RegExp(`(?:^|; )${name}=([0-9a-f]+)`).exec(document.cookie)?.[1];
+  const write = (name: string, value: string, domain: string, age: number) => {
+    document.cookie = `${name}=${value}; path=/; max-age=${age}; SameSite=Lax${domain && `; domain=${domain}`}${location.protocol === 'https:' ? '; Secure' : ''}`;
+  };
+  const id = read('coocoo_device') ?? Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+  const labels = location.hostname.split('.');
+  // The widest one the browser accepts: it refuses public suffixes.
+  const domain = labels.map((_, i) => labels.slice(labels.length - 1 - i).join('.')).find((d) => {
+    write('coocoo_probe', '1', d, 60);
+    const taken = !!read('coocoo_probe');
+    write('coocoo_probe', '1', d, 0);
+    return taken;
+  });
+  write('coocoo_device', id, domain ?? '', 400 * 86_400);
+  return id;
 }
 
 async function enablePush(): Promise<void> {
@@ -108,6 +171,7 @@ async function enablePush(): Promise<void> {
     clientId: clientId(),
     device: device(),
     prefs: pushPrefs(),
+    deviceKey: deviceKey(),
   });
   startPresence();
 }
@@ -122,19 +186,20 @@ async function disablePush(): Promise<void> {
   pushSubscription = null;
 }
 
-/** Reports visibility now and on every change; throttled to one call per 30 s per state. */
+function sendPresence(): void {
+  fleet.send('push.ack', { clientId: clientId(), visible: document.visibilityState === 'visible' });
+}
+
+/** Reports visibility now, on every change and every 30 s. */
 function startPresence(): void {
   stopPresence();
-  const send = () => {
-    const visible = document.visibilityState === 'visible';
-    fleet.send('push.ack', { clientId: clientId(), visible });
-  };
-  send();
-  document.addEventListener('visibilitychange', send);
-  presenceTimer = window.setInterval(send, 30_000);
+  sendPresence();
+  document.addEventListener('visibilitychange', sendPresence);
+  presenceTimer = window.setInterval(sendPresence, 30_000);
 }
 
 function stopPresence(): void {
+  document.removeEventListener('visibilitychange', sendPresence);
   if (presenceTimer !== undefined) {
     clearInterval(presenceTimer);
     presenceTimer = undefined;
@@ -162,10 +227,23 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof w
   });
 }
 
-/** Legacy fallback: shows a notification when the page is hidden; no service worker needed. */
-export function notify(title: string, body: string, hash: string, tag: string): void {
+/** Shows a notification about `host` while the page is hidden, unless the daemon pushes it: that
+ *  one pushes only what happens on its own host. */
+export function notify(title: string, body: string, hash: string, tag: string, host: string): void {
   if (document.visibilityState === 'visible' || !notificationsEnabled()) return;
-  if (pushAvailable() && swRegistration) return; // push already covers this device
+  if (pushSubscription && host === fleet.homeId) return;
+  show(title, body, hash, tag);
+}
+
+/** `notify` for a finished turn, which waits for the morning message if there is one. */
+export function notifyFinished(title: string, body: string, hash: string, tag: string, host: string): void {
+  if (!hold) return notify(title, body, hash, tag, host);
+  if (document.visibilityState === 'visible') return;
+  held.add(host);
+  void poll();
+}
+
+function show(title: string, body: string, hash: string, tag: string): void {
   const n = new Notification(title, { body, tag, silent: false });
   n.onclick = () => {
     window.focus();

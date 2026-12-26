@@ -349,3 +349,46 @@ fn an_unreadable_file_is_kept_aside() {
     assert!(aside);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// What the morning message counts on this host.
+#[tokio::test]
+async fn what_is_open_for_the_user() {
+    let root = temp();
+    let (agents, _) = host(&root);
+    const TODAY: &str = "2027-01-05";
+    const END: i64 = 1_000_000_000_000_000;
+    let open = |agents: &Agents| {
+        let mut open: Vec<_> = agents.open_for_user(TODAY, END).into_iter().map(|i| (i.kind, i.agent, i.same)).collect();
+        open.sort();
+        open
+    };
+    assert!(open(&agents).is_empty());
+    let set = |id: &str, edit: &dyn Fn(&mut crate::state::State)| {
+        let agent = agents.get(id).unwrap();
+        let mut st = agent.state.lock();
+        edit(&mut st);
+        st.sync();
+    };
+    // Finished and nobody has read it, also when it works again.
+    set("a", &|s| s.summary.unread = true);
+    assert_eq!(open(&agents), [(OpenKind::Finished, "Agent a".into(), None)]);
+    // It asks: that is what waits. Passed on here it is one thing; another host's dialog counts here too.
+    ask(&agents.get("a").unwrap(), "r1");
+    let copy = |id: &str, host: Option<&str>| UiRequest {
+        id: format!("copy-{id}"),
+        agent_id: "c".into(),
+        method: "ask".into(),
+        payload: json!({}),
+        created_at: 1,
+        relay: Some(coocoo_proto::RequestRelay { agent_id: id.into(), agent_title: format!("Agent {id}"), request_id: "r1".into(), host_id: host.map(str::to_owned), note: None }),
+    };
+    set("c", &|s| s.relays = vec![copy("a", None), copy("far", Some("two"))]);
+    let waiting = |id: &str, host: &str| (OpenKind::Waiting, format!("Agent {id}"), Some(format!("agent:{host}:{id}")));
+    assert_eq!(open(&agents), [waiting("a", "h"), waiting("far", "two")]);
+    // Put off beyond today; until then it counts.
+    by(&agents, None, "needs.snooze", json!({ "requestId": "r1", "until": END - 1 })).await.unwrap();
+    assert_eq!(open(&agents).len(), 2);
+    by(&agents, None, "needs.snooze", json!({ "requestId": "r1", "until": END })).await.unwrap();
+    assert_eq!(open(&agents), [waiting("far", "two")]);
+    let _ = std::fs::remove_dir_all(&root);
+}

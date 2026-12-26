@@ -1899,6 +1899,36 @@ pub struct Need {
     pub closed: Option<NeedClosed>,
 }
 
+/// What something open for the user is, in the order the morning message names it (`push.open`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OpenKind {
+    /// An urgent entry of “Needs you”.
+    Urgent,
+    /// An agent waits for the user in a dialog, or stopped with an error.
+    Waiting,
+    /// An entry whose date is today or past.
+    Due,
+    Decision,
+    Todo,
+    /// A finished turn nobody has read.
+    Finished,
+}
+
+/// One thing that is open for the user on a host (`push.open`), for the morning message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenItem {
+    pub kind: OpenKind,
+    /// Title of the agent it comes from.
+    pub agent: String,
+    /// Since when.
+    pub ts: i64,
+    /// Items with the same text here are one thing, also on different hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same: Option<String>,
+}
+
 /// Payload of `needs.updated`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

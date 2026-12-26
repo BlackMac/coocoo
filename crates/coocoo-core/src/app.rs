@@ -47,6 +47,8 @@ pub(crate) struct App {
     /// Listen address and the `system.network` switch.
     pub listen: crate::network::ListenState,
     pub peers: RwLock<Vec<Arc<PeerLink>>>,
+    /// Daemons linked to this one (their ids), by connection.
+    pub linked_from: Mutex<std::collections::HashMap<u64, String>>,
     /// Becomes `true` once on shutdown; connection loops and the server watch it.
     pub shutdown: watch::Sender<bool>,
     /// Pre-encoded `system.resync` event for lagging connections.
@@ -165,6 +167,7 @@ impl App {
             push,
             listen,
             peers: RwLock::new(Vec::new()),
+            linked_from: Mutex::default(),
             shutdown: watch::Sender::new(false),
             resync,
             omp_version: OnceCell::new(),
@@ -231,6 +234,7 @@ impl App {
     /// Cleanup when a client connection goes away.
     pub fn conn_closed(&self, conn_id: u64) {
         self.listen.link_closed(conn_id);
+        self.linked_from.lock().remove(&conn_id);
         self.browser.conn_closed(conn_id);
         self.stats.conn_closed(conn_id);
         self.terminals.conn_closed(conn_id);
@@ -314,7 +318,7 @@ impl App {
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
             "agents" | "boards" | "schedules" | "forum" | "needs" | "secrets" | "coordinators" | "fleet" | "improver" => self.agents.dispatch(method, params).await,
             "browser" => self.browser.dispatch(method, params, &caller.sink).await,
-            "push" => self.push.dispatch(method, params).await,
+            "push" => self.push.dispatch(self, method, params).await,
             "intro" => self.intro_method(method, params).await,
             "insights" => self.insights_method(caller, method, params).await,
             _ => Err(ApiError::unknown_method(method)),
@@ -531,7 +535,11 @@ impl App {
                     let local = matches!(p.scope, Scope::Local);
                     conn.scope_local.store(local, Ordering::Relaxed);
                     if local {
-                        *conn.peer_host.lock() = p.host.filter(|h| !h.is_empty());
+                        let host = p.host.filter(|h| !h.is_empty());
+                        if let Some(host) = &host {
+                            self.linked_from.lock().insert(caller.sink.id, host.clone());
+                        }
+                        *conn.peer_host.lock() = host;
                         conn.peer.store(true, Ordering::Relaxed);
                         if let Some(addr) = conn.addr {
                             self.listen.link_opened(caller.sink.id, addr.local);

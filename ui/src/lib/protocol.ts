@@ -1307,6 +1307,20 @@ export interface PushPrefs {
   finished: boolean;
   /** Include the agent title in the notification (privacy: names on the lock screen). */
   agentNames: boolean;
+  /** No morning message: finished turns are announced at once. */
+  atOnce: boolean;
+  /** When the morning message comes (`HH:MM`). */
+  morningAt: string;
+  /** IANA zone of the device; without it the host's. */
+  timeZone?: string;
+}
+
+/** The morning message for a client that shows notifications itself (`push.poll`). */
+export interface MorningMessage {
+  title: string;
+  body: string;
+  hash: string;
+  tag: string;
 }
 
 /** A device registered for push on this daemon (endpoint and keys stay server-side). */
@@ -1314,6 +1328,8 @@ export interface PushDeviceInfo {
   clientId: string;
   device: string;
   prefs: PushPrefs;
+  /** It is not pushed to but shows notifications itself while it runs. */
+  itself: boolean;
   createdAt: number;
   lastSeen: number;
 }
@@ -1718,11 +1734,12 @@ export interface Methods {
   'stats.get': [Empty | undefined, HostStats];
   'push.state': [Empty | undefined, { vapidPublicKey: string }];
   'push.subscribe': [
-    { endpoint: string; keys: { p256dh: string; auth: string }; clientId: string; device?: Device; prefs?: PushPrefs },
+    { endpoint: string; keys: { p256dh: string; auth: string }; clientId: string; device?: Device; prefs?: PushPrefs; deviceKey?: string },
     Ok,
   ];
   'push.unsubscribe': [{ endpoint: string }, Ok];
-  'push.setPrefs': [{ clientId: string; prefs: PushPrefs }, Ok];
+  'push.setPrefs': [{ clientId: string; prefs: Partial<PushPrefs> }, Ok];
+  'push.poll': [{ clientId: string; device?: Device; prefs?: PushPrefs; deviceKey?: string; held?: string[] }, { hold: boolean; message: MorningMessage | null }];
   'push.devices': [Empty | undefined, PushDeviceInfo[]];
   'push.ack': [{ clientId: string; visible: boolean }, Ok];
 

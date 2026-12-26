@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::insights::{Actor, InsightEvent, current_origin, current_peer};
 use coocoo_proto::util::{new_id, now_ms, read_json, write_json_atomic};
-use coocoo_proto::{AgentRef, ApiError, ApiResult, Board, CardColumn, Coordinator, Need, NeedClosed, NeedEnd, NeedKind, NeedSolved, NeedsEvent, Project, events};
+use coocoo_proto::{AgentRef, AgentStatus, ApiError, ApiResult, Board, CardColumn, Coordinator, Need, NeedClosed, NeedEnd, NeedKind, NeedSolved, NeedsEvent, OpenItem, OpenKind, Project, UiRequest, events};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -511,6 +511,58 @@ impl Agents {
                 Ok(json!({ "needs": needs.open().filter(mine).collect::<Vec<_>>() }))
             }
         }
+    }
+
+    /// Everything on this host that is open for the user on the day `today` (`YYYY-MM-DD`), which
+    /// ends at `until` (Unix ms): what they put off beyond it and entries for a later date are not.
+    pub fn open_for_user(&self, today: &str, until: i64) -> Vec<OpenItem> {
+        let (needs, later) = {
+            let needs = self.needs.lock();
+            (needs.open().cloned().collect::<Vec<_>>(), needs.stored.later.clone())
+        };
+        let off = |key: String| later.get(&key).is_some_and(|back| *back >= until);
+        let mut open = Vec::new();
+        let agents: Vec<_> = self.agents.read().values().cloned().collect();
+        for agent in agents {
+            let st = agent.state.lock();
+            let me = &st.summary;
+            let item = |kind, ts| OpenItem { kind, agent: me.title.clone(), ts, same: None };
+            if st.life == Life::Stopped {
+                continue;
+            }
+            if st.dialogs().next().is_some() || !st.relays.is_empty() {
+                let waits = |host: &str, id: &str, title: &str, r: &UiRequest| {
+                    (!off(format!("request:{}", r.id)))
+                        .then(|| OpenItem { agent: title.to_owned(), same: Some(format!("agent:{host}:{id}")), ..item(OpenKind::Waiting, r.created_at) })
+                };
+                open.extend(st.dialogs().filter_map(|r| waits(self.host_id(), &me.id, &me.title, r)));
+                // Copies of another host's dialogs; that host may be away. Those of this one are
+                // listed with the agent that asked.
+                open.extend(st.relays.iter().filter_map(|r| {
+                    let o = r.relay.as_ref()?;
+                    let host = o.host_id.as_deref().filter(|h| *h != self.host_id())?;
+                    waits(host, &o.agent_id, &o.agent_title, r)
+                }));
+            } else if me.status == AgentStatus::Error {
+                if !off(format!("agent:{}", me.id)) {
+                    open.push(item(OpenKind::Waiting, me.last_activity_at));
+                }
+            } else if me.unread {
+                open.push(item(OpenKind::Finished, me.last_activity_at));
+            }
+        }
+        for need in needs {
+            let kind = match (&need.urgent, need.due.as_deref()) {
+                (Some(_), _) => OpenKind::Urgent,
+                _ if need.snoozed_until.is_some_and(|back| back >= until) => continue,
+                (_, Some(due)) if due > today => continue,
+                (_, Some(_)) => OpenKind::Due,
+                _ if need.kind == NeedKind::Decision => OpenKind::Decision,
+                _ => OpenKind::Todo,
+            };
+            open.push(OpenItem { kind, agent: need.author.title, ts: need.created_at, same: need.pr });
+        }
+        open
     }
 
     /// Titles of the open entries of agent `id`.

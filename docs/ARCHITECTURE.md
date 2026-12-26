@@ -42,6 +42,8 @@
   live in `<data_dir>/push/` (`vapid.key` 0600, `subscriptions.json` atomic). The UI registers
   `/sw.js` (root scope, so pushes arrive while the app is closed; iOS needs the Home Screen
   install) and acks visibility (`push.ack`) so a visible tab suppresses pushes.
+  Finished turns wait for the device's morning message (`push/morning.rs`), which the daemon that
+  holds them back puts together from its own and the linked hosts' `push.open` and sends itself.
 
 ## omp integration (the only harness)
 

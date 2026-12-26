@@ -2,7 +2,7 @@
 // can see, kept current from events. Entities from peers are keyed `${hostId}:${id}`.
 
 import { Client, type ConnState } from './client';
-import { notify } from './notify';
+import { notify, notifyFinished } from './notify';
 import type {
   AgentDetail,
   AgentSummary,
@@ -1071,7 +1071,8 @@ export class Fleet {
       this.agents[k] = a;
       if (prev && (prev.status === 'running' || prev.status === 'starting') && a.unread && !prev.unread) {
         const ok = a.status !== 'error';
-        notify(ok ? 'Ready for review' : 'Agent failed', `${this.nameOf(a)}${a.preview ? ` — ${a.preview}` : ''}`, href({ name: 'agent', host: h, id: a.id }), k);
+        const tell = ok ? notifyFinished : notify;
+        tell(ok ? 'Ready for review' : 'Agent failed', `${this.nameOf(a)}${a.preview ? ` — ${a.preview}` : ''}`, href({ name: 'agent', host: h, id: a.id }), k, h);
       }
       if (a.pendingRequests === 0 && this.requests[k]?.length) delete this.requests[k];
       if (a.status === 'error' && prev?.status !== 'error') this.#failOpen(k, a.error);
@@ -1107,7 +1108,7 @@ export class Fleet {
       const a = this.agents[k];
       // A copy of a dialog of this host was announced with the original.
       if (r.relay && !r.relay.hostId) return;
-      notify('Agent needs you', a ? this.nameOf(a) : 'An agent is waiting for input', href({ name: 'agent', host, id: r.agentId }), `req:${r.id}`);
+      notify('Agent needs you', a ? this.nameOf(a) : 'An agent is waiting for input', href({ name: 'agent', host, id: r.agentId }), `req:${r.id}`, host);
     });
     c.on('agent.requestResolved', ({ agentId, requestId }, host) => {
       const k = key(host, agentId);
@@ -1141,7 +1142,7 @@ export class Fleet {
       if (later) this.needsLater[host] = later;
       if (!need) return;
       this.#putNeed(host, need);
-      if (alert) notify('Urgent: needs you now', need.projectName ?? '', '#/', `urgent:${need.id}`);
+      if (alert) notify('Urgent: needs you now', need.projectName ?? '', '#/', `urgent:${need.id}`, host);
     });
     for (const event of ['forum.thread', 'forum.removed', 'forum.settings'] as const) {
       c.on(event, (_, host) => {

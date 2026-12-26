@@ -1,0 +1,496 @@
+use ece::crypto::EcKeyComponents;
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+
+use super::*;
+use crate::{Daemon, DaemonOptions, ListenOverride};
+
+/// 2027-01-05 08:00 in Berlin.
+const EIGHT: i64 = 1_799_132_400_000;
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+
+/// A push service and the device behind it: what arrived, decrypted.
+struct Phone {
+    url: String,
+    keys: PushKeys,
+    got: Arc<Mutex<Vec<Value>>>,
+    /// What it answers.
+    status: Arc<Mutex<u16>>,
+}
+
+impl Phone {
+    async fn new() -> Phone {
+        crate::ece_backend::install();
+        let (pair, auth) = ece::generate_keypair_and_auth_secret().unwrap();
+        let (public, private) = (pair.pub_as_raw().unwrap(), pair.raw_components().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/push", listener.local_addr().unwrap());
+        let (got, status) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(201)));
+        let (seen, answer) = (got.clone(), status.clone());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (private, seen, answer) = (private.clone(), seen.clone(), answer.clone());
+                tokio::spawn(async move { while let Some(()) = Self::serve(&mut socket, &private, &auth, &seen, &answer).await {} });
+            }
+        });
+        Phone { url, keys: PushKeys { p256dh: B64.encode(public), auth: B64.encode(auth) }, got, status }
+    }
+
+    async fn serve(socket: &mut tokio::net::TcpStream, private: &EcKeyComponents, auth: &[u8], seen: &Mutex<Vec<Value>>, answer: &Mutex<u16>) -> Option<()> {
+        let mut data = Vec::new();
+        let (head, len) = loop {
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.ok().filter(|n| *n > 0)?;
+            data.extend_from_slice(&buf[..n]);
+            if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())?;
+                if data.len() >= end + 4 + len {
+                    break (end + 4, len);
+                }
+            }
+        };
+        let status = *answer.lock();
+        if status < 300 {
+            let text = ece::decrypt(private, auth, &data[head..head + len]).unwrap();
+            seen.lock().push(serde_json::from_slice(&text).unwrap());
+        }
+        socket.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.ok()
+    }
+
+    fn take(&self) -> Vec<Value> {
+        std::mem::take(&mut self.got.lock())
+    }
+
+    /// Text of the only message that arrived.
+    fn one(&self) -> String {
+        let got = self.take();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((&got[0]["tag"], &got[0]["hash"], &got[0]["always"]), (&json!("morning"), &json!("#/"), &json!(true)));
+        got[0]["body"].as_str().unwrap().to_owned()
+    }
+
+    /// Registered with `host` since the evening before [`EIGHT`].
+    fn on(&self, host: &Host, key: Option<&str>, prefs: PushPrefs) {
+        let sub = PushSubscription {
+            endpoint: self.url.clone(),
+            keys: self.keys.clone(),
+            device_key: key.map(str::to_owned),
+            day: Some("2027-01-04".to_owned()),
+            prefs: PushPrefs { time_zone: Some("Europe/Berlin".to_owned()), ..prefs },
+            ..PushSubscription::new("phone", EIGHT - DAY)
+        };
+        let mut subs = host.push().subscriptions.lock();
+        subs.push(sub);
+        host.push().save(&subs);
+    }
+}
+
+struct Host {
+    daemon: Arc<Daemon>,
+    dir: PathBuf,
+}
+
+impl Host {
+    /// With the agents (`id`, `status`, `unread`) and entries of “Needs you”.
+    async fn new(name: &str, agents: &[(&str, &str, bool)], needs: Value) -> Host {
+        let dir = std::env::temp_dir().join(format!("coocoo-morning-{}", coocoo_proto::util::new_id()));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config/config.toml"), format!("hostId = \"{name}\"\nname = \"{name}\"\n")).unwrap();
+        let data = Paths::under(dir.clone()).data_dir;
+        for (id, status, unread) in agents {
+            let meta = json!({ "summary": {
+                "id": id, "hostId": name, "title": format!("Agent {id}"), "cwd": "/tmp", "status": status, "createdAt": 1,
+                "lastActivityAt": 1, "unread": unread, "pendingRequests": 0,
+                "error": (*status == "error").then_some("the login failed"),
+            } });
+            write_json_atomic(&data.join("agents").join(id).join("meta.json"), &meta).unwrap();
+        }
+        let entry = |n: &Value| {
+            let mut entry = json!({
+                "id": n["title"], "hostId": name, "kind": "todo", "reason": "Because.", "createdAt": 1, "updatedAt": 1,
+                "author": { "id": "x", "title": format!("Agent of {}", n["title"].as_str().unwrap()) },
+            });
+            entry.as_object_mut().unwrap().extend(n.as_object().unwrap().clone());
+            entry
+        };
+        let entries: Vec<Value> = needs.as_array().unwrap().iter().map(entry).collect();
+        write_json_atomic(&data.join("needs.json"), &json!({ "entries": entries, "later": {} })).unwrap();
+        Host { daemon: Self::start(&dir).await, dir }
+    }
+
+    async fn start(dir: &Path) -> Arc<Daemon> {
+        let listen = Some(ListenOverride::CommandLine("127.0.0.1:0".parse().unwrap()));
+        Daemon::start(DaemonOptions { paths: Paths::under(dir.to_path_buf()), listen }).await.unwrap()
+    }
+
+    async fn restart(&mut self) {
+        self.daemon.shutdown().await;
+        self.daemon = Self::start(&self.dir).await;
+    }
+
+    fn push(&self) -> &Arc<Push> {
+        &self.daemon.app.push
+    }
+
+    async fn link(&self, url: String, token: &str) {
+        let p = json!({ "kind": "direct", "url": url, "token": token });
+        let app = &self.daemon.app;
+        app.call(&app.detached_caller(), None, "hosts.add", p).await.map_err(|e| e.message).unwrap();
+    }
+
+    async fn link_to(&self, other: &Host) {
+        self.link(other.daemon.ws_url(), &other.daemon.token).await;
+        // Its side hears of the link a moment later.
+        for _ in 0..100 {
+            if other.daemon.app.linked_from.lock().values().any(|h| *h == self.daemon.host_id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the link was not noticed");
+    }
+
+    /// `other`, which it is linked to, goes down.
+    async fn loses(&self, other: &Host) {
+        other.daemon.shutdown().await;
+        for _ in 0..250 {
+            if !self.daemon.app.peer(&other.daemon.host_id).unwrap().info().online {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the link is still there");
+    }
+
+    async fn at(&self, now: i64) {
+        self.push().mornings(&self.daemon.app, now).await;
+    }
+
+    async fn poll(&self, client: &str, more: Value, now: i64) -> Value {
+        let mut p = json!({ "clientId": client });
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        self.push().poll(&self.daemon.app, serde_json::from_value(p).unwrap(), now).await.unwrap()
+    }
+
+    fn event(&self, name: &str, data: Value) {
+        self.push().on_event_data(&self.daemon.host_id, name, &data, |id| format!("Agent {id}"));
+    }
+
+    fn finishes(&self, id: &str) {
+        self.event("agent.updated", json!({ "id": id, "title": format!("Agent {id}"), "status": "idle", "unread": true, "pendingRequests": 0 }));
+    }
+
+    async fn stop(self) {
+        self.daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Titles of what arrives at once, sorted.
+async fn at_once(phone: &Phone) -> Vec<String> {
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut titles: Vec<String> = phone.take().iter().map(|p| p["title"].as_str().unwrap().to_owned()).collect();
+    titles.sort();
+    titles
+}
+
+fn everything(host: &Host) {
+    host.event("agent.request", json!({ "id": "r", "agentId": "a" }));
+    host.event("needs.updated", json!({ "need": { "id": "u", "projectName": "P" }, "alert": true }));
+    host.event("agent.updated", json!({ "id": "e", "title": "E", "status": "error", "unread": true, "pendingRequests": 0 }));
+    host.event("needs.updated", json!({ "need": { "id": "d", "projectName": "P" } }));
+    host.finishes("f");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn urgent_things_at_once_the_rest_in_the_morning() {
+    let needs = json!([
+        { "title": "decide", "kind": "decision", "options": ["A", "B"], "recommended": 0, "author": { "id": "read", "title": "Agent read" } },
+        { "title": "do" },
+        { "title": "overdue", "due": "2027-01-02" },
+        { "title": "due", "due": "2027-01-05" },
+        { "title": "next week", "due": "2027-01-12" },
+        { "title": "back at eight", "snoozedUntil": EIGHT },
+        { "title": "put off", "snoozedUntil": EIGHT + DAY },
+        { "title": "fire", "urgent": "It burns." },
+    ]);
+    let host = Host::new("one", &[("f", "hibernated", true), ("e", "error", true), ("read", "hibernated", false), ("gone", "stopped", true)], needs).await;
+    let phone = Phone::new().await;
+    phone.on(&host, None, PushPrefs::default());
+    everything(&host);
+    assert_eq!(at_once(&phone).await, ["Agent failed", "Agent needs you", "Urgent: needs you now"]);
+
+    host.at(EIGHT - 60_000).await;
+    assert!(phone.take().is_empty(), "not before its time");
+    host.at(EIGHT).await;
+    let got = phone.got.lock()[0].clone();
+    assert_eq!(got["title"], "8 things for you today");
+    assert_eq!(phone.one(), "1 urgent, 1 agent waits for you, 2 due, 1 decision, 2 to-dos, 1 finished turn\n“Agent of fire”, “Agent e”");
+    host.at(EIGHT + HOUR).await;
+    // The clock was wrong and is set back.
+    host.at(EIGHT - HOUR).await;
+    host.at(EIGHT + 60_000).await;
+    assert!(phone.take().is_empty(), "once a day");
+    host.at(EIGHT + DAY).await;
+    assert!(phone.one().contains("3 to-dos"), "what was put off is back the day after");
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_device_does_not_want_and_no_names() {
+    let host = Host::new("one", &[("f", "hibernated", true)], json!([{ "title": "do" }])).await;
+    let (quiet, private) = (Phone::new().await, Phone::new().await);
+    quiet.on(&host, None, PushPrefs { finished: false, ..PushPrefs::default() });
+    private.on(&host, None, PushPrefs { agent_names: false, ..PushPrefs::default() });
+    host.at(EIGHT).await;
+    assert_eq!(quiet.one(), "1 to-do\n“Agent of do”");
+    assert_eq!(private.one(), "1 to-do, 1 finished turn");
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_open_no_message() {
+    let host = Host::new("one", &[("a", "hibernated", false)], json!([{ "title": "later", "due": "2027-02-01" }])).await;
+    let phone = Phone::new().await;
+    phone.on(&host, None, PushPrefs::default());
+    host.at(EIGHT).await;
+    assert!(phone.take().is_empty());
+    assert_eq!(host.push().subscriptions.lock()[0].day.as_deref(), Some("2027-01-05"), "settled for the day");
+    host.stop().await;
+}
+
+/// Switched off, or with a time that is none: everything at once, as before. What was held back
+/// until then still comes the next morning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_morning_message_everything_comes_at_once() {
+    let host = Host::new("one", &[("f", "hibernated", true)], json!([])).await;
+    for prefs in [PushPrefs { at_once: true, ..PushPrefs::default() }, PushPrefs { morning_at: String::new(), ..PushPrefs::default() }] {
+        let phone = Phone::new().await;
+        phone.on(&host, None, prefs);
+        everything(&host);
+        assert_eq!(at_once(&phone).await, ["Agent failed", "Agent needs you", "Ready for review", "Urgent: needs you now"]);
+        host.at(EIGHT).await;
+        assert!(phone.take().is_empty());
+        host.push().subscriptions.lock().clear();
+    }
+
+    let phone = Phone::new().await;
+    phone.on(&host, None, PushPrefs::default());
+    host.finishes("f");
+    let p = json!({ "clientId": "phone", "prefs": { "atOnce": true } });
+    host.push().dispatch(&host.daemon.app, "push.setPrefs", p).await.unwrap();
+    assert!(at_once(&phone).await.is_empty());
+    host.at(EIGHT).await;
+    assert_eq!(phone.one(), "1 finished turn\n“Agent f”");
+    host.at(EIGHT + DAY).await;
+    assert!(phone.take().is_empty(), "that was the last one");
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_neither_loses_nor_repeats_the_message() {
+    let mut host = Host::new("one", &[("f", "hibernated", true)], json!([])).await;
+    let phone = Phone::new().await;
+    phone.on(&host, None, PushPrefs::default());
+    // Down at eight.
+    host.restart().await;
+    host.at(EIGHT + 3 * HOUR).await;
+    assert_eq!(phone.one(), "1 finished turn\n“Agent f”");
+    host.restart().await;
+    host.at(EIGHT + 4 * HOUR).await;
+    assert!(phone.take().is_empty());
+    // The push service is away: again a little later.
+    *phone.status.lock() = 503;
+    host.at(EIGHT + DAY).await;
+    *phone.status.lock() = 201;
+    host.at(EIGHT + DAY + 60_000).await;
+    assert!(phone.take().is_empty());
+    host.at(EIGHT + DAY + RETRY_MS).await;
+    phone.one();
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_device_at_its_own_time() {
+    let host = Host::new("one", &[("f", "hibernated", true)], json!([])).await;
+    let (berlin, tokyo) = (Phone::new().await, Phone::new().await);
+    berlin.on(&host, None, PushPrefs { morning_at: "09:30".into(), ..PushPrefs::default() });
+    tokyo.on(&host, None, PushPrefs::default());
+    host.push().subscriptions.lock()[1].prefs.time_zone = Some("Asia/Tokyo".into());
+    host.at(EIGHT - 8 * HOUR).await;
+    assert_eq!((berlin.take().len(), tokyo.take().len()), (0, 1), "08:00 in Tokyo");
+    host.at(EIGHT + HOUR).await;
+    host.at(EIGHT + HOUR + HOUR / 2).await;
+    assert_eq!((berlin.take().len(), tokyo.take().len()), (1, 0));
+    host.stop().await;
+}
+
+/// Two hosts, whoever is linked to whom: one message with both to a device that is registered
+/// with both, also when only one can be recognized to see the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_message_over_two_linked_hosts() {
+    let pr = "https://github.com/o/r/pull/1";
+    for both_ways in [false, true] {
+        let a = Host::new("aa", &[("f", "hibernated", true)], json!([{ "title": "merge", "pr": pr }])).await;
+        let b = Host::new("bb", &[("g", "hibernated", true)], json!([{ "title": "merge too", "pr": pr }])).await;
+        // Without the way back `bb` sees more, else the smaller id goes first.
+        b.link_to(&a).await;
+        if both_ways {
+            a.link_to(&b).await;
+        }
+        let (first, second) = if both_ways { (&a, &b) } else { (&b, &a) };
+        let phone = Phone::new().await;
+        phone.on(&a, Some("key"), PushPrefs::default());
+        phone.on(&b, Some("key"), PushPrefs::default());
+        second.at(EIGHT).await;
+        assert!(phone.take().is_empty(), "it gives way");
+        first.at(EIGHT).await;
+        assert!(phone.one().starts_with("1 to-do, 2 finished turns\n"));
+        for now in [EIGHT + 60_000, EIGHT + GRACE_MS, EIGHT + HOUR] {
+            a.at(now).await;
+            b.at(now).await;
+        }
+        assert!(phone.take().is_empty(), "both ways: {both_ways}");
+
+        // The host that goes first is down the next day: the other one sends after a while.
+        first.daemon.shutdown().await;
+        second.at(EIGHT + DAY).await;
+        second.at(EIGHT + DAY + GRACE_MS).await;
+        assert!(phone.one().contains("1 finished turn"));
+        a.stop().await;
+        b.stop().await;
+    }
+}
+
+/// Another device, or the same one that cannot be recognized, gets the message of each host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_doubt_two_messages() {
+    let a = Host::new("aa", &[("f", "hibernated", true)], json!([])).await;
+    let b = Host::new("bb", &[("g", "hibernated", true)], json!([{ "title": "do" }])).await;
+    a.link_to(&b).await;
+    let (mine, other, picky) = (Phone::new().await, Phone::new().await, Phone::new().await);
+    mine.on(&a, None, PushPrefs::default());
+    other.on(&b, Some("other"), PushPrefs::default());
+    // The message of `a` leaves out what this one wants from `b`.
+    picky.on(&a, Some("picky"), PushPrefs { needs_you: false, ..PushPrefs::default() });
+    picky.on(&b, Some("picky"), PushPrefs::default());
+    a.at(EIGHT).await;
+    b.at(EIGHT).await;
+    b.at(EIGHT + GRACE_MS).await;
+    assert!(mine.one().starts_with("1 to-do, 2 finished turns"));
+    assert!(other.one().starts_with("1 to-do, 1 finished turn"));
+    assert_eq!(picky.take().len(), 2);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A daemon of a version before `push.open`, with one agent that finished and one that waits.
+async fn older_host() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let answer = match request["method"].as_str().unwrap() {
+                        "system.hello" => json!({ "result": { "protocol": 1, "host": { "id": "old", "name": "old", "kind": "local", "online": true, "version": "0.26.0" }, "hosts": [] } }),
+                        "system.subscribe" => json!({ "result": {} }),
+                        "agents.list" => json!({ "result": [
+                            { "id": "x", "title": "Old one", "status": "idle", "unread": true, "pendingRequests": 0, "lastActivityAt": 1 },
+                            { "id": "y", "title": "Old two", "status": "waiting", "unread": false, "pendingRequests": 1, "lastActivityAt": 1 },
+                        ] }),
+                        method => json!({ "error": { "code": "unknown_method", "message": method } }),
+                    };
+                    let mut answer = answer;
+                    answer["id"] = request["id"].clone();
+                    ws.send(Message::text(answer.to_string())).await.unwrap();
+                }
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosts_that_are_away_or_older_are_named() {
+    let a = Host::new("aa", &[("f", "hibernated", true)], json!([])).await;
+    let b = Host::new("bb", &[("g", "hibernated", true)], json!([])).await;
+    a.link_to(&b).await;
+    a.link(older_host().await, "t").await;
+    a.loses(&b).await;
+    let (phone, private) = (Phone::new().await, Phone::new().await);
+    phone.on(&a, None, PushPrefs::default());
+    private.on(&a, None, PushPrefs { agent_names: false, ..PushPrefs::default() });
+    a.at(EIGHT).await;
+    assert!(phone.take().is_empty(), "it may only be late: the link is just being made after a start");
+    a.at(EIGHT + GRACE_MS).await;
+    assert_eq!(phone.one(), "1 agent waits for you, 2 finished turns\n“Old two”, “Agent f”\nWithout bb (away)\nOnly the agents of old (older Coocoo)");
+    assert_eq!(private.one(), "1 agent waits for you, 2 finished turns\nWithout 1 linked host (away)\nOnly the agents of 1 linked host (older Coocoo)");
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The desktop app and tabs without Web Push show it themselves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_asks_gets_it_once() {
+    let a = Host::new("aa", &[], json!([])).await;
+    let b = Host::new("bb", &[("g", "hibernated", true)], json!([])).await;
+    a.link_to(&b).await;
+    let zone = json!({ "prefs": { "timeZone": "Europe/Berlin" } });
+    let evening = EIGHT - 10 * HOUR;
+    assert_eq!(a.poll("tab", zone.clone(), evening).await, json!({ "hold": true, "message": null }));
+    let (one, two) = tokio::join!(a.poll("tab", zone.clone(), EIGHT), a.poll("tab", zone.clone(), EIGHT));
+    let got: Vec<&Value> = [&one["message"], &two["message"]].into_iter().filter(|m| !m.is_null()).collect();
+    assert_eq!(got.len(), 1, "two windows of one client: {got:?}");
+    assert_eq!(got[0]["body"], "1 finished turn\n“Agent g”");
+    assert_eq!(a.poll("tab", zone.clone(), EIGHT + HOUR).await["message"], Value::Null);
+
+    // It held something of `bb` back, which is away in the morning: it hears of that at least.
+    a.poll("tab", json!({ "held": ["bb", "unknown"] }), EIGHT + 2 * HOUR).await;
+    a.loses(&b).await;
+    assert_eq!(a.poll("tab", zone.clone(), EIGHT + DAY).await["message"], Value::Null);
+    let late = a.poll("tab", zone, EIGHT + DAY + GRACE_MS).await;
+    assert_eq!(late["message"]["body"], "Without bb (away)");
+
+    let off = a.poll("tab", json!({ "prefs": { "atOnce": true } }), EIGHT + DAY + HOUR).await;
+    assert_eq!(off, json!({ "hold": false, "message": null }));
+    assert!(a.push().subscriptions.lock().iter().all(PushSubscription::itself));
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Devices of the version before: the new behaviour, and the first message the next morning.
+#[test]
+fn devices_from_before() {
+    let old = json!([{
+        "endpoint": "https://push.example/x", "keys": { "p256dh": "k", "auth": "a" }, "clientId": "c", "device": "phone",
+        "prefs": { "needsYou": true, "finished": true, "agentNames": false }, "createdAt": 1, "lastSeen": 1,
+    }]);
+    let mut subs: Vec<PushSubscription> = serde_json::from_value(old).unwrap();
+    let sub = &mut subs[0];
+    assert!(sub.holds_finished() && !sub.prefs.agent_names && sub.prefs.morning_at == "08:00");
+    sub.prefs.time_zone = Some("Europe/Berlin".into());
+    sub.begin(EIGHT + HOUR);
+    assert_eq!(sub.due(EIGHT + 2 * HOUR), None);
+    assert_eq!(sub.due(EIGHT + DAY).unwrap(), ("2027-01-06".to_owned(), EIGHT + DAY + 16 * HOUR));
+    // Set to a time later the same day, it comes that day.
+    let at = |at: &str| serde_json::from_value::<PrefsPatch>(json!({ "morningAt": at })).unwrap();
+    sub.change(at("10:00"), EIGHT + HOUR);
+    assert!(sub.due(EIGHT + 2 * HOUR).is_some());
+    // An older client does not know the new fields: they stay.
+    sub.change(serde_json::from_value(json!({ "needsYou": false, "finished": true, "agentNames": true })).unwrap(), EIGHT);
+    assert_eq!((sub.prefs.morning_at.as_str(), sub.prefs.time_zone.as_deref()), ("10:00", Some("Europe/Berlin")));
+    // Clocks change on 28 March 2027 at two; an unknown zone falls back to the host's.
+    sub.change(at("02:30"), EIGHT);
+    let spring = 1_806_192_000_000 + HOUR;
+    sub.day = Some("2027-03-27".into());
+    assert_eq!(sub.due(spring).unwrap().0, "2027-03-28");
+    sub.prefs.time_zone = Some("Nowhere/Else".into());
+    assert!(sub.due(spring + DAY).is_some());
+}

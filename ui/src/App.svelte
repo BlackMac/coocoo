@@ -26,6 +26,7 @@
   import SettingsView from './views/SettingsView.svelte';
    import { track } from './lib/track';
   import { introduce } from './lib/intro.svelte';
+  import { resumeNotifications } from './lib/notify';
   import { ownExample } from './improver/own-example.svelte';
   import { desktopUpdate } from './lib/desktop-update.svelte';
   // Heavy and rarely opened: loaded on first visit.
@@ -47,6 +48,7 @@
   $effect(() => {
     if (!fleet.ready || introducing) return;
     introducing = true;
+    resumeNotifications();
     void introduce({ name: 'improver', dialog: { kind: 'intro.improver' }, prepare: () => ownExample.load() });
   });
 

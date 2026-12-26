@@ -2,7 +2,7 @@
 // opens the agent the notification is about. Served at the root scope so `push` events
 // arrive even when the tab is closed (iOS: only from the Home Screen app).
 //
-// Payload (from the daemon's push sender): { title, body, hash, tag }.
+// Payload (from the daemon's push sender): { title, body, hash, tag, always? }.
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
@@ -19,7 +19,8 @@ self.addEventListener('push', (event) => {
       const visible = await self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((cs) =>
         cs.some((c) => 'visibilityState' in c && c.visibilityState === 'visible'),
       );
-      if (visible) return; // The tab shows it already; the daemon skips this device only when the page acked.
+      // The morning message is shown in any case: no window says it.
+      if (visible && !payload.always) return; // The tab shows it already; the daemon skips this device only when the page acked.
       return self.registration.showNotification(payload.title || 'Coocoo', {
         body: payload.body || '',
         tag: payload.tag,

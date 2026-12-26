@@ -4,6 +4,9 @@
 //! events (local-origin bus events), so a phone connected to two daemons gets every event
 //! exactly once and no daemon depends on another for delivery.
 //!
+//! At once go only events somebody's work waits for; finished turns are held back for the
+//! device's morning message ([`morning`]), unless it has none.
+//!
 //! Storage: `<data_dir>/push/subscriptions.json` (atomic writes), VAPID keypair generated
 //! once into `<data_dir>/push/vapid.key` (0600). The public key (uncompressed point,
 //! base64url) goes to the client for `PushManager.subscribe`.
@@ -11,10 +14,10 @@
 //! Payloads stay small (notification title/body only, never transcript text): they are
 //! readable on the lock screen.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine as _;
@@ -38,6 +41,8 @@ use web_push::{SubscriptionInfo, VapidSignatureBuilder, WebPushMessageBuilder};
 
 use crate::app::App;
 
+mod morning;
+
 /// How often dead subscriptions are pruned.
 const SWEEP_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Messages are held by the push service for at most this long (TTL, seconds).
@@ -46,12 +51,18 @@ const TTL: u32 = 24 * 3600;
 const STALE_AFTER_MS: i64 = 90 * 24 * 3600 * 1000;
 /// Max body bytes of a notification payload.
 const MAX_BODY: usize = 200;
+/// A push service that has not answered by then has failed.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Visible clients report every 30 s (`push.ack`); one that is silent for longer is gone.
+const PRESENT_FOR: Duration = Duration::from_secs(90);
 
 /// One registered device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PushSubscription {
-    /// Browser push endpoint (capability URL: secret, never logged).
+    /// Browser push endpoint (capability URL: secret, never logged). Empty for a client that
+    /// shows notifications itself while it runs (`push.poll`: the desktop app, a tab without
+    /// Web Push).
     pub endpoint: String,
     /// Encryption keys of the subscription (base64url).
     pub keys: PushKeys,
@@ -61,21 +72,30 @@ pub(crate) struct PushSubscription {
     /// What the device wants pushed.
     #[serde(default)]
     pub prefs: PushPrefs,
+    /// The same on every daemon the device is registered with, where its browser can tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    /// The device's calendar day whose morning message is settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<String>,
+    /// Hosts something was held back of since the last morning message.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub held: BTreeSet<String>,
     pub created_at: i64,
-    /// Last `push.subscribe`/`push.ack` from this device (Unix ms).
+    /// Last `push.subscribe`/`push.poll` from this device (Unix ms).
     pub last_seen: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PushKeys {
     pub p256dh: String,
     pub auth: String,
 }
 
-/// Per-device notification preferences (defaults mirror the refinement).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Per-device notification preferences. What an older client or file does not name has its default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub(crate) struct PushPrefs {
     /// `ask`/`secret` requests ("Agent needs you").
     pub needs_you: bool,
@@ -83,11 +103,43 @@ pub(crate) struct PushPrefs {
     pub finished: bool,
     /// Include the agent title; without it notifications name only the event.
     pub agent_names: bool,
+    /// No morning message: finished turns are pushed at once.
+    pub at_once: bool,
+    /// When the morning message comes (`HH:MM`); anything else counts as `at_once`.
+    pub morning_at: String,
+    /// IANA zone of the device; without it the host's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
 }
 
 impl Default for PushPrefs {
     fn default() -> Self {
-        Self { needs_you: true, finished: true, agent_names: true }
+        Self { needs_you: true, finished: true, agent_names: true, at_once: false, morning_at: "08:00".to_owned(), time_zone: None }
+    }
+}
+
+/// The preferences a client sends: what it does not know stays.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrefsPatch {
+    needs_you: Option<bool>,
+    finished: Option<bool>,
+    agent_names: Option<bool>,
+    at_once: Option<bool>,
+    morning_at: Option<String>,
+    time_zone: Option<String>,
+}
+
+impl PrefsPatch {
+    fn apply(self, prefs: &mut PushPrefs) {
+        prefs.needs_you = self.needs_you.unwrap_or(prefs.needs_you);
+        prefs.finished = self.finished.unwrap_or(prefs.finished);
+        prefs.agent_names = self.agent_names.unwrap_or(prefs.agent_names);
+        prefs.at_once = self.at_once.unwrap_or(prefs.at_once);
+        if let Some(at) = self.morning_at {
+            prefs.morning_at = at;
+        }
+        prefs.time_zone = self.time_zone.or(prefs.time_zone.take());
     }
 }
 
@@ -98,6 +150,8 @@ struct DeviceInfo {
     client_id: String,
     device: String,
     prefs: PushPrefs,
+    /// It is not pushed to but shows notifications itself while it runs.
+    itself: bool,
     created_at: i64,
     last_seen: i64,
 }
@@ -105,13 +159,16 @@ struct DeviceInfo {
 /// What happened, as the payload tells the service worker.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Payload<'a> {
-    title: &'a str,
+struct Payload {
+    title: String,
     body: String,
     /// In-app route the notification opens (`#/a/<host>/<agent>`).
     hash: String,
     /// Replaces an earlier notification of the same agent and kind.
     tag: String,
+    /// Shown also while a window of Coocoo is visible: nothing else there says it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    always: bool,
 }
 
 pub(crate) struct Push {
@@ -121,8 +178,9 @@ pub(crate) struct Push {
     /// Public key (uncompressed point, base64url) for `PushManager.subscribe`.
     vapid_public: String,
     subscriptions: Mutex<Vec<PushSubscription>>,
-    /// Client ids with a connected, visible client; pushes skip them (the tab already shows it).
-    present: Mutex<HashSet<String>>,
+    /// When a client last said that it is visible; pushes skip it (the tab already shows it).
+    present: Mutex<HashMap<String, Instant>>,
+    waits: Mutex<HashMap<String, morning::Wait>>,
     client: PushClient,
 }
 
@@ -134,6 +192,7 @@ impl Push {
         let (vapid_private, vapid_public) = load_or_create_keys(&dir.join("vapid.key"));
         let store = dir.join("subscriptions.json");
         let subscriptions = read_json::<Vec<PushSubscription>>(&store).ok().flatten().unwrap_or_default();
+        let subscriptions = morning::begin_all(subscriptions, &store);
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_webpki_roots()
             .https_or_http()
@@ -144,13 +203,19 @@ impl Push {
             vapid_private,
             vapid_public,
             subscriptions: Mutex::new(subscriptions),
-            present: Mutex::new(HashSet::new()),
+            present: Mutex::default(),
+            waits: Mutex::default(),
             client: Client::builder(TokioExecutor::new()).build(https),
         })
     }
 
-    /// The background task: watch the bus for this daemon's agents, prune dead subscriptions.
+    /// The background tasks: watch the bus for this daemon's agents, prune dead subscriptions,
+    /// send the morning messages.
     pub fn start(self: &Arc<Self>, app: &Arc<App>) {
+        // Tests say what time it is.
+        if !cfg!(test) {
+            self.start_mornings(app);
+        }
         let (me, mut shutdown) = (self.clone(), app.shutdown.subscribe());
         let agents = app.agents.clone();
         let mut bus = app.emitter.subscribe();
@@ -206,12 +271,12 @@ impl Push {
                     return;
                 }
                 let title = title_of(&agent_id);
-                self.notify("needs_you", &agent_id, agent_hash(host_id, &agent_id), &title);
+                self.notify(host_id, "needs_you", &agent_id, agent_hash(host_id, &agent_id), &title);
             }
             // Only the project's name: what the entry says stays off the lock screen.
             "needs.updated" if data["alert"] == true => {
                 let text = |key: &str| data["need"][key].as_str().unwrap_or_default();
-                self.notify("urgent", text("id"), "#/".to_owned(), text("projectName"));
+                self.notify(host_id, "urgent", text("id"), "#/".to_owned(), text("projectName"));
             }
             "agent.updated" => {
                 let agent_id = data.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -225,35 +290,45 @@ impl Push {
                 }
                 let kind = if status == "error" { "failed" } else { "finished" };
                 let title = data.get("title").and_then(Value::as_str).unwrap_or_default().to_owned();
-                self.notify(kind, &agent_id, agent_hash(host_id, &agent_id), &title);
+                self.notify(host_id, kind, &agent_id, agent_hash(host_id, &agent_id), &title);
             }
             _ => {}
         }
     }
 
     /// Fan one notification about `id` (an agent, an entry of “Needs you”) out to every
-    /// subscribed, non-present device that wants it. It opens `hash`.
-    fn notify(self: &Arc<Self>, kind: &str, id: &str, hash: String, title: &str) {
-        let subs = self.subscriptions.lock().clone();
-        if subs.is_empty() {
-            return;
-        }
-        let present = self.present.lock().clone();
+    /// subscribed, non-present device that wants it now. It opens `hash`.
+    fn notify(self: &Arc<Self>, host_id: &str, kind: &str, id: &str, hash: String, title: &str) {
+        let subs = {
+            let mut subs = self.subscriptions.lock();
+            let mut held = false;
+            if kind == "finished" {
+                for sub in subs.iter_mut().filter(|s| !s.itself() && s.holds_finished()) {
+                    held |= sub.held.insert(host_id.to_owned());
+                }
+            }
+            if held {
+                self.save(&subs);
+            }
+            subs.clone()
+        };
         for sub in subs {
             let wants = match kind {
                 "needs_you" | "urgent" => sub.prefs.needs_you,
-                "finished" | "failed" => sub.prefs.finished,
+                "finished" => sub.prefs.finished && !sub.holds_finished(),
+                "failed" => sub.prefs.finished,
                 _ => false,
             };
-            if !wants || present.contains(&sub.client_id) {
+            if !wants || sub.itself() || self.is_present(&sub.client_id) {
                 continue;
             }
             let (title_text, body) = notification_text(kind, sub.prefs.agent_names.then(|| title.trim()).unwrap_or(""));
             let payload = Payload {
-                title: title_text,
+                title: title_text.to_owned(),
                 body: truncate(&body, MAX_BODY),
                 hash: hash.clone(),
                 tag: format!("{kind}:{id}"),
+                always: false,
             };
             let me = self.clone();
             tokio::spawn(async move {
@@ -264,8 +339,22 @@ impl Push {
         }
     }
 
+    fn is_present(&self, client_id: &str) -> bool {
+        self.present.lock().get(client_id).is_some_and(|at| at.elapsed() < PRESENT_FOR)
+    }
+
+    fn save(&self, subs: &[PushSubscription]) {
+        if let Err(err) = write_json_atomic(&self.store, &subs) {
+            tracing::warn!(%err, "cannot save the push subscriptions");
+        }
+    }
+
+    async fn send(&self, sub: &PushSubscription, payload: &Payload) -> Result<(), String> {
+        tokio::time::timeout(SEND_TIMEOUT, self.post(sub, payload)).await.map_err(|_| "the push service did not answer".to_owned())?
+    }
+
     /// Encrypt and POST one notification; `404`/`410` prunes the subscription.
-    async fn send(&self, sub: &PushSubscription, payload: &Payload<'_>) -> Result<(), String> {
+    async fn post(&self, sub: &PushSubscription, payload: &Payload) -> Result<(), String> {
         let info = SubscriptionInfo::new(&sub.endpoint, &sub.keys.p256dh, &sub.keys.auth);
         let mut sig = VapidSignatureBuilder::from_base64_no_sub(&self.vapid_private)
             .map_err(|e| e.to_string())?
@@ -302,7 +391,7 @@ impl Push {
             404 | 410 => {
                 let mut subs = self.subscriptions.lock();
                 subs.retain(|s| s.endpoint != sub.endpoint);
-                let _ = write_json_atomic(&self.store, &*subs);
+                self.save(&subs);
                 Err("subscription expired".into())
             }
             200..=299 => Ok(()),
@@ -316,13 +405,13 @@ impl Push {
         let before = subs.len();
         subs.retain(|s| s.last_seen >= cutoff);
         if subs.len() != before {
-            let _ = write_json_atomic(&self.store, &*subs);
+            self.save(&subs);
         }
     }
 
     // ─── RPC handlers ─────────────────────────────────────────────────────────────────────────
 
-    pub async fn dispatch(self: &Arc<Self>, method: &str, p: Value) -> ApiResult<Value> {
+    pub async fn dispatch(self: &Arc<Self>, app: &Arc<App>, method: &str, p: Value) -> ApiResult<Value> {
         match method {
             "push.state" => ok(json!({ "vapidPublicKey": self.vapid_public })),
             "push.subscribe" => {
@@ -335,7 +424,8 @@ impl Push {
                     #[serde(default)]
                     device: String,
                     #[serde(default)]
-                    prefs: Option<PushPrefs>,
+                    prefs: Option<PrefsPatch>,
+                    device_key: Option<String>,
                 }
                 let p: P = params(p)?;
                 if !p.endpoint.starts_with("https://") {
@@ -345,23 +435,26 @@ impl Push {
                     return Err(ApiError::invalid("clientId too long"));
                 }
                 let now = now_ms();
-                let prefs = p.prefs.unwrap_or_default();
                 let mut subs = self.subscriptions.lock();
-                let existing = subs.iter().position(|s| s.endpoint == p.endpoint);
-                let sub = PushSubscription {
-                    endpoint: p.endpoint,
-                    keys: p.keys,
-                    client_id: p.client_id,
-                    device: p.device,
-                    prefs,
-                    created_at: existing.map_or(now, |i| subs[i].created_at),
-                    last_seen: now,
+                // The client no longer shows them itself; what it held back stays held.
+                let before = subs.iter().position(|s| s.itself() && s.client_id == p.client_id).map(|i| subs.remove(i));
+                let i = match subs.iter().position(|s| s.endpoint == p.endpoint) {
+                    Some(i) => i,
+                    None => {
+                        subs.push(PushSubscription::new(&p.client_id, now));
+                        subs.len() - 1
+                    }
                 };
-                match existing {
-                    Some(i) => subs[i] = sub,
-                    None => subs.push(sub),
+                let sub = &mut subs[i];
+                (sub.endpoint, sub.keys, sub.client_id, sub.device, sub.last_seen) = (p.endpoint, p.keys, p.client_id, p.device, now);
+                sub.device_key = p.device_key.and_then(device_key);
+                if let Some(before) = before {
+                    sub.held.extend(before.held);
                 }
-                let _ = write_json_atomic(&self.store, &*subs);
+                if let Some(prefs) = p.prefs {
+                    sub.change(prefs, now);
+                }
+                self.save(&subs);
                 ok(json!({}))
             }
             "push.unsubscribe" => {
@@ -373,7 +466,7 @@ impl Push {
                 let p: P = params(p)?;
                 let mut subs = self.subscriptions.lock();
                 subs.retain(|s| s.endpoint != p.endpoint);
-                let _ = write_json_atomic(&self.store, &*subs);
+                self.save(&subs);
                 ok(json!({}))
             }
             "push.setPrefs" => {
@@ -381,17 +474,16 @@ impl Push {
                 #[serde(rename_all = "camelCase")]
                 struct P {
                     client_id: String,
-                    prefs: PushPrefs,
+                    prefs: Value,
                 }
                 let p: P = params(p)?;
+                let now = now_ms();
                 let mut subs = self.subscriptions.lock();
-                for s in subs.iter_mut() {
-                    if s.client_id == p.client_id {
-                        s.prefs = p.prefs;
-                        s.last_seen = now_ms();
-                    }
+                for s in subs.iter_mut().filter(|s| s.client_id == p.client_id) {
+                    s.change(PrefsPatch::deserialize(&p.prefs)?, now);
+                    s.last_seen = now;
                 }
-                let _ = write_json_atomic(&self.store, &*subs);
+                self.save(&subs);
                 ok(json!({}))
             }
             "push.devices" => {
@@ -401,7 +493,8 @@ impl Push {
                     .map(|s| DeviceInfo {
                         client_id: s.client_id.clone(),
                         device: s.device.clone(),
-                        prefs: s.prefs,
+                        prefs: s.prefs.clone(),
+                        itself: s.itself(),
                         created_at: s.created_at,
                         last_seen: s.last_seen,
                     })
@@ -418,15 +511,22 @@ impl Push {
                 let p: P = params(p)?;
                 let mut present = self.present.lock();
                 if p.visible {
-                    present.insert(p.client_id);
+                    present.insert(p.client_id, Instant::now());
                 } else {
                     present.remove(&p.client_id);
                 }
                 ok(json!({}))
             }
+            "push.open" => self.open(app, params(p)?),
+            "push.covered" => self.covered(app, params(p)?),
+            "push.poll" => self.poll(app, params(p)?, now_ms()).await,
             _ => Err(ApiError::unknown_method(method)),
         }
     }
+}
+
+fn device_key(key: String) -> Option<String> {
+    (!key.is_empty() && key.len() <= 64).then_some(key)
 }
 
 fn agent_hash(host_id: &str, agent_id: &str) -> String {
@@ -471,10 +571,6 @@ fn load_or_create_keys(path: &Path) -> (String, String) {
 mod tests {
     use super::*;
 
-    fn prefs(needs_you: bool, finished: bool, agent_names: bool) -> PushPrefs {
-        PushPrefs { needs_you, finished, agent_names }
-    }
-
     #[test]
     fn notification_text_kinds() {
         assert_eq!(notification_text("needs_you", "Fix login"), ("Agent needs you", "Fix login".to_owned()));
@@ -487,7 +583,6 @@ mod tests {
 
     #[test]
     fn prefs_default_all_on() {
-        assert!(prefs(true, true, true).needs_you);
         let d = PushPrefs::default();
         assert!(d.needs_you && d.finished && d.agent_names);
     }
@@ -560,11 +655,7 @@ mod tests {
                     p256dh: "BGa4N1PI79lboMR_YrwCiCsgp35DRvedt7opHcf0yM3iOBTSoQYqQLwWxAfRKE6tsDnReWmhsImkhDF_DBdkNSU".into(),
                     auth: "EvcWjEgzr4rbvhfi3yds0A".into(),
                 },
-                client_id: "e2e-client".into(),
-                device: "phone".into(),
-                prefs: PushPrefs::default(),
-                created_at: now,
-                last_seen: now,
+                ..PushSubscription::new("e2e-client", now)
             });
         }
 

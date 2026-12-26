@@ -4,7 +4,7 @@
   import { bytes } from '../lib/format';
   import { notificationsEnabled, notificationsSupported, pushAvailable, pushPrefs, pushRequiresInstall, setNotifications, setPushPrefs } from '../lib/notify';
   import { clientId } from '../lib/track';
-  import type { HostInfo, InsightsSettings, NetworkInfo, PushDeviceInfo } from '../lib/protocol';
+  import type { HostInfo, InsightsSettings, NetworkInfo, PushDeviceInfo, PushPrefs } from '../lib/protocol';
   import { ui, type ThemePref } from '../lib/ui.svelte';
   import { Copy, Laptop, Monitor, Moon, Plus, Server, Sun, Trash2, Cloud, Bell, Check, CircleAlert, Download, RefreshCw, RotateCcw, Settings } from '../lib/icons';
   import { desktopUpdate } from '../lib/desktop-update.svelte';
@@ -23,16 +23,32 @@
   let notify = $state(notificationsEnabled());
   let prefs = $state(pushPrefs());
   let devices = $state<PushDeviceInfo[]>([]);
+  const pushed = $derived(devices.filter((d) => !d.itself));
   const myClientId = clientId();
+  /** Under this id the desktop app's shell, which shows its notifications, asks the daemon. */
+  const SHELL = 'desktop-app';
+  let shellPrefs = $state<PushPrefs>();
 
   $effect(() => {
-    if (notify && pushAvailable() && !pushRequiresInstall()) {
+    if (fleet.native || (notify && pushAvailable() && !pushRequiresInstall())) {
       fleet
         .call('push.devices', undefined)
-        .then((d) => (devices = d))
+        .then((d) => {
+          devices = d;
+          if (fleet.native) shellPrefs = d.find((x) => x.clientId === SHELL)?.prefs;
+        })
         .catch(() => {});
     }
   });
+
+  async function changeShellPrefs(change: Partial<PushPrefs>) {
+    try {
+      await fleet.call('push.setPrefs', { clientId: SHELL, prefs: change });
+      shellPrefs = { ...shellPrefs!, ...change };
+    } catch (err) {
+      ui.error('Could not save the notification settings', err);
+    }
+  }
 
   async function changePrefs(change: Partial<typeof prefs>) {
     prefs = { ...prefs, ...change };
@@ -189,6 +205,36 @@
     };
   }
 </script>
+
+{#snippet morning(p: PushPrefs, change: (change: Partial<PushPrefs>) => unknown)}
+  <div class="row">
+    <span class="lbl">Everything at once</span>
+    <label class="switch"><input type="checkbox" aria-label="Everything at once" checked={p.atOnce} onchange={(e) => change({ atOnce: e.currentTarget.checked })} /></label>
+  </div>
+  {#if !p.atOnce}
+    <div class="row">
+      <span class="lbl">Morning message at</span>
+      <input
+        class="input time"
+        type="time"
+        required
+        aria-label="Morning message at"
+        value={p.morningAt}
+        onchange={(e) => {
+          if (e.currentTarget.value) change({ morningAt: e.currentTarget.value });
+          else e.currentTarget.value = p.morningAt;
+        }}
+      />
+    </div>
+  {/if}
+  <div class="faint small">
+    {#if p.atOnce}
+      Every finished turn is announced as it happens, and there is no morning message.
+    {:else}
+      Only what is urgent and agents that wait for you or failed are announced at once. Finished turns, decisions and to-dos of all linked hosts come once a day in one message.
+    {/if}
+  </div>
+{/snippet}
 
 <div class="scroll">
   <div class="page">
@@ -421,10 +467,11 @@
                 <span class="lbl">Notify when a turn finishes or fails</span>
                 <label class="switch"><input type="checkbox" checked={prefs.finished} onchange={(e) => changePrefs({ finished: e.currentTarget.checked })} /></label>
               </div>
-              {#if devices.length > 0}
+              {@render morning(prefs, changePrefs)}
+              {#if pushed.length > 0}
                 <div class="devices">
                   <div class="sub-title">Registered devices</div>
-                  {#each devices as d (d.clientId)}
+                  {#each pushed as d (d.clientId)}
                     <div class="row">
                       <span class="lbl">{deviceLabel(d)}{d.clientId === myClientId ? ' (this device)' : ''}</span>
                       <span class="faint">{new Date(d.lastSeen).toLocaleDateString()}</span>
@@ -434,8 +481,18 @@
               {/if}
             {:else}
               <div class="hint-card">Push notifications need HTTPS and a service worker. This address uses plain HTTP, so notifications only work while the tab is open in the background.</div>
+              {@render morning(prefs, changePrefs)}
             {/if}
           {/if}
+        </div>
+      </section>
+    {/if}
+
+    {#if fleet.native && shellPrefs}
+      <section>
+        <h2 class="section-title">Notifications</h2>
+        <div class="card pad" style="display:flex;flex-direction:column;gap:12px">
+          {@render morning(shellPrefs, changeShellPrefs)}
         </div>
       </section>
     {/if}
@@ -715,6 +772,10 @@
   }
   .small {
     font-size: var(--fs-xs);
+  }
+  .time {
+    width: auto;
+    height: 28px;
   }
   .hint-card {
     border: 1px solid var(--line-2);
