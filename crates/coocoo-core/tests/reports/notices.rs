@@ -1,8 +1,9 @@
-//! A mere notice brings no report back, and whoever handed out work is not told of other topics.
+//! A mere notice brings no report back, and whoever handed out work hears of that work alone.
 
 use super::*;
 
-const MEANWHILE: &str = "[Meanwhile it also gave these answers";
+const ELSEWHERE: &str = "this was the last answer about your message";
+const LEFT_OUT: &str = "coocoo_output shows it";
 
 fn message(host: Option<&str>, agent: &str, message: &str, notice: bool) -> Value {
     let mut steps = send(host, agent, "followUp", message.into());
@@ -12,10 +13,12 @@ fn message(host: Option<&str>, agent: &str, message: &str, notice: bool) -> Valu
     steps
 }
 
-/// Hands `NEWS-<n>` to an agent of its own, which takes `secs`. That one works in `home`: in a
-/// directory of its own its steps survive a restart.
+/// Hands `NEWS-<n>` to an agent of its own, which takes `secs`. That one works in a directory of its
+/// own below `home`: there its steps survive a restart.
 fn delegated(home: &Home, n: u32, secs: f64) -> String {
-    format!("Task\nRUN {}", json!([{ "tool": "coocoo_spawn", "args": { "prompt": work(n, secs), "title": "worker", "cwd": home.0 } }]))
+    let dir = home.0.join(format!("worker-{n}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    format!("Task\nRUN {}", json!([{ "tool": "coocoo_spawn", "args": { "prompt": work(n, secs), "title": "worker", "cwd": dir } }]))
 }
 
 /// Until the agent has given the answer `NEWS-<n>`.
@@ -74,11 +77,11 @@ async fn a_notice_brings_no_report_and_no_turn() {
     f.stop().await;
 }
 
-/// `owner`'s order is at work at the coordinator `to`: what that says to others waits.
-async fn other_topics_wait(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str, secs: f64) {
+/// `owner`'s order is at work at the coordinator `to`: what that says to others stays there.
+async fn other_topics_stay(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str, secs: f64) {
     ui.result(None, owner, message(host, to, &delegated(home, 7, secs), false)).await;
     // Its answer to the order itself.
-    ui.reports(owner, 1).await;
+    assert!(ui.reports(owner, 1).await[0].contains("its next answer about this is reported too"));
     ui.ok(host, "agents.prompt", json!({ "id": to, "message": "NEWS-1" })).await;
     answered(ui, host, to, 1).await;
     ui.idle(None, owner).await;
@@ -88,34 +91,32 @@ async fn other_topics_wait(ui: &mut Client, home: &Home, owner: &str, host: Opti
     assert_eq!(ui.reports(owner, 1).await.len(), 1);
 }
 
-/// The result, once, with what waited for it.
+/// The result, once, and nothing else.
 fn result_came(got: &[String]) {
     assert_eq!(got.len(), 2, "{got:?}");
     assert!(got[1].contains("finished its turn]"), "{got:?}");
-    let (result, meanwhile) = got[1].split_once(MEANWHILE).expect("what was kept back");
-    assert!(!result.contains("NEWS-1") && !result.contains("NEWS-2"), "{got:?}");
-    assert_eq!((meanwhile.matches("NEWS-1").count(), meanwhile.matches("NEWS-2").count()), (1, 1), "{got:?}");
+    assert!(!got[1].contains("NEWS-1") && !got[1].contains("NEWS-2") && !got[1].contains("(Coocoo:"), "{got:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn answers_about_other_topics_wait_for_the_result() {
+async fn answers_about_other_topics_are_not_reported() {
     let mut s = Shop::new("topics").await;
     let (c, d) = (s.c.clone(), s.d.clone());
-    other_topics_wait(&mut s.ui, &s.home, &c, None, &d, 3.0).await;
+    other_topics_stay(&mut s.ui, &s.home, &c, None, &d, 3.0).await;
     let got = all_reports(&mut s.ui, &c).await;
     result_came(&got);
     assert!(got[1].contains("NEWS-7"), "{got:?}");
     s.daemon.shutdown().await;
     let mut f = Fleet::new("topics").await;
     let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
-    other_topics_wait(&mut f.ui, &f.home_b, &x, Some(&b), &c, 3.0).await;
+    other_topics_stay(&mut f.ui, &f.home_b, &x, Some(&b), &c, 3.0).await;
     let got = all_reports(&mut f.ui, &x).await;
     result_came(&got);
     assert!(got[1].contains("NEWS-7"), "{got:?}");
     f.stop().await;
 }
 
-/// Two owners, each with an agent at work for it: each gets its own result and no other in between.
+/// Two owners, each with an agent at work for it: each gets its own result and no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn everybody_is_told_of_the_own_order() {
     let mut f = Fleet::new("own").await;
@@ -125,23 +126,21 @@ async fn everybody_is_told_of_the_own_order() {
     f.ui.reports(&x, 1).await;
     f.ui.result(None, &e, message(Some(&b), &c, &delegated(&f.home_b, 2, 4.0), false)).await;
     f.ui.reports(&e, 1).await;
-    let got = f.ui.reports(&x, 2).await;
-    assert!(got.len() == 2 && got[1].contains("NEWS-1") && got[1].contains("its next answer is reported too"), "{got:?}");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let got = all_reports(&mut f.ui, &x).await;
+    assert!(got.len() == 2 && got[1].contains("NEWS-1") && got[1].contains("finished its turn]") && got[1].contains(ELSEWHERE), "{got:?}");
     assert_eq!(f.ui.reports(&e, 1).await.len(), 1, "not about its order");
-    // The end of all work settles both; nobody is told twice.
     let got = all_reports(&mut f.ui, &e).await;
-    assert!(got.len() == 2 && got[1].contains("NEWS-2") && got[1].split_once(MEANWHILE).is_some_and(|(_, m)| m.contains("NEWS-1")), "{got:?}");
-    assert_eq!(all_reports(&mut f.ui, &x).await.len(), 3);
+    assert!(got.len() == 2 && got[1].contains("NEWS-2") && !got[1].contains("NEWS-1") && !got[1].contains("(Coocoo:"), "{got:?}");
+    assert_eq!(all_reports(&mut f.ui, &x).await.len(), 2);
     f.stop().await;
 }
 
-/// A restart neither reports what was kept back by itself nor forgets it.
+/// A restart neither reports answers about something else nor loses the result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn what_was_kept_back_survives_a_restart() {
+async fn a_restart_changes_nothing_about_whom_an_answer_is_for() {
     let mut s = Shop::new("kept").await;
     let (c, d) = (s.c.clone(), s.d.clone());
-    other_topics_wait(&mut s.ui, &s.home, &c, None, &d, 3.0).await;
+    other_topics_stay(&mut s.ui, &s.home, &c, None, &d, 3.0).await;
     s.daemon.shutdown().await;
     s.daemon = s.home.start("127.0.0.1:0").await;
     s.ui = Client::connect(&s.daemon).await;
@@ -150,7 +149,7 @@ async fn what_was_kept_back_survives_a_restart() {
 
     let mut f = Fleet::new("kept").await;
     let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
-    other_topics_wait(&mut f.ui, &f.home_b, &x, Some(&b), &c, 3.0).await;
+    other_topics_stay(&mut f.ui, &f.home_b, &x, Some(&b), &c, 3.0).await;
     let addr = f.b.local_addr().to_string();
     f.b.shutdown().await;
     f.b = f.home_b.start(&addr).await;
@@ -159,18 +158,88 @@ async fn what_was_kept_back_survives_a_restart() {
     f.stop().await;
 }
 
-/// Nothing handed out for the order is open: then it might wait for ever, so it is told.
+/// `to`, which has work of others under way on its own host and on `far`, answers `owner`: in its
+/// turn, and with `coocoo_send` on the way when `sends`. After that `owner` hears nothing more.
+async fn an_answered_message_is_over(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str, far: Value, sends: bool) {
+    ui.ok(host, "agents.prompt", json!({ "id": to, "message": delegated(home, 1, 3.0) })).await;
+    ui.idle(host, to).await;
+    ui.ok(host, "agents.prompt", json!({ "id": to, "message": format!("Task\nRUN {far}") })).await;
+    ui.idle(host, to).await;
+    let hello = ui.ok(None, "system.hello", json!({})).await;
+    let reply = send(hello["host"]["id"].as_str().filter(|_| host.is_some()), owner, "followUp", "NEWS-5".into());
+    let question = if sends { format!("Two questions\nRUN {reply}") } else { "Tell me when that is done. NEWS-5".to_owned() };
+    ui.result(None, owner, message(host, to, &question, false)).await;
+    let got = all_reports(ui, owner).await;
+    assert!(got.len() == 1 && got[0].contains("finished its turn]") && got[0].contains(ELSEWHERE), "{got:?}");
+    assert_eq!(got[0].contains("NEWS-5"), !sends, "{got:?}");
+    let busy = ui.ok(host, "agents.get", json!({ "id": to })).await;
+    assert_eq!(busy["summary"]["awaiting"].as_array().map(Vec::len), Some(2), "{busy}");
+    let before = turns(ui, owner).await;
+    assert_eq!(before, if sends { 3 } else { 2 });
+    ui.ok(host, "agents.prompt", json!({ "id": to, "message": "NEWS-6" })).await;
+    for n in [6, 1, 2] {
+        answered(ui, host, to, n).await;
+    }
+    ui.until(host, "agents.get", json!({ "id": to }), |a| a["summary"].get("awaiting").is_none() && a["summary"]["status"] == "idle").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(turns(ui, owner).await, before, "nothing about other topics");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn in_doubt_an_answer_is_reported() {
-    let mut s = Shop::new("doubt").await;
+async fn an_answered_message_is_over_while_others_have_work_there() {
+    for sends in [true, false] {
+        let mut s = Shop::new("over").await;
+        let (c, d, w) = (s.c.clone(), s.d.clone(), s.w.clone());
+        let far = send(None, &w, "followUp", work(2, 3.5));
+        an_answered_message_is_over(&mut s.ui, &s.home, &c, None, &d, far, sends).await;
+        s.daemon.shutdown().await;
+        let mut f = Fleet::new("over").await;
+        // Its other work is on the owner's host.
+        Client::connect(&f.b).await.link(&f.a.ws_url(), &f.a.token).await;
+        let (_, e) = f.ui.project(None, &f.home_a, "third").await;
+        let far = send(Some(&f.a.host_id.clone()), &e, "followUp", work(2, 3.5));
+        let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
+        an_answered_message_is_over(&mut f.ui, &f.home_b, &x, Some(&b), &c, far, sends).await;
+        f.stop().await;
+    }
+}
+
+/// What 0.26 left open ends as well: once the work of that time is done, without its texts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_older_coocoo_left_open_ends() {
+    let mut s = Shop::new("left").await;
     let (c, d) = (s.c.clone(), s.d.clone());
-    s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": delegated(&s.home, 1, 2.0) })).await;
+    // Older than the message, so nothing of it is for that one.
+    s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": delegated(&s.home, 1, 8.0) })).await;
     s.ui.idle(None, &d).await;
-    // The coordinator only promises: “once that is done”.
-    s.ui.result(None, &c, message(None, &d, "Tell me when that is done. NEWS-5", false)).await;
+    s.ui.result(None, &c, message(None, &d, "NEWS-5", false)).await;
     s.ui.reports(&c, 1).await;
+    s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": delegated(&s.home, 2, 3.0) })).await;
+    s.ui.idle(None, &d).await;
+    s.daemon.shutdown().await;
+    // As 0.26.0 wrote it: still owed, and not noted what is for whom.
+    let edit = |agent: &str, change: &dyn Fn(&mut Value)| {
+        let path = s.home.0.join("data/agents").join(agent).join("meta.json");
+        let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        change(&mut meta);
+        std::fs::write(&path, meta.to_string()).unwrap();
+    };
+    let since = std::cell::Cell::new((0, 0));
+    edit(&d, &|meta| {
+        let awaiting = meta["awaiting"].as_array_mut().unwrap();
+        since.set((awaiting[0]["since"].as_i64().unwrap() + 1, awaiting[1]["since"].as_i64().unwrap()));
+        awaiting.iter_mut().for_each(|a| drop(a.as_object_mut().unwrap().remove("orders")));
+        meta["working"] = json!(["left"]);
+        meta.as_object_mut().unwrap().remove("about");
+    });
+    edit(&c, &|meta| meta["awaiting"] = json!([{ "agentId": d, "since": since.get().0, "watch": "left", "seen": since.get().1 + 60_000 }]));
+    s.daemon = s.home.start("127.0.0.1:0").await;
+    s.ui = Client::connect(&s.daemon).await;
     s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": "NEWS-6" })).await;
-    assert_eq!(news(&s.ui.reports(&c, 2).await), [["NEWS-5"], ["NEWS-6"]]);
-    assert_eq!(news(&all_reports(&mut s.ui, &c).await), [["NEWS-5"], ["NEWS-6"], ["NEWS-1"]]);
+    answered(&mut s.ui, None, &d, 6).await;
+    assert_eq!(s.ui.reports(&c, 1).await.len(), 1, "the later work may be for it");
+    let got = all_reports(&mut s.ui, &c).await;
+    assert!(got.len() == 2 && got[1].contains(LEFT_OUT) && !got[1].contains("NEWS-"), "{got:?}");
+    assert_eq!(s.ui.ok(None, "agents.get", json!({ "id": d })).await["summary"]["awaiting"].as_array().map(Vec::len), Some(1));
     s.daemon.shutdown().await;
 }

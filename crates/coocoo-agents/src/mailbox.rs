@@ -28,10 +28,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::relay::RelayAgain;
-use crate::report::{Awaited, Outcome, Report};
+use crate::report::{Awaited, Order, Outcome, Report, Told, Topic, together};
 use crate::state::{Agent, Life};
 use crate::{Agents, write_meta};
 
+/// Instead of an answer from a Coocoo up to 0.26 that may be about something else.
+const UNSORTED: &str = "(Coocoo: an older Coocoo runs on its host, which does not say what an answer is about. This one may be about something else, so the text is left out here: coocoo_output shows it.)";
 /// Mail and watches of a host that never comes back are dropped after this long.
 const KEEP_MS: i64 = 30 * 86_400_000;
 
@@ -64,7 +66,13 @@ pub(crate) struct RemoteRelay {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum Body {
-    Report { watch: String, report: Report },
+    /// It answers `watch` and, of the same owner, `also`; with [`Report::more`] `watch` stays open.
+    Report {
+        watch: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also: Vec<String>,
+        report: Report,
+    },
     /// A passed-on request was closed; `report` is missing when there is nothing to act on.
     Closed { agent_id: String, request_id: String, notice: String, report: Option<Report> },
     /// A request that was cut off by a restart here was asked again: pass it on again.
@@ -203,57 +211,59 @@ impl Agents {
         });
     }
 
-    /// Ids of the watches of `agent_id`.
-    pub(crate) fn watches_of(&self, agent_id: &str) -> Vec<String> {
-        self.mail.lock().watches.iter().filter(|w| w.agent_id == agent_id).map(|w| w.id.clone()).collect()
+    /// `target` is owed a report by the agent that sends it this message, an answer to that work:
+    /// what it is about.
+    pub(crate) fn answers_work(&self, target: &Agent) -> Option<Topic> {
+        let from = current_origin().filter(|o| o.actor == Actor::Agent)?.agent_id?;
+        let host = current_peer().filter(|host| !host.is_empty());
+        let st = target.state.lock();
+        st.awaiting.iter().any(|a| a.agent_id == from && a.host == host).then(|| Topic::Reports(st.orders_for(&from)))
     }
 
-    /// The watches of `agent_id`, those of each owner together.
-    pub(crate) fn watches_by_owner(&self, agent_id: &str) -> Vec<Vec<String>> {
-        let mut owners: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    /// An agent of a linked host is owed a report by `agent_id`.
+    pub(crate) fn watched(&self, agent_id: &str) -> bool {
+        self.mail.lock().watches.iter().any(|w| w.agent_id == agent_id)
+    }
+
+    /// What `agent_id` owes agents of linked hosts, for each owner.
+    pub(crate) fn watches_by_owner(&self, agent_id: &str) -> Vec<Vec<Order>> {
+        let mut owners: BTreeMap<(String, String), Vec<Order>> = BTreeMap::new();
         for w in self.mail.lock().watches.iter().filter(|w| w.agent_id == agent_id) {
-            owners.entry((w.host.clone(), w.owner.clone())).or_default().push(w.id.clone());
+            let order = Order { watch: Some(w.id.clone()), since: w.since, told: w.told };
+            owners.entry((w.host.clone(), w.owner.clone())).or_default().push(order);
         }
         owners.into_values().collect()
     }
 
-    /// The agent's latest answer was kept back from `watches`: a restart does not take it for an
-    /// unseen one.
-    pub(crate) fn mail_kept_back(&self, watches: &[String]) {
-        if watches.is_empty() {
+    /// Mail an owner on a linked host what it is told: once, under the newest order that stays
+    /// open, else the newest.
+    pub(crate) fn mail_told(&self, told: &Told) {
+        if told.judged.is_empty() {
             return;
         }
+        let is_in = |orders: &[Option<String>], w: &Watch| orders.iter().any(|o| o.as_ref() == Some(&w.id));
         self.mailbox(|m| {
-            let mut kept = false;
-            for w in m.watches.iter_mut().filter(|w| watches.contains(&w.id)) {
-                (w.told, kept) = (now_ms(), true);
-            }
-            ((), kept, Vec::new())
-        });
-    }
-
-    /// `report` ends (or, with `more`, goes on) what `agent_id` owes agents of linked hosts under
-    /// `watches`. An owner gets it once, under the newest of its watches; its host drops the
-    /// others at its next fetch.
-    pub(crate) fn mail_report(&self, agent_id: &str, report: &Report, watches: &[String]) {
-        if watches.is_empty() {
-            return;
-        }
-        self.mailbox(|m| {
-            let mut due: Vec<(String, String, String)> = Vec::new();
+            let mut to: Option<(String, String)> = None;
+            let (mut ends, mut stays) = (Vec::new(), Vec::new());
             m.watches.retain_mut(|w| {
-                if w.agent_id != agent_id || !watches.contains(&w.id) {
+                if !is_in(&told.judged, w) {
                     return true;
                 }
-                due.retain(|(host, owner, _)| (host, owner) != (&w.host, &w.owner));
-                due.push((w.host.clone(), w.owner.clone(), w.id.clone()));
                 w.told = now_ms();
-                report.more || report.outcome == Outcome::Waiting
+                let over = is_in(&told.ends, w);
+                if is_in(&told.orders, w) {
+                    to = Some((w.host.clone(), w.owner.clone()));
+                    if over { &mut ends } else { &mut stays }.push(w.id.clone());
+                }
+                !over
             });
-            let changed = !due.is_empty();
-            let hosts =
-                due.into_iter().map(|(host, owner, watch)| m.post(&host, &owner, Body::Report { watch, report: report.clone() })).collect();
-            ((), changed, hosts)
+            let mut also = ends;
+            also.append(&mut stays);
+            let hosts = match (to, &told.report, also.pop()) {
+                (Some((host, owner)), Some(report), Some(watch)) => vec![m.post(&host, &owner, Body::Report { watch, also, report: report.clone() })],
+                _ => Vec::new(),
+            };
+            ((), true, hosts)
         });
     }
 
@@ -267,32 +277,11 @@ impl Agents {
         });
     }
 
-    /// The watches of agents that ended unseen, after a start ([`Agents::settle_reports`]).
-    pub(crate) fn settle_watches(&self) {
-        let watches = self.mail.lock().watches.clone();
-        let mut unseen: Vec<(Report, Vec<String>)> = Vec::new();
-        for w in watches {
-            let Ok(target) = self.get(&w.agent_id) else {
-                self.mail_target_gone(&w.agent_id);
-                continue;
-            };
-            if target.state.lock().life == Life::Stopped {
-                self.mail_target_gone(&w.agent_id);
-                continue;
-            }
-            let report = target.state.lock().unseen_report(&target.id, Some(&w.id), w.since.max(w.told + 1));
-            match (report, unseen.iter_mut().find(|(r, _)| r.agent_id == w.agent_id)) {
-                (Some(_), Some((_, ids))) => ids.push(w.id),
-                (Some(report), None) => unseen.push((report, vec![w.id])),
-                (None, _) => {}
-            }
-        }
-        for (report, ids) in unseen {
-            let Ok(target) = self.get(&report.agent_id) else { continue };
-            for mut watches in self.watches_by_owner(&target.id) {
-                watches.retain(|w| ids.contains(w));
-                self.mail_report(&target.id, &crate::report::with_held(&target, &report, &watches), &watches);
-            }
+    /// Nothing comes any more from agents that are not `there` after a start.
+    pub(crate) fn settle_watches(&self, there: impl Fn(&str) -> bool) {
+        let watched: HashSet<String> = self.mail.lock().watches.iter().map(|w| w.agent_id.clone()).collect();
+        for agent_id in watched.iter().filter(|id| !there(id)) {
+            self.mail_target_gone(agent_id);
         }
     }
 
@@ -415,7 +404,7 @@ impl Agents {
                 watch: Some(watch.to_owned()),
                 seen: 0,
                 orders,
-                worker: false,
+                unsorted: 0,
             });
             st.sync_awaiting();
         }
@@ -515,7 +504,6 @@ impl Agents {
             if !gone.is_empty() {
                 let mut st = agent.state.lock();
                 st.awaiting.retain(|a| a.watch.as_ref().is_none_or(|w| !gone.contains(&w)));
-                st.about = None;
                 st.sync_awaiting();
                 drop(st);
                 stored.insert(agent.id.clone(), agent.clone());
@@ -548,7 +536,7 @@ impl Agents {
     fn receive(&self, host: &str, mail: Mail) -> Received {
         let Ok(owner) = self.get(&mail.owner) else { return Received::Dropped };
         match mail.body {
-            Body::Report { watch, mut report } => {
+            Body::Report { watch, also, mut report } => {
                 if self.handing_out.lock().contains(&watch) {
                     return Received::NotYet;
                 }
@@ -560,19 +548,35 @@ impl Agents {
                     let Some(at) = st.awaiting.iter().position(|a| a.watch.as_deref() == Some(watch.as_str()) && a.seen < mail.seq) else {
                         return Received::Dropped;
                     };
+                    let answered = |a: &Awaited| a.host.as_deref() == Some(host) && a.watch.as_ref().is_some_and(|w| *w == watch || also.contains(w));
                     report.quiet = st.awaiting[at].quiet;
-                    report.orders.clone_from(&st.awaiting[at].orders);
+                    report.orders = together(st.awaiting.iter().filter(|a| answered(a)).map(|a| &a.orders));
                     report.host = Some(host.to_owned());
                     // By this host's clock, as what is owed here.
                     report.at = now_ms();
+                    let mut told = true;
+                    if !report.sorted && report.is_answer() {
+                        // Only the first answer after a message is sure to be about it. What was
+                        // handed out before 0.27 was not counted.
+                        let order = &mut st.awaiting[at];
+                        let before = order.unsorted.max(u32::from(order.seen > 0 && order.orders.is_none()));
+                        order.unsorted = before + 1;
+                        if before > 0 {
+                            report.text = Some(UNSORTED.to_owned());
+                            told = before == 1 || !report.more;
+                        }
+                    }
                     if report.more || report.outcome == Outcome::Waiting {
-                        st.awaiting[at].seen = mail.seq;
+                        // Those of `also` that ended go with the next look at what is open there.
+                        st.awaiting.iter_mut().filter(|a| answered(a)).for_each(|a| a.seen = mail.seq);
                     } else {
-                        st.awaiting.remove(at);
+                        st.awaiting.retain(|a| !answered(a));
                     }
                     st.sync_awaiting();
                     ended = !st.awaiting.iter().any(|a| a.agent_id == from);
-                    st.reports.push(report);
+                    if told {
+                        st.reports.push(report);
+                    }
                 }
                 if ended {
                     self.improver_handed_back(&owner.id, &from);
@@ -587,7 +591,9 @@ impl Agents {
                 if let Some(mut report) = report {
                     report.host = Some(host.to_owned());
                     report.quiet = self.on_round(&owner.id);
-                    owner.state.lock().reports.push(report);
+                    let mut st = owner.state.lock();
+                    report.orders = st.orders_for(&agent_id);
+                    st.reports.push(report);
                 }
                 Received::Stored(owner)
             }

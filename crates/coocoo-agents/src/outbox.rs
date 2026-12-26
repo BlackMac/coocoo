@@ -186,11 +186,6 @@ impl Outbox {
         self.0.iter().any(|e| e.watch.as_deref() == Some(watch))
     }
 
-    /// Messages the agent is still going to read by itself.
-    pub fn pending(&self) -> bool {
-        self.0.iter().any(|e| !e.stopped)
-    }
-
     fn get(&mut self, id: &str) -> Option<&mut Outgoing> {
         self.0.iter_mut().find(|e| e.id == id)
     }

@@ -241,10 +241,6 @@ impl Agents {
     pub(crate) fn send_left(&self, agent: &Arc<Agent>, id: &str) {
         let message = {
             let mut st = agent.state.lock();
-            if !st.busy() {
-                // It starts a turn of its own, about news of the user's.
-                st.news = None;
-            }
             // Going on in a fresh session settles it, as with any message.
             if st.cut.take().is_some() {
                 st.cut_images = None;

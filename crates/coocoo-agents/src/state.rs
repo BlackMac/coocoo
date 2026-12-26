@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::outbox::Outbox;
 use crate::relay::RelayAgain;
-use crate::report::{About, Awaited, Held, Report, Stretch, Topic, Trail};
+use crate::report::{About, Awaited, Report, Stretch, Topic};
 use crate::timeline::Timeline;
 use crate::title::TitleFrom;
 
@@ -70,7 +70,7 @@ pub(crate) struct PendingPrompt {
     pub delivery: Delivery,
     /// Whoever sent it is owed a report under this id ([`crate::report::Awaited::watch`]).
     pub watch: Option<String>,
-    /// It brings reports or the end of a restart, no news of its own ([`State::news`]).
+    /// It brings reports or the end of a restart, nothing of its own.
     pub goes_on: bool,
     /// What it is about when it is no message of its own.
     pub topic: Option<Topic>,
@@ -196,18 +196,12 @@ pub(crate) struct Meta {
     /// Reports due to this agent that it has not got yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<Report>,
-    /// [`State::news`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub news: Option<Vec<Trail>>,
     /// [`State::working`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub working: Vec<String>,
     /// [`State::about`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<About>,
-    /// [`State::held`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub held: Vec<Held>,
     /// Other agents' requests this one passed on to the user ([`crate::relay`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<UiRequest>,
@@ -320,9 +314,6 @@ pub(crate) struct State {
     pub awaiting: Vec<Awaited>,
     /// Reports due to this agent, delivered once it is between turns.
     pub reports: Vec<Report>,
-    /// What its current (or last) turn works on when only intermediate reports started it, else
-    /// `None`: news of its own ([`crate::report`]).
-    pub news: Option<Vec<Trail>>,
     /// The messages with a report owed that it has read and not answered finally
     /// ([`crate::report::Awaited::watch`]): its next answer is about them.
     pub working: Vec<String>,
@@ -333,8 +324,9 @@ pub(crate) struct State {
     pub stretch: Option<Stretch>,
     /// Its latest answer was; taken by [`crate::Agents::note_quiet`].
     pub quiet_answer: Option<Quiet>,
-    /// Answers kept back from those they are not about, for their next report.
-    pub held: Vec<Held>,
+    /// The orders its own background jobs may be for; `None`: not known. Memory only, as the jobs
+    /// end with the process.
+    pub jobs: Option<Vec<String>>,
     /// The same id of a message that is being accepted, until it is in the outbox.
     pub arriving: Option<String>,
     /// Its latest message ended an answer (how, and the error); it has read and done nothing since.
@@ -392,14 +384,13 @@ impl State {
             handoff: None,
             awaiting: Vec::new(),
             reports: Vec::new(),
-            news: None,
             relays: Vec::new(),
             relay_again: Vec::new(),
             working: Vec::new(),
             about: Some(About::default()),
             stretch: None,
             quiet_answer: None,
-            held: Vec::new(),
+            jobs: Some(Vec::new()),
             arriving: None,
             answered: None,
             silent: false,
@@ -433,10 +424,8 @@ impl State {
         state.handoff = meta.handoff;
         state.awaiting = meta.awaiting;
         state.reports = meta.reports;
-        state.news = meta.news;
         state.working = meta.working;
         state.about = meta.about;
-        state.held = meta.held;
         state.relays = meta.relays;
         if state.life != Life::Stopped {
             state.kept = meta.dialogs;
@@ -473,10 +462,8 @@ impl State {
             handoff: self.handoff.clone(),
             awaiting: self.awaiting.clone(),
             reports: self.reports.clone(),
-            news: self.news.clone(),
             working: self.working.clone(),
             about: self.about.clone(),
-            held: self.held.clone(),
             relays: self.relays.clone(),
             dialogs: self.dialogs().filter(|r| crate::kept::keepable(r)).cloned().collect(),
             relay_again: self.relay_again.clone(),
@@ -913,10 +900,8 @@ pub(crate) mod tests {
             handoff: None,
             awaiting: Vec::new(),
             reports: Vec::new(),
-            news: None,
             working: Vec::new(),
             about: None,
-            held: Vec::new(),
             relays: Vec::new(),
             dialogs: Vec::new(),
             relay_again: Vec::new(),

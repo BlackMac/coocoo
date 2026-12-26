@@ -799,8 +799,9 @@ impl Agents {
         self.push_item_blocking(agent, ItemKind::Error, format!("{message}. {next}"));
         self.changed(agent);
         if waiting {
-            if let Some(cut) = cut {
-                self.hand_in(agent, &crate::report::Ended { last: false, ..cut });
+            if let Some(mut cut) = cut {
+                cut.last = false;
+                self.hand_in(agent, &cut);
             }
             // The rest is reported there if nothing is left to send.
             self.wake_waiting(agent, true);
@@ -1131,9 +1132,6 @@ impl Sink for LiveSink<'_> {
                     quiet = st.quiet_answer.take();
                     if let Some(seen) = st.outbox.seen(&text) {
                         ours = seen.sure;
-                        if !seen.goes_on {
-                            st.news = None;
-                        }
                         st.has_read(seen.watch, seen.goes_on, seen.topic, seen.reports);
                     }
                     true

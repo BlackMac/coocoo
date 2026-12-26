@@ -191,7 +191,7 @@ async fn an_answer_with_work_in_the_background_is_not_the_final_one() {
     std::fs::write(&flag, "").unwrap();
     s.say(work(2, 0.8)).await;
     let first = s.ui.reports(&c, 1).await;
-    assert!(first[0].contains("NEWS-1") && first[0].contains("its next answer is reported too"), "{first:?}");
+    assert!(first[0].contains("NEWS-1") && first[0].contains("its next answer about this is reported too"), "{first:?}");
     std::fs::remove_file(flag).unwrap();
     assert_eq!(news(&s.got(&c, 2).await), [["NEWS-1"], ["NEWS-2"]]);
     s.daemon.shutdown().await;

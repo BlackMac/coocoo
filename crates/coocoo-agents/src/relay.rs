@@ -335,21 +335,8 @@ impl Agents {
             self.notice_later(&agent, text);
         }
         let title = crate::report::title(&agent.summary().title);
-        let closed_report = |text: String| Report {
-            agent_id: agent.id.clone(),
-            title: title.clone(),
-            outcome: Outcome::Closed,
-            text: Some(text),
-            error: None,
-            quiet: false,
-            at: now_ms(),
-            request_id: Some(request.id.clone()),
-            host: None,
-            more: false,
-            trails: Vec::new(),
-            foreign: false,
-            orders: None,
-        };
+        let closed_report =
+            |text: String| Report { text: Some(text), request_id: Some(request.id.clone()), ..Report::new(&agent, Outcome::Closed) };
         self.mail_closed(&agent.id, &request.id, |owner| {
             let (notice, report) = closed_texts(&end, secret.as_deref(), owner, &title, &title_of);
             (notice, report.map(closed_report))
@@ -371,7 +358,8 @@ impl Agents {
                 {
                     let mut st = owner.state.lock();
                     let quiet = st.awaiting.iter().any(|a| a.agent_id == agent.id && a.quiet) || self.on_round(&owner.id);
-                    st.reports.push(Report { quiet, ..closed_report(text) });
+                    let orders = st.orders_for(&agent.id);
+                    st.reports.push(Report { quiet, orders, ..closed_report(text) });
                 }
                 self.deliver_reports(&owner);
             }

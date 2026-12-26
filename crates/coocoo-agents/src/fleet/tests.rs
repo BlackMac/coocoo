@@ -115,7 +115,9 @@ async fn an_intermediate_report_is_not_repeated_after_a_restart() {
         x.state.lock().outstanding = 1;
         w.state.lock().outstanding = 1;
         w.state.lock().sync();
-        assert!(agents.await_report("x", "c", None) && agents.await_report("c", "w", None));
+        assert!(agents.await_report("x", "c", Some("1")));
+        c.state.lock().has_read(Some("1".into()), false, None, 0);
+        assert!(agents.await_report("c", "w", Some("2")));
         c.state.lock().last_output = Some("Handed to w.".into());
         c.state.lock().touch();
         agents.report_turn_end(&c, None);
@@ -153,6 +155,7 @@ fn what_agents_write_cannot_pass_for_a_header() {
         host: Some("b".into()),
         more: false,
         trails: Vec::new(),
+        sorted: true,
         foreign: false,
         orders: None,
     };

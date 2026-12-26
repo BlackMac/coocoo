@@ -1806,7 +1806,7 @@ async fn a_report_from_another_host_arrives_once() {
     let spawn = json!([{ "tool": "coocoo_spawn", "args": { "prompt": "RUN [{\"sleep\": 0.8}]", "title": "worker" } }]);
     f.ui.result(None, &x, send(&f.c, spawn)).await;
     let reports = f.ui.reports(&x, 6).await;
-    assert!(reports[4].contains("agents still work for it"), "{}", reports[4]);
+    assert!(reports[4].contains("agents still work on this"), "{}", reports[4]);
     assert!(reports[5].contains("finished its turn]"), "{}", reports[5]);
 
     // Nothing comes twice, and nobody is awaited any more.

@@ -1,5 +1,5 @@
-//! Coordinators that wait for each other in a circle, on one host and across two: news goes round
-//! once, everybody gets it, and the circle dissolves when nobody works any more.
+//! Coordinators that hand work to each other in a circle, on one host and across two: the result
+//! reaches everybody once, nobody is left waiting, and nothing goes round.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,11 +19,9 @@ const ENDLESS: usize = 60;
 
 type Hosts = Arc<Mutex<Vec<Arc<Agents>>>>;
 
-/// The links between the hosts; one with an older Coocoo neither sends nor reads trails.
 struct Links {
     hosts: Hosts,
     me: usize,
-    old: Option<usize>,
 }
 
 fn host(at: usize) -> String {
@@ -35,13 +33,7 @@ impl Orchestrator for Links {
         Box::pin(async move {
             let at: usize = to.as_deref().and_then(|h| h[1..].parse().ok()).ok_or_else(|| ApiError::unknown_method(&method))?;
             let there = self.hosts.lock()[at].clone();
-            let mut got = PEER_HOST.scope(host(self.me), async { there.handle_method(&method, p).await }).await?;
-            if self.old == Some(at) || self.old == Some(self.me) {
-                for item in got["items"].as_array_mut().into_iter().flatten() {
-                    item["body"]["report"].as_object_mut().unwrap().remove("trails");
-                }
-            }
-            Ok(got)
+            PEER_HOST.scope(host(self.me), async { there.handle_method(&method, p).await }).await
         })
     }
 
@@ -55,7 +47,6 @@ impl Orchestrator for Links {
 struct Net {
     hosts: Hosts,
     dirs: Vec<PathBuf>,
-    old: Option<usize>,
     /// Which host an agent is on.
     place: HashMap<String, usize>,
     /// The news each agent got.
@@ -74,9 +65,9 @@ impl Drop for Net {
 }
 
 impl Net {
-    fn new(hosts: usize, old: Option<usize>) -> Self {
+    fn new(hosts: usize) -> Self {
         let dirs = (0..hosts).map(|_| std::env::temp_dir().join(format!("coocoo-circle-{}", new_id()))).collect();
-        let mut net = Self { hosts: Hosts::default(), dirs, old, place: HashMap::new(), heard: HashMap::new(), turns: 0 };
+        let mut net = Self { hosts: Hosts::default(), dirs, place: HashMap::new(), heard: HashMap::new(), turns: 0 };
         net.start();
         net
     }
@@ -92,25 +83,37 @@ impl Net {
     fn start(&mut self) {
         let start = |(me, dir): (usize, &PathBuf)| {
             let agents = Agents::new(Emitter::new(host(me), 16), &Paths::under(dir.clone()), AgentsConfig::default());
-            let _ = agents.orchestrator.set(Arc::new(Links { hosts: self.hosts.clone(), me, old: self.old }));
+            let _ = agents.orchestrator.set(Arc::new(Links { hosts: self.hosts.clone(), me }));
             agents
         };
         *self.hosts.lock() = self.dirs.iter().enumerate().map(start).collect();
     }
 
-    /// `n` coordinators `c0`, `c1`, …, on the hosts in turn, each waiting for the next and the
-    /// last for the first.
-    async fn circle(n: usize, hosts: usize, old: Option<usize>) -> Self {
-        let mut net = Self::new(hosts, old);
+    /// `n` coordinators `c0`, `c1`, …, on the hosts in turn. The user asks `c0`, which hands work to
+    /// the next, and so on, and the last one to an agent `w` of its own and to `c0`. Not `known`: as
+    /// from a Coocoo up to 0.26 it was not noted what the work is for.
+    async fn circle(n: usize, hosts: usize, known: bool) -> Self {
+        let mut net = Self::new(hosts);
         for i in 0..n {
             net.add(&format!("c{i}"), i % hosts, Some(AgentRole::Coordinator));
         }
-        // As if all had sent their messages at the same moment.
-        let mut sent = Vec::new();
-        for i in 0..n {
-            sent.push(net.send(&format!("c{i}"), &format!("c{}", (i + 1) % n)).await);
+        net.add("w", (n - 1) % hosts, None);
+        net.asked("c0");
+        for i in 0..n - 1 {
+            net.hand_out(&format!("c{i}"), &format!("c{}", i + 1)).await;
         }
-        sent.into_iter().for_each(|arrived| arrived());
+        let last = format!("c{}", n - 1);
+        net.hand_out(&last, "w").await;
+        net.hand_out(&last, "c0").await;
+        for i in (0..n).filter(|_| !known) {
+            let agent = net.agent(&format!("c{i}"));
+            let mut st = agent.state.lock();
+            st.about = None;
+            st.awaiting.iter_mut().for_each(|a| a.orders = None);
+        }
+        for i in 0..n {
+            net.answers(&format!("c{i}"), &format!("NEWS-{i}"));
+        }
         net
     }
 
@@ -132,40 +135,34 @@ impl Net {
         self.on(id).get(id).unwrap()
     }
 
-    /// `owner` hands work to `target`; the owner notes it with the returned call.
-    async fn send(&self, owner: &str, target: &str) -> Box<dyn FnOnce()> {
-        let (agents, owner, target) = (self.on(owner), owner.to_owned(), target.to_owned());
-        if self.place[&owner] == self.place[&target] {
-            return Box::new(move || {
-                let entry = Awaited { agent_id: target, since: now_ms(), quiet: false, host: None, watch: None, seen: 0, orders: None, worker: false };
-                agents.get(&owner).unwrap().state.lock().awaiting.push(entry);
-            });
-        }
-        let (from, to) = (host(self.place[&owner]), host(self.place[&target]));
-        let watch = new_id();
-        let there = (self.on(&target), self.agent(&target));
-        assert!(PEER_HOST.scope(from, ORIGIN.scope(Origin::agent(&owner), async { there.0.watch(Some(&watch), &there.1) })).await);
-        Box::new(move || agents.await_remote(&owner, &to, &target, &watch))
-    }
-
+    /// `owner` hands work to `target`, which reads it.
     async fn hand_out(&self, owner: &str, target: &str) {
-        let arrived = self.send(owner, target).await;
-        arrived();
+        // Real ones take longer than a millisecond from one message to the next.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let (from, to) = (self.place[owner], self.place[target]);
+        let (watch, there, agent) = (new_id(), self.on(target), self.agent(target));
+        let peer = if from == to { None } else { Some(host(from)) };
+        let watching = ORIGIN.scope(Origin::agent(owner), async { (there.watch(Some(&watch), &agent), there.answers_work(&agent)) });
+        let (watched, topic) = match peer {
+            Some(peer) => PEER_HOST.scope(peer, watching).await,
+            None => watching.await,
+        };
+        if watched && from != to {
+            self.on(owner).await_remote(owner, &host(to), target, &watch);
+        }
+        agent.state.lock().has_read(Some(watch), false, topic.filter(|_| !watched), 0);
     }
 
-    /// `id` ends a turn that had a cause of its own (a message, its work) with `answer`.
+    /// `id` reads a message of the user.
+    fn asked(&self, id: &str) {
+        self.agent(id).state.lock().has_read(None, false, None, 0);
+    }
+
+    /// `id` ends its turn with `answer`.
     fn answers(&self, id: &str, answer: &str) {
-        self.agent(id).state.lock().news = None;
-        self.end_turn(id, answer);
-    }
-
-    fn end_turn(&self, id: &str, answer: &str) {
         let agent = self.agent(id);
         {
             let mut st = agent.state.lock();
-            if self.old == Some(self.place[id]) {
-                st.news = None;
-            }
             st.last_output = Some(answer.to_owned());
             st.summary.last_activity_at = now_ms();
             st.summary.status = AgentStatus::Idle;
@@ -180,8 +177,12 @@ impl Net {
             return None;
         }
         agent.state.lock().outstanding = 0;
-        let (_, message) = self.on(id).due_reports(&agent).unwrap();
-        agent.state.lock().outstanding = 1;
+        let (reports, message) = self.on(id).due_reports(&agent).unwrap();
+        {
+            let mut st = agent.state.lock();
+            st.outstanding = 1;
+            st.has_read(None, true, Some(Topic::Reports(together(reports.iter().map(|r| &r.orders)))), 0);
+        }
         let news: Vec<String> = message.split_whitespace().filter(|w| w.starts_with("NEWS-")).map(str::to_owned).collect();
         self.heard.entry(id.to_owned()).or_default().extend(news.iter().cloned());
         self.turns += 1;
@@ -195,7 +196,7 @@ impl Net {
         ids.sort();
         for id in ids {
             if let Some(answer) = self.begin_turn(&id) {
-                self.end_turn(&id, &answer);
+                self.answers(&id, &answer);
                 return true;
             }
         }
@@ -238,7 +239,6 @@ impl Net {
         }
         let hosts = self.hosts.lock().clone();
         for agents in hosts {
-            agents.settle_watches();
             agents.settle_reports();
         }
     }
@@ -258,95 +258,83 @@ impl Net {
 const CIRCLES: [(usize, usize); 6] = [(2, 1), (3, 1), (4, 1), (2, 2), (3, 2), (4, 2)];
 
 #[tokio::test]
-async fn a_circle_in_which_nobody_works_comes_to_rest() {
+async fn a_result_reaches_everybody_in_the_circle() {
     for (n, hosts) in CIRCLES {
-        let mut net = Net::circle(n, hosts, None).await;
-        assert_eq!(net.waiting().len(), n);
-        net.answers("c0", "NEWS-1");
-        let turns = net.settle().await;
-        for i in 1..n {
-            assert!(net.heard(&format!("c{i}"), "NEWS-1"), "c{i} of {n} on {hosts}");
-        }
-        // Once round to c0, and once more with the final answers.
-        assert_eq!(turns, 2 * n - 1, "{n} on {hosts}");
+        let mut net = Net::circle(n, hosts, true).await;
+        net.settle().await;
+        // The first answers have gone up to the user, and whoever asked `c0` has its answer.
+        assert!((1..n).all(|i| net.heard("c0", &format!("NEWS-{i}"))), "{n} on {hosts}: {:?}", net.heard);
+        assert!(n == 2 || net.heard(&format!("c{}", n - 1), "NEWS-0"), "{n} on {hosts}");
+        assert_eq!(net.waiting().len(), n, "the agent still works, {n} on {hosts}");
+        net.answers("w", "NEWS-9");
+        assert_eq!(net.settle().await, n, "{n} on {hosts}");
+        assert!((0..n).all(|i| net.heard(&format!("c{i}"), "NEWS-9")), "{n} on {hosts}: {:?}", net.heard);
         assert_eq!(net.waiting(), [""; 0], "{n} on {hosts}");
-        net.answers("c0", "NEWS-2");
+        net.asked("c1");
+        net.answers("c1", "NEWS-10");
         assert_eq!(net.settle().await, 0, "nobody is owed anything any more");
     }
 }
 
+/// Handed out before 0.27: it ends all the same, without texts that may be about something else.
 #[tokio::test]
-async fn a_result_reaches_everybody_in_the_circle() {
+async fn a_circle_from_before_comes_to_rest() {
     for (n, hosts) in CIRCLES {
-        let mut net = Net::circle(n, hosts, None).await;
-        net.add("w", net.place["c1"], None);
-        net.hand_out("c1", "w").await;
-        // While the agent works, news still goes round, once.
-        for news in ["NEWS-1", "NEWS-2"] {
-            net.answers("c0", news);
-            assert_eq!(net.settle().await, n, "{n} on {hosts}");
-            assert!((1..n).all(|i| net.heard(&format!("c{i}"), news)));
-            assert_eq!(net.waiting().len(), n, "the agent still works");
-        }
-        net.answers("w", "NEWS-3");
+        let mut net = Net::circle(n, hosts, false).await;
         net.settle().await;
-        assert!((0..n).all(|i| net.heard(&format!("c{i}"), "NEWS-3")), "{n} on {hosts}: {:?}", net.heard);
+        net.answers("w", "NEWS-9");
+        net.settle().await;
         assert_eq!(net.waiting(), [""; 0], "{n} on {hosts}");
+        assert!(net.heard(&format!("c{}", n - 1), "NEWS-9") && !net.heard("c0", "NEWS-9"), "{n} on {hosts}");
     }
 }
 
-/// Two pieces of news at the same time, and one who waits for the circle from outside.
-#[tokio::test]
-async fn results_that_meet_reach_everybody_and_whoever_asked() {
-    for (n, hosts) in CIRCLES {
-        let mut net = Net::circle(n, hosts, None).await;
-        let last = format!("c{}", n - 1);
-        for (id, near, role) in [("v", "c0", None), ("w", last.as_str(), None), ("x", "c0", Some(AgentRole::Coordinator))] {
-            net.add(id, net.place[near], role);
-        }
-        net.hand_out("c0", "v").await;
-        net.hand_out(&last, "w").await;
-        net.hand_out("x", "c1").await;
-        net.answers("v", "NEWS-1");
-        net.turn().await;
-        net.answers("w", "NEWS-2");
-        net.settle().await;
-        for id in (0..n).map(|i| format!("c{i}")).chain(["x".into()]) {
-            assert!(net.heard(&id, "NEWS-1") && net.heard(&id, "NEWS-2"), "{id}, {n} on {hosts}: {:?}", net.heard);
-        }
-        assert_eq!(net.waiting(), [""; 0], "{n} on {hosts}");
-    }
-}
-
-/// Without a circle every intermediate answer that rests on new work arrives, over several
-/// coordinators too.
+/// Every intermediate answer about the order arrives, over several coordinators too, and nothing else.
 #[tokio::test]
 async fn intermediate_answers_go_up_a_chain() {
-    let mut net = Net::new(2, None);
+    let mut net = Net::new(2);
     for (id, at) in [("c0", 0), ("c1", 1), ("c2", 0)] {
         net.add(id, at, Some(AgentRole::Coordinator));
     }
-    net.add("v", 0, None);
-    net.add("w", 0, None);
+    for id in ["v", "w", "u"] {
+        net.add(id, 0, None);
+    }
+    net.asked("c0");
     for (owner, target) in [("c0", "c1"), ("c1", "c2"), ("c2", "v"), ("c2", "w")] {
         net.hand_out(owner, target).await;
     }
-    for (id, news, turns, waiting) in [("c2", "NEWS-1", 2, 3), ("v", "NEWS-2", 3, 3), ("w", "NEWS-3", 3, 0)] {
+    for id in ["c0", "c1"] {
+        net.answers(id, "ok");
+    }
+    net.answers("c2", "NEWS-1");
+    net.settle().await;
+    // The user has something else done there.
+    net.asked("c2");
+    net.hand_out("c2", "u").await;
+    net.answers("c2", "NEWS-8");
+    assert_eq!(net.settle().await, 0);
+    for (id, news, turns, waiting) in [("v", "NEWS-2", 3, 3), ("w", "NEWS-3", 3, 1), ("u", "NEWS-7", 1, 0)] {
         net.answers(id, news);
         assert_eq!(net.settle().await, turns, "{news}");
-        assert!(net.heard("c0", news) && net.heard("c1", news), "{news}");
+        assert_eq!(net.heard("c0", news) && net.heard("c1", news), news != "NEWS-7", "{news}");
         assert_eq!(net.waiting().len(), waiting, "{news}");
     }
+    assert!(net.heard("c0", "NEWS-1") && !net.heard("c1", "NEWS-8"));
 }
 
 /// Everything restarts after each number of turns, between two turns or in the middle of one.
 #[tokio::test]
 async fn a_restart_neither_loses_nor_repeats_news() {
     for (n, hosts) in [(3, 1), (3, 2)] {
-        for after in 0..2 * n {
+        let mut whole = Net::circle(n, hosts, true).await;
+        whole.settle().await;
+        whole.answers("w", "NEWS-9");
+        whole.settle().await;
+        for after in 0..n {
             for within in [false, true] {
-                let mut net = Net::circle(n, hosts, None).await;
-                net.answers("c0", "NEWS-1");
+                let mut net = Net::circle(n, hosts, true).await;
+                net.settle().await;
+                net.answers("w", "NEWS-9");
                 for _ in 0..after {
                     net.turn().await;
                 }
@@ -362,36 +350,44 @@ async fn a_restart_neither_loses_nor_repeats_news() {
                 net.restart().await;
                 if let (Some(id), Some(answer)) = (cut, answer) {
                     net.agent(&id).state.lock().restart = None;
-                    net.end_turn(&id, &answer);
+                    net.answers(&id, &answer);
                 }
                 net.settle().await;
                 let what = format!("{hosts} hosts, after {after}, within a turn: {within}");
-                assert!((1..n).all(|i| net.heard(&format!("c{i}"), "NEWS-1")), "{what}: {:?}", net.heard);
-                assert_eq!(net.turns, 2 * n - 1, "{what}");
+                assert_eq!(net.heard, whole.heard, "{what}");
                 assert_eq!(net.waiting(), [""; 0], "{what}");
             }
         }
     }
 }
 
-/// An older Coocoo passes everything on and does not say what: the circle ends at the first
-/// coordinator after it, and final answers still arrive.
+/// A coordinator on a host up to 0.26 reports every answer, whatever it is about.
 #[tokio::test]
-async fn an_older_host_cannot_keep_a_circle_going() {
-    for n in 2..=4 {
-        for old in 0..2 {
-            let mut net = Net::circle(n, 2, Some(old)).await;
-            net.add("w", net.place["c1"], None);
-            net.hand_out("c1", "w").await;
-            for i in 0..n {
-                net.answers(&format!("c{i}"), &format!("NEWS-{i}"));
-                net.settle().await;
-                // Its answer goes to the one before it.
-                assert!(net.heard(&format!("c{}", (i + n - 1) % n), &format!("NEWS-{i}")), "c{i} of {n}, old: {old}");
-            }
-            net.answers("w", "NEWS-9");
-            net.settle().await;
-            assert!(net.heard("c1", "NEWS-9") && net.heard("c0", "NEWS-9"), "{n}, old: {old}");
+async fn an_older_host_brings_no_texts_about_other_topics() {
+    for leftover in [false, true] {
+        let mut net = Net::new(2);
+        net.add("x", 0, Some(AgentRole::Coordinator));
+        net.add("c", 1, Some(AgentRole::Coordinator));
+        net.asked("x");
+        net.hand_out("x", "c").await;
+        let x = net.agent("x");
+        if leftover {
+            // Handed out by 0.26 here, too, and answered then.
+            let mut st = x.state.lock();
+            (st.awaiting[0].orders, st.awaiting[0].seen) = (None, 1);
         }
+        let watch = vec![x.state.lock().awaiting[0].watch.clone()];
+        for (n, more) in [(1, true), (2, true), (3, true), (4, false)] {
+            let text = Some(format!("NEWS-{n}"));
+            let report = Some(Report { text, more, sorted: false, ..Report::new(&net.agent("c"), Outcome::Finished) });
+            let ends = if more { Vec::new() } else { watch.clone() };
+            net.on("c").mail_told(&Told { report, orders: watch.clone(), ends, judged: watch.clone() });
+            net.fetch().await;
+        }
+        let texts: Vec<String> = x.state.lock().reports.iter().map(|r| r.text.clone().unwrap_or_default()).collect();
+        assert_eq!(texts.len(), if leftover { 2 } else { 3 }, "{texts:?}");
+        assert_eq!(texts[0] == "NEWS-1", !leftover);
+        assert!(texts[usize::from(!leftover)..].iter().all(|t| t.contains("coocoo_output shows it")), "{texts:?}");
+        assert_eq!(net.waiting(), [""; 0]);
     }
 }

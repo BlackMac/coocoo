@@ -716,10 +716,6 @@ impl Agents {
                 let had_session = st.summary.session_file.is_some();
                 let fresh = st.fresh_start(context, slash, now_ms())?;
                 queued = delivery == Delivery::FollowUp && st.busy();
-                if !goes_on && !st.busy() {
-                    // Else once the agent reads it.
-                    st.news = None;
-                }
                 st.resuming |= p.trigger == Some(RESTART);
                 st.arriving.clone_from(&p.report);
                 if !fresh {
@@ -753,7 +749,7 @@ impl Agents {
         }
         // Told that the restart is over, an agent goes on with its task before it gets what waits.
         let first = p.trigger == Some(RESTART);
-        let topic = p.topic.or((p.notice && p.report.is_none()).then_some(Topic::Notice));
+        let topic = p.topic.or((p.notice && p.report.is_none()).then_some(Topic::Notice)).or_else(|| p.report.as_ref().filter(|_| !watched).and_then(|_| self.answers_work(&agent)));
         let prompt = PendingPrompt { watch: p.report.clone(), goes_on, topic, reports: p.reports, ..PendingPrompt::new(p.message, images, delivery) };
         if let Err(err) = self.deliver(&agent, prompt, first).await {
             self.unwatch(p.report.as_deref(), &agent);
