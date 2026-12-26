@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- The frame around an HTML draft (src/components/DraftFrame.svelte): the page sends the draft, this shows
+         it in a frame of its own. It is served with `Connection-Allowlist: ()`, which that frame inherits, and
+         its frame-src keeps the draft from going to another address: pages the draft makes itself have its policy. -->
+    <meta http-equiv="Content-Security-Policy" content="frame-src data: blob:" />
+    <title>Draft</title>
+    <style>
+      /* Hands the app's theme on to the draft's prefers-color-scheme. */
+      :root {
+        color-scheme: light dark;
+      }
+      iframe {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        border: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Its own sandbox: whoever embeds this page must not run scripts with Coocoo's origin. -->
+    <iframe sandbox="allow-scripts" title="Draft"></iframe>
+    <script>
+      const frame = document.querySelector('iframe');
+      addEventListener('message', (e) => {
+        if (e.source === parent) frame.srcdoc = e.data;
+        else if (e.source === frame.contentWindow) parent.postMessage(e.data, '*');
+      });
+      // The draft wanted to go elsewhere.
+      addEventListener('securitypolicyviolation', () => parent.postMessage('draft:blocked', '*'));
+    </script>
+  </body>
+</html>

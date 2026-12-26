@@ -6,10 +6,10 @@
   import type { Attachment, Card } from '../lib/protocol';
   import { ChevronLeft, ChevronRight, Maximize, NotebookPen, ZoomIn, ZoomOut } from '../lib/icons';
   import Dialog from '../components/Dialog.svelte';
+  import DraftFrame from '../components/DraftFrame.svelte';
   import { files as loaded, loadCardFile } from '../lib/files.svelte';
 
-  // A card's refinement: the agent's Markdown plan and its mocks (images, HTML). HTML mocks run
-  // in sandboxed frames without the app's origin, so their scripts cannot reach the token.
+  // A card's refinement: the agent's Markdown plan and its mocks (images, HTML; the latter in a DraftFrame).
   // `clamp`: show the text cut to a few lines with "Show all" (cards on the board are narrow).
   let { host, projectId, card, clamp = false }: { host: string; projectId: string; card: Card; clamp?: boolean } = $props();
   let expanded = $state(false);
@@ -68,7 +68,7 @@
             {:else if !loaded[k]}
               <span class="faint">Not available</span>
             {:else if isHtml(a)}
-              <iframe class="mini" srcdoc={loaded[k]} sandbox="allow-scripts" title={a.name} tabindex="-1" inert></iframe>
+              <DraftFrame html={loaded[k]} title={a.name} scale={0.2} />
             {:else}
               <img src={loaded[k]} alt={a.name} />
             {/if}
@@ -105,7 +105,7 @@
       {:else if !loaded[k]}
         <span class="faint">Not available</span>
       {:else if isHtml(a)}
-        <iframe srcdoc={loaded[k]} sandbox="allow-scripts" title={a.name}></iframe>
+        <DraftFrame html={loaded[k]} title={a.name} />
       {:else}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
         <img src={loaded[k]} alt={a.name} onclick={() => (actual = !actual)} />
@@ -201,19 +201,6 @@
     object-fit: cover;
     object-position: top;
   }
-  /* The page laid out at 800 px wide, shown at a fifth of that. */
-  .mini {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 800px;
-    height: 500px;
-    border: 0;
-    background: #fff;
-    transform: scale(0.2);
-    transform-origin: 0 0;
-    pointer-events: none;
-  }
   .aname {
     padding: 0 2px;
   }
@@ -231,12 +218,6 @@
   }
   .stage:fullscreen {
     border-radius: 0;
-  }
-  .stage iframe {
-    width: 100%;
-    height: 100%;
-    border: 0;
-    background: #fff;
   }
   .stage img {
     max-width: 100%;

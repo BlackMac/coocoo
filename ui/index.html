@@ -4,8 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
     <!-- A second line behind the sanitizing of texts (lib/markdown.ts, lib/form.ts); HTML drafts inherit it.
-         No img-src: an image from elsewhere may load after a tap (lib/foreignImages.ts). -->
-    <meta http-equiv="Content-Security-Policy" content="object-src 'none'; base-uri 'self'; form-action 'none'; media-src 'self' data: blob:" />
+         No img-src: an image from elsewhere may load after a tap (lib/foreignImages.ts).
+         The only frames are drafts (components/DraftFrame.svelte); they stay on Coocoo's own pages. -->
+    <meta http-equiv="Content-Security-Policy" content="object-src 'none'; base-uri 'self'; form-action 'none'; media-src 'self' data: blob:; frame-src 'self'" />
     <!-- Else a link in a text has its host looked up before anybody follows it. -->
     <meta http-equiv="x-dns-prefetch-control" content="off" />
     <meta name="color-scheme" content="dark light" />

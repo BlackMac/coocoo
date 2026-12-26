@@ -5,7 +5,7 @@
 
 use axum::http::{HeaderMap, Uri};
 #[cfg(feature = "embed-ui")]
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 
 const NOT_BUILT: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Coocoo</title>\
@@ -26,7 +26,13 @@ pub(crate) async fn serve(uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
     if let Some(file) = Assets::get(path) {
-        return respond(path, file, &headers);
+        let mut response = respond(path, file, &headers);
+        if path == "draft.html" {
+            // The frame around HTML drafts: no connections at all, in browsers that support it. Its child
+            // frames inherit it.
+            response.headers_mut().insert("connection-allowlist", HeaderValue::from_static("()"));
+        }
+        return response;
     }
     let last = path.rsplit('/').next().unwrap_or_default();
     if last.contains('.') {
@@ -69,4 +75,26 @@ fn respond(path: &str, file: rust_embed::EmbeddedFile, headers: &HeaderMap) -> R
 #[cfg(not(feature = "embed-ui"))]
 pub(crate) async fn serve(_uri: Uri, _headers: HeaderMap) -> Response {
     Html(NOT_BUILT).into_response()
+}
+
+#[cfg(all(test, feature = "embed-ui"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drafts_get_no_connections() {
+        if Assets::get("draft.html").is_none() {
+            return; // The UI is not built.
+        }
+        let header = async |path: &'static str, headers: HeaderMap| {
+            let response = serve(Uri::from_static(path), headers).await;
+            (response.status(), response.headers().get("connection-allowlist").cloned(), response.headers().get(header::ETAG).cloned())
+        };
+        let (status, allowlist, etag) = header("/draft.html", HeaderMap::new()).await;
+        assert_eq!((status, allowlist), (StatusCode::OK, Some(HeaderValue::from_static("()"))));
+        let known = HeaderMap::from_iter([(header::IF_NONE_MATCH, etag.unwrap())]);
+        let (status, allowlist, _) = header("/draft.html", known).await;
+        assert_eq!((status, allowlist), (StatusCode::NOT_MODIFIED, Some(HeaderValue::from_static("()"))));
+        assert_eq!(header("/index.html", HeaderMap::new()).await.1, None);
+    }
 }

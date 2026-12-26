@@ -10,6 +10,7 @@
   import type { AgentSummary } from '../lib/protocol';
   import { ChevronLeft, ChevronRight, Maximize, MessageSquareText, ZoomIn, ZoomOut } from '../lib/icons';
   import Dialog from '../components/Dialog.svelte';
+  import DraftFrame from '../components/DraftFrame.svelte';
 
   // Everything visual of an agent, oldest to newest: screenshots and images its tool calls
   // returned, images sent with prompts, the mocks of its refinements and the context images of
@@ -182,7 +183,7 @@
       {:else if !src}
         <span class="faint">Not available</span>
       {:else if isHtml(current)}
-        <iframe srcdoc={src} sandbox="allow-scripts" title={current.title}></iframe>
+        <div class="draft"><DraftFrame html={src} title={current.title} /></div>
       {:else}
         <button class="shot" onclick={open} title="Open large"><img {src} alt={current.title} /></button>
       {/if}
@@ -207,7 +208,7 @@
           {#if !s}
             <span class="faint">{s === '' ? '?' : ''}</span>
           {:else if isHtml(v)}
-            <iframe class="mini" srcdoc={s} sandbox="allow-scripts" title={v.title} tabindex="-1" inert></iframe>
+            <DraftFrame html={s} title={v.title} scale={0.12} />
           {:else}
             <img src={s} alt={v.title} />
           {/if}
@@ -236,7 +237,7 @@
       {:else if !src}
         <span class="faint">Not available</span>
       {:else if isHtml(current)}
-        <iframe srcdoc={src} sandbox="allow-scripts" title={current.title}></iframe>
+        <DraftFrame html={src} title={current.title} />
       {:else}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
         <img {src} alt={current.title} onclick={() => (actual = !actual)} />
@@ -282,12 +283,13 @@
     max-height: 100%;
     object-fit: contain;
   }
-  .stage iframe {
+  .draft {
+    display: flex;
     width: 100%;
     height: 100%;
     border: 1px solid var(--border);
     border-radius: var(--r);
-    background: #fff;
+    overflow: hidden;
   }
   .cap {
     display: flex;
@@ -349,19 +351,6 @@
     object-fit: cover;
     object-position: top;
   }
-  /* The page laid out at 800 px wide, shown at an eighth of that. */
-  .mini {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 800px;
-    height: 500px;
-    border: 0;
-    background: #fff;
-    transform: scale(0.12);
-    transform-origin: 0 0;
-    pointer-events: none;
-  }
   .view {
     flex: 1;
     min-height: 0;
@@ -371,12 +360,6 @@
     overflow: hidden;
     border-radius: var(--r);
     background: var(--bg-2);
-  }
-  .view iframe {
-    width: 100%;
-    height: 100%;
-    border: 0;
-    background: #fff;
   }
   .view img {
     max-width: 100%;
