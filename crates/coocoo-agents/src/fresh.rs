@@ -119,18 +119,25 @@ impl Agents {
                 }
             }
             self.stop_process(&agent, Life::Hibernated, None).await?;
-            let (cut, images) = {
+            {
                 let mut st = agent.state.lock();
                 let images = st.cut_images.take();
                 let cut = st.rejoin_session(now_ms()).ok_or_else(gone)?;
                 // Sent below, whether the fresh session had read it or not.
                 let plain = |message: &str| message.trim_end_matches(crate::tools::REPORTED_NOTE).to_owned();
                 let prompt = plain(&cut.prompt);
-                st.outbox.retain(|e| plain(&e.message) != prompt);
+                let mut watch = None;
+                st.outbox.retain(|e| {
+                    let other = plain(&e.message) != prompt;
+                    if !other {
+                        watch.clone_from(&e.watch);
+                    }
+                    other
+                });
+                st.arriving.clone_from(&watch);
                 st.begin_prompt();
-                (cut, images)
-            };
-            PendingPrompt { message: cut.prompt, images, delivery: Delivery::FollowUp }
+                PendingPrompt { watch, ..PendingPrompt::new(cut.prompt, images, Delivery::FollowUp) }
+            }
         };
         self.push_item(&agent, ItemKind::Notice, "Back to the full context: the earlier session continues".to_owned()).await;
         self.record_agent(&agent, "context.keep", |event| event);

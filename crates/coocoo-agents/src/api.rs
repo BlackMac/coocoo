@@ -130,8 +130,8 @@ struct CreateParams {
     /// message (an agent the daemon sets up on its own, see [`Agents::project_added`]).
     #[serde(skip)]
     dormant: bool,
-    /// Report the end of its first turn to the calling agent of a linked host, under this id
-    /// ([`crate::mailbox`]).
+    /// Report the answer to its first message to the calling agent, under this id
+    /// ([`crate::report`]).
     report: Option<String>,
 }
 
@@ -163,7 +163,7 @@ struct PromptParams {
     /// With a fresh session: `auto` (default) starts it with Coocoo's handoff note, `none`
     /// without one.
     handoff: Option<String>,
-    /// As in `agents.create`, for the turn this message causes.
+    /// As in `agents.create`, for this message.
     report: Option<String>,
     /// The Improver gives a coordinator an order, which the user allows it ([`crate::improver`]).
     #[serde(default)]
@@ -577,7 +577,8 @@ impl Agents {
         state.title_from = Some(title_from);
         if prompt.is_some() || !p.images.is_empty() {
             let images = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
-            state.outbox.push(PendingPrompt { message: prompt.unwrap_or_default(), images, delivery: Delivery::FollowUp }, false);
+            let first = PendingPrompt { watch: p.report.clone(), ..PendingPrompt::new(prompt.unwrap_or_default(), images, Delivery::FollowUp) };
+            state.outbox.push(first, false);
             state.begin_prompt();
         }
         let agent = Arc::new(Agent::new(self.root.join(&id), state));
@@ -680,6 +681,7 @@ impl Agents {
         }
         let images: Option<Vec<ImageContent>> = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
         let slash = p.message.trim_start().starts_with('/');
+        let goes_on = matches!(p.trigger, Some("report" | RESTART));
         let queued;
         // Until omp has it: the next message goes after it.
         let _turn = agent.sending.lock().await;
@@ -701,9 +703,12 @@ impl Agents {
                 let had_session = st.summary.session_file.is_some();
                 let fresh = st.fresh_start(context, slash, now_ms())?;
                 queued = delivery == Delivery::FollowUp && st.busy();
-                if !matches!(p.trigger, Some("report" | RESTART)) {
+                if !goes_on && !st.busy() {
+                    // Else once the agent reads it.
                     st.news = None;
                 }
+                st.resuming |= p.trigger == Some(RESTART);
+                st.arriving.clone_from(&p.report);
                 if !fresh {
                     // Going on in the fresh session settles it: no way back from here.
                     if st.cut.take().is_some() {
@@ -735,8 +740,9 @@ impl Agents {
         }
         // Told that the restart is over, an agent goes on with its task before it gets what waits.
         let first = p.trigger == Some(RESTART);
-        if let Err(err) = self.deliver(&agent, PendingPrompt { message: p.message, images, delivery }, first).await {
-            self.unwatch(p.report.as_deref());
+        let prompt = PendingPrompt { watch: p.report.clone(), goes_on, ..PendingPrompt::new(p.message, images, delivery) };
+        if let Err(err) = self.deliver(&agent, prompt, first).await {
+            self.unwatch(p.report.as_deref(), &agent);
             return Err(err);
         }
         let mut result = json!({});
@@ -824,20 +830,27 @@ impl Agents {
         let ours = {
             let mut st = agent.state.lock();
             let ours = st.outbox.withdraw(&p.message);
-            if let Some((_, false)) = ours {
+            if ours.as_ref().is_some_and(|ours| !ours.with_omp) {
                 st.cancel_prompt();
             }
             ours
         };
         let removed = match (&ours, client) {
-            (Some((_, false)), _) => Ok(true),
+            (Some(ours), _) if !ours.with_omp => Ok(true),
             (_, Some(client)) => call(client, RemoveQueuedMessageCommand { message: p.message, queue: p.queue }).await.map(|result| result.removed),
             _ => Ok(false),
         };
-        if let Some((id, _)) = ours {
-            agent.state.lock().outbox.withdrawn(&id, matches!(removed, Ok(true)));
-            let persisted = agent.clone();
-            let _ = tokio::task::spawn_blocking(move || outbox::save(&persisted)).await;
+        if let Some(ours) = ours {
+            let gone = matches!(removed, Ok(true));
+            agent.state.lock().outbox.withdrawn(&ours.id, gone);
+            let (me, target) = (self.me.upgrade(), agent.clone());
+            let settle = move || {
+                outbox::save(&target);
+                if let Some(me) = me.filter(|_| gone) {
+                    me.report_undone(&target, ours.watch, crate::report::TAKEN_BACK.to_owned());
+                }
+            };
+            let _ = tokio::task::spawn_blocking(settle).await;
             self.changed(&agent);
         }
         Ok(json!({ "removed": removed? }))

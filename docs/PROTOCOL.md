@@ -270,8 +270,8 @@ session, whoever sent it (the user, an agent, a report, a schedule, a card).
 - **Dropped by omp**: a message whose `prompt_result` arrives although the agent never read it (not
   in the event stream, not in the session file) is sent once more. If that fails too, if omp gives
   an error, or if the user stopped the agent before it read the message, the chat gets an `error`
-  item “Message not delivered: …” with the text; except after a stop the agent also shows
-  the error in `AgentSummary.error`, and so do the reports on that turn.
+  item “Message not delivered: …” with the text, and an agent that is owed a report on it gets the
+  error; except after a stop the agent also shows it in `AgentSummary.error`.
 - **End of the process**: unread messages survive it. After a crash, or a restart or crash of the
   daemon, the agent is started again for them. Messages left when the agent was stopped or
   hibernated do not wake it: they go out in front of its next message and are listed in
@@ -511,8 +511,8 @@ and does not fail `projects.add`.
 - **Reports instead of waiting.** An agent that manages others (the coordinator while it is one,
   a persona's assistant) that starts an agent with `coocoo_spawn` or messages one with
   `coocoo_send` is owed a report; it hands the work out and ends its turn instead of blocking in
-  `coocoo_wait`. When the other agent ends the turn this caused as `idle` (finished, or aborted)
-  or `error` (failed turn, crashed process, failed start), the daemon queues a report at the owner
+  `coocoo_wait`. When the other agent has answered (finished, or aborted) or failed (failed turn,
+  crashed process, failed start), the daemon queues a report at the owner
   and delivers it like `agents.prompt` (no `context`): a user message
   `[Report from agent “<title>” (agentId <id>, host <host>) via Coocoo: <finished its turn | stopped: its turn was aborted | ended with an error>]`
   followed by the error and the full final answer (`agents.output`). An owner between turns
@@ -522,44 +522,59 @@ and does not fail `projects.add`.
   the user`, with the agent's text leading up to it and the request itself as JSON (`requestId`,
   `kind` = method, the payload without `type`/`id`/`timeout` and with long data URIs cut,
   `answerWith`: how to answer it), dropped if that dialog closed before delivery; its final
-  answer follows later. A
+  answer follows later.
+  Every message has a report of its own (its id is `watch` in the owner's `awaiting`, in the
+  message's `outbox.json` entry, and in the agent's `working` in `meta.json` once it was read), and
+  gets the answer the agent gives after reading it. An agent for which messages wait goes on with
+  the next one without ending its turn; the answer before is reported when it reads that message,
+  whoever sent it (the user, an agent, the owner itself, Coocoo). Messages read during the same
+  work (`steer`, `aside`) share one answer and one report. If omp then says that jobs of the
+  agent still run (`hasPendingAsyncWork`), that report is an intermediate one, as below, and the next answer
+  is reported too. When omp's process ends in the turn, messages it had read are reported as
+  `ended with an error`, those that wait get their answer from the next process. A message that
+  never reached the agent (not delivered, taken back with `agents.removeQueued`) is reported as an
+  error, too. A
   `coocoo_send` message that owes a report ends with a note telling the receiver that its final
   answer goes back by itself, so it need not reply with `coocoo_send`.
   A coordinator that ends its turn while agents still work for it has only an intermediate answer:
-  it is reported as `ended a turn; agents still work for it, so its next answer is reported too`,
+  it is reported as `ended a turn; agents still work for it or its own jobs still run, so its next answer is reported too`,
   the report stays owed, and so on until nobody works for it. Coordinators that wait for each other
   in a circle (over any number of hosts) pass each piece of news round once: an intermediate report
   carries `trails` (per piece of news the coordinators it came `via`, whom they were waiting for as
   `waits`, and `unread` when one had further reports to work through), and a turn started only by
   intermediate reports whose news all came via this coordinator already is not reported. When its
-  own news comes back to a coordinator and neither it nor any other on the way waits for an agent
-  outside `via`, that report counts as final and the coordinator is owed nothing more, so its next
+  own news comes back to a coordinator, and neither it nor any other on the way waits for an agent
+  outside `via` or for an answer to something handed out since, that report counts as final and the coordinator is owed nothing more, so its next
   answer is final too and the circle dissolves. An intermediate report without `trails` (from a
   daemon of 0.25 or earlier) starts a turn whose answer is not reported, unless it is a final one. The
   trails a turn works on are kept as `news` in `meta.json`. A coordinator's report also lists the
   requests its agents have open in its chat. Agents on linked hosts report the same way (below).
   Not owed: messages to an agent that is itself owed a report by the sender (they answer its work), and
   reports themselves (no `coocoo_send`), so nothing loops; an answer collected with `coocoo_wait`
-  (not timed out) is not reported. What is owed and due is kept in the owner's `meta.json`
+  (not timed out) is not reported. The wait returns once everything the waiting agent sent is
+  answered, also when the other agent already works for somebody else (`note`); several answers come as
+  `earlierAnswers` (oldest first) and `text`. What is owed and due is kept in the owner's `meta.json`
   (`awaiting`, `reports`), so it survives hibernation and restarts. While a restart drains, nothing
   is reported or delivered: paused agents report when they finish after it. On start, owed
   reports of agents that ended unseen (`error` after a crash, or active since the hand-out without
   a restart mark) become due, those of deleted or archived agents are dropped, and due reports go
-  out to owners that are not resumed (resumed ones get them at the end of that turn). Work handed
+  out to owners that are not resumed (resumed ones get them at the end of that turn); messages still
+  unread stay owed, as the agent gets them now. Work handed
   out on a daily round says so in its report (nobody watching). The owner's `AgentSummary.awaiting`
   lists the ids of the agents it is owed a report by, in hand-out order (omitted when none); every
   change (hand-out, report, `coocoo_wait`, archive/delete of the agent, settling on start) is an
   `agent.updated` of the owner. Clients show that agents work for it while it is idle itself.
 - **Reports from linked hosts.** A link goes one way, so the working agent's host keeps what is due
   and the owner's host fetches it. The owner's tool passes `report: "<id>"` with `agents.prompt`,
-  `agents.create` or `boards.cardStart`; the receiving daemon takes the owner from the request's
-  origin and the link's host (never from parameters; without them `report` is ignored) and notes the
+  `agents.create` or `boards.cardStart` (on its own host, too); the receiving daemon takes the owner from the request's
+  origin and the link's host (never from parameters; without an agent as origin `report` is ignored) and notes the
   watch in `<data_dir>/fleet-mail.json`; `agents.prompt` then answers `{ watched: bool }` (`false`:
   the message answers work the receiver was handed by that agent). What is due is queued there with
   a growing `seq` and announced with the event `fleet.mail`. The owner's daemon calls
   `fleet.mail { ack? }` (daemons of linked hosts only) → `{ items, watches, relays }`: it writes the
   items into the owner's `meta.json`, then acknowledges the last `seq`, which deletes them; an item
-  whose watch is settled or whose `seq` was seen is dropped, so each report arrives once even when
+  whose watch is settled or whose `seq` was seen is dropped (an answer to several messages of one
+  owner comes once, under the newest watch), so each report arrives once even when
   the link or either daemon goes down in between. `watches` and `relays` name what is still open
   there; anything else the owner still waits for is given up (its agent is gone). It fetches when
   the link comes up, on `fleet.mail`, after handing out, and every minute while something is owed.

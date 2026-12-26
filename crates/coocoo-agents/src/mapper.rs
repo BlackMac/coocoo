@@ -27,6 +27,9 @@ pub(crate) const PROGRESS_WINDOW: Duration = Duration::from_secs(1);
 pub(crate) const MAX_ARGS: usize = 4 * 1024;
 pub(crate) const MAX_OUTPUT: usize = 8 * 1024;
 const MAX_ACTIVITY: usize = 160;
+const SERVICES_ENDED: &str = "launch-completion";
+/// omp's messages that make an agent go on after its answer: what it left running is done.
+const WAKES: [&str; 4] = ["async-result", "async-notify", SERVICES_ENDED, "irc:incoming"];
 /// Finished tool calls kept for subagent frames that arrive after the call returned.
 const RECENT_TOOLS: usize = 16;
 
@@ -114,6 +117,9 @@ pub(crate) enum Effect {
     Thinking(String),
     /// Full visible text of the latest assistant message.
     Output(String),
+    /// Whether the agent has given its answer: how its latest message ended one, and the error.
+    /// `None`: it works on.
+    Answer(Option<(PromptStatus, Option<String>)>),
     /// Session state changed in a way only `get_state` reports (todos, model).
     Refresh,
     TodosCleared,
@@ -770,6 +776,7 @@ impl Mapper {
             }
             AgentMessage::Assistant(assistant) => {
                 let mut visible = String::new();
+                let mut works_on = assistant.stop_reason == Some(StopReason::ToolUse);
                 for (index, content) in assistant.content.unwrap_or_default().into_iter().enumerate() {
                     let block = self.blocks.remove(&(message_id.clone(), index as i64));
                     match content {
@@ -786,7 +793,8 @@ impl Mapper {
                         AssistantContent::Thinking(thinking) => {
                             self.finish_block(sink, block, ItemKind::Thinking, thinking.thinking);
                         }
-                        _ => {
+                        other => {
+                            works_on |= matches!(other, AssistantContent::ToolCall(_));
                             self.finish_block(sink, block, ItemKind::Assistant, None);
                         }
                     }
@@ -800,14 +808,27 @@ impl Mapper {
                 if !visible.is_empty() {
                     sink.effect(Effect::Output(visible));
                 }
+                let status = match assistant.stop_reason {
+                    Some(StopReason::Error) => PromptStatus::Error,
+                    Some(StopReason::Aborted) => PromptStatus::Aborted,
+                    _ => PromptStatus::Completed,
+                };
+                let ended = status != PromptStatus::Completed || !works_on;
+                sink.effect(Effect::Answer(ended.then(|| (status, assistant.error_message.clone()))));
                 if assistant.stop_reason == Some(StopReason::Error) {
                     let text = assistant.error_message.unwrap_or_else(|| "The model request failed".to_owned());
                     notice(sink, ItemKind::Error, text);
                     self.error_shown = true;
                 }
             }
-            AgentMessage::Custom(custom) if custom.custom_type.as_deref() == Some("launch-completion") => {
-                if let Some(details) = &custom.details {
+            AgentMessage::Custom(custom) => {
+                let kind = custom.custom_type.as_deref().unwrap_or_default();
+                if WAKES.contains(&kind) {
+                    sink.effect(Effect::Answer(None));
+                }
+                if kind == SERVICES_ENDED
+                    && let Some(details) = &custom.details
+                {
                     self.waits.services_ended(details);
                 }
             }
@@ -1041,6 +1062,20 @@ mod tests {
         // `setWidget` presentation frames are ignored.
         assert!(!rec.effects.iter().any(|e| matches!(e, Effect::Request { .. })));
         assert_eq!(rec.effects.iter().filter(|e| matches!(e, Effect::ToolStarted)).count(), 1, "one tool call");
+    }
+
+    #[test]
+    fn an_answer_is_a_message_without_tool_calls_that_nothing_follows() {
+        let mut rec = Recorder::default();
+        let said = |stop: &str, content: &str| format!(r#"{{"type":"message_end","message":{{"role":"assistant","content":[{content}],"stopReason":"{stop}"}},"messageId":"a"}}"#);
+        let text = r#"{"type":"text","text":"x"}"#;
+        let call = r#"{"type":"text","text":"x"},{"type":"toolCall","id":"c","name":"bash","arguments":{}}"#;
+        let custom = |kind: &str| format!(r#"{{"type":"message_end","message":{{"role":"custom","customType":"{kind}","content":"x","display":false,"timestamp":1}},"messageId":"c"}}"#);
+        let frames = [said("toolUse", call), said("stop", text), custom("eval-state-context"), custom("async-result"), said("aborted", text), said("length", call)];
+        feed(&mut Mapper::new(), &mut rec, &frames.join("\n"));
+        let answers: Vec<Option<PromptStatus>> =
+            rec.effects.iter().filter_map(|e| if let Effect::Answer(a) = e { Some(a.as_ref().map(|(status, _)| *status)) } else { None }).collect();
+        assert_eq!(answers, [None, Some(PromptStatus::Completed), None, Some(PromptStatus::Aborted), None]);
     }
 
     #[test]

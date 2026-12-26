@@ -3,9 +3,8 @@
 //!
 //! An agent that manages others (a project's coordinator, a persona's assistant) and starts an
 //! agent with `coocoo_spawn` or messages one with `coocoo_send` is owed a report
-//! ([`Awaited`] in its `meta.json`). When that agent ends the turn the work caused, finished
-//! (idle) or failed (error, also a crashed process), the report (id, title, outcome, full final
-//! answer) is queued at the owner ([`Report`], also in `meta.json`) and delivered as a message
+//! ([`Awaited`] in its `meta.json`). When that agent has answered, finished (idle) or failed
+//! (error, also a crashed process), the report (id, title, outcome, full final answer) is queued at the owner ([`Report`], also in `meta.json`) and delivered as a message
 //! like `coocoo_send`'s: an owner between turns starts a new turn with it, a busy one gets it
 //! once its turn ends (several due reports go out as one message). An agent that opens a dialog
 //! for the user is reported as waiting, once per dialog, with what it asks ([`crate::relay`]:
@@ -13,6 +12,14 @@
 //! out is dropped. Its final answer follows when it is done. A dialog the owner passed on to
 //! the user reports how it ended.
 //!
+//! - An agent for which messages wait goes on with the next one as soon as it has answered: its
+//!   turn does not end in between. So every message has a report of its own
+//!   ([`Awaited::watch`]), and an answer belongs to the messages the agent read before it
+//!   ([`State::working`]). It is reported when the turn ends, or when the agent reads the next
+//!   message ([`State::answer_ended`]). Messages read during the same work share one answer. If
+//!   the agent still has jobs of its own running then, that answer is an intermediate one.
+//! - A message the agent never gets to read (dropped, taken back by the user) is reported as an
+//!   error ([`Agents::report_undone`]).
 //! - A coordinator that ends its turn while agents still work for it has not finished: its answer
 //!   is reported as an intermediate one ([`Report::more`]), and so is every further one until
 //!   nobody works for it any more.
@@ -40,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Agents;
-use crate::state::{Agent, Life, State};
+use crate::state::{Agent, Life, State, Turn};
 
 /// How a waiting report ends: what the owner may do about it.
 const WAITING_NEXT: &str = "Answer it yourself with coocoo_request_answer when the project's rules, your task or the conversation make the answer clear; pass it on to the user with coocoo_request_relay when it is their decision (a secret or a permission always is). If you do neither, it waits for the user in the agent's own chat. Its final answer is reported once it is done.";
@@ -58,7 +65,8 @@ pub(crate) struct Awaited {
     /// The agent's host, when it is a linked one ([`crate::mailbox`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// Id of the watch on that host.
+    /// Id of the message, which goes with it on its way to the agent; on a linked host also of
+    /// the watch there. `None`: from a Coocoo up to 0.25 on this host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<String>,
     /// The latest report that did not settle this: its `seq` on the linked host, or on this host
@@ -121,7 +129,8 @@ pub(crate) struct Report {
     /// The agent's host, when it is a linked one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// Agents still work for the reporting coordinator: its next answer is reported too.
+    /// Agents still work for the reporting coordinator, or jobs of its own run: its next answer
+    /// is reported too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
     /// What an intermediate report passes on, never nothing. Empty from a Coocoo that does not
@@ -132,6 +141,18 @@ pub(crate) struct Report {
     /// Fleet Coordinator can, and only in coordinators' chats and where no coordinator is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub foreign: bool,
+}
+
+/// Why the user's withdrawal of a waiting message ends what was owed for it.
+pub(crate) const TAKEN_BACK: &str = "your message did not reach it: the user took it back before the agent read it";
+
+/// An answer that is due.
+pub(crate) struct Ended {
+    pub report: Report,
+    /// The messages it answers ([`Awaited::watch`]).
+    pub read: Vec<String>,
+    /// The turn is over: it also settles whatever else is owed and not on its way.
+    pub last: bool,
 }
 
 impl State {
@@ -158,9 +179,12 @@ impl State {
                 news.push(trail);
             }
         }
+        let at = reports.iter().map(|r| r.at).max().unwrap_or_default();
         let at_rest = |t: &Trail| {
             let within = |id: &String| t.via.contains(id);
-            !t.unread && t.via.iter().any(|v| v == id) && t.waits.iter().all(within) && self.awaiting.iter().all(|a| within(&a.agent_id))
+            // What was handed out since is not answered by these.
+            let answered = self.awaiting.iter().all(|a| within(&a.agent_id) && a.since <= at);
+            !t.unread && t.via.iter().any(|v| v == id) && t.waits.iter().all(within) && answered
         };
         if self.reports.is_empty() && news.iter().any(at_rest) {
             self.awaiting.clear();
@@ -173,8 +197,8 @@ impl State {
     }
 
     /// The trails of an intermediate answer: of the news behind its turn, all that did not pass
-    /// through this agent before.
-    fn trails(&self, id: &str) -> Vec<Trail> {
+    /// through this agent before. `background`: jobs of its own still run.
+    fn trails(&self, id: &str, background: bool) -> Vec<Trail> {
         let own = [Trail::default()];
         let news = self.news.as_deref().unwrap_or(&own);
         news.iter()
@@ -187,29 +211,69 @@ impl State {
                         trail.waits.push(a.agent_id.clone());
                     }
                 }
-                trail.unread |= !self.reports.is_empty();
+                trail.unread |= background || !self.reports.is_empty() || self.outbox.pending();
                 trail
             })
             .collect()
     }
 
-    /// The report of this agent's turn that just ended; `None` when it is not between turns
-    /// (another one started meanwhile) or has nothing new to say ([`State::trails`]).
-    fn turn_report(&self, agent_id: &str, stop: Option<PromptStatus>) -> Option<Report> {
-        let outcome = match self.summary.status {
-            AgentStatus::Error => Outcome::Error,
-            AgentStatus::Idle | AgentStatus::Hibernated if stop == Some(PromptStatus::Aborted) => Outcome::Aborted,
-            AgentStatus::Idle | AgentStatus::Hibernated => Outcome::Finished,
-            _ => return None,
+    /// The message `watch` is on its way to this agent, or read and not answered finally.
+    fn tracks(&self, watch: &str) -> bool {
+        self.outbox.holds(watch) || self.arriving.as_deref() == Some(watch) || self.working.iter().any(|w| w == watch)
+    }
+
+    /// The turn just ended (`stop`: how, since the last answer): what is due for it. `None` when
+    /// the agent is not between turns or has nothing new to say ([`State::trails`]).
+    pub(crate) fn turn_ended(&mut self, agent_id: &str, stop: Option<PromptStatus>) -> Option<Ended> {
+        let outcome = self.outcome(stop)?;
+        self.answered = None;
+        self.resuming = false;
+        self.ended(self.report(agent_id, outcome, self.summary.error.clone(), false), true)
+    }
+
+    /// The agent is about to read the next message in a turn that goes on: the answer it gave
+    /// before, if it had finished one and somebody waits for it. `background`: jobs of its own
+    /// still run.
+    pub(crate) fn answer_ended(&mut self, agent_id: &str, background: bool) -> Option<Ended> {
+        let (status, error) = self.answered.take()?;
+        let aborted = self.turn.as_mut().map(|turn| std::mem::replace(&mut turn.since_answer, PromptStatus::Completed)) == Some(PromptStatus::Aborted);
+        let outcome = match status {
+            PromptStatus::Error => Outcome::Error,
+            PromptStatus::Aborted => Outcome::Aborted,
+            PromptStatus::Completed if aborted => Outcome::Aborted,
+            PromptStatus::Completed => Outcome::Finished,
         };
-        let more = self.summary.role == Some(AgentRole::Coordinator)
-            && outcome == Outcome::Finished
-            && (!self.awaiting.is_empty() || !self.reports.is_empty());
-        let trails = if more { self.trails(agent_id) } else { Vec::new() };
+        let report = if self.working.is_empty() { None } else { self.report(agent_id, outcome, error, background) };
+        self.silent = true;
+        self.ended(report, false)
+    }
+
+    fn ended(&mut self, report: Option<Report>, last: bool) -> Option<Ended> {
+        let report = report?;
+        let read = if report.more { self.working.clone() } else { std::mem::take(&mut self.working) };
+        Some(Ended { report, read, last })
+    }
+
+    /// How the turn ended; `None` when the agent is not between turns.
+    fn outcome(&self, stop: Option<PromptStatus>) -> Option<Outcome> {
+        match self.summary.status {
+            AgentStatus::Error => Some(Outcome::Error),
+            AgentStatus::Idle | AgentStatus::Hibernated if stop == Some(PromptStatus::Aborted) => Some(Outcome::Aborted),
+            AgentStatus::Idle | AgentStatus::Hibernated => Some(Outcome::Finished),
+            _ => None,
+        }
+    }
+
+    /// The report of the answer the agent just gave; `None` when it has nothing new to say
+    /// ([`State::trails`]).
+    fn report(&self, agent_id: &str, outcome: Outcome, error: Option<String>, background: bool) -> Option<Report> {
+        let waits = self.summary.role == Some(AgentRole::Coordinator) && (!self.awaiting.is_empty() || !self.reports.is_empty());
+        let more = outcome == Outcome::Finished && (background || waits);
+        let trails = if more { self.trails(agent_id, background) } else { Vec::new() };
         if more && trails.is_empty() {
             return None;
         }
-        let mut text = self.last_output.clone();
+        let mut text = self.last_output.clone().filter(|_| !self.silent);
         if self.summary.role == Some(AgentRole::Coordinator) && !self.relays.is_empty() {
             // What it passed on to the user, for a Fleet Coordinator to see.
             let open: Vec<Value> = self.relays.iter().map(|r| crate::relay::request_view(r, true)).collect();
@@ -222,7 +286,7 @@ impl State {
             title: self.summary.title.clone(),
             outcome,
             text,
-            error: (outcome == Outcome::Error).then(|| self.summary.error.clone()).flatten(),
+            error: error.filter(|_| outcome == Outcome::Error),
             quiet: false,
             at: now_ms(),
             request_id: None,
@@ -234,10 +298,21 @@ impl State {
     }
 
     /// The report of a turn that ended while nobody noticed (the daemon was down), about work
-    /// handed out or last reported at `since`. `None` for an agent a restart paused: it goes on.
-    pub(crate) fn unseen_report(&self, agent_id: &str, since: i64) -> Option<Report> {
+    /// handed out or last reported at `since` as the message `watch`. `None` for an agent a restart
+    /// paused: it goes on; and for a message it has not read: it gets it now.
+    pub(crate) fn unseen_report(&self, agent_id: &str, watch: Option<&str>, since: i64) -> Option<Report> {
         let ended = self.summary.status == AgentStatus::Error || self.summary.last_activity_at >= since;
-        if self.restart.is_some() || !ended { None } else { self.turn_report(agent_id, None) }
+        if self.restart.is_some() || !ended || watch.is_some_and(|w| self.outbox.holds(w)) {
+            return None;
+        }
+        self.report(agent_id, self.outcome(None)?, self.summary.error.clone(), false)
+    }
+}
+
+impl Report {
+    /// It is an answer, not about a dialog.
+    fn is_answer(&self) -> bool {
+        !matches!(self.outcome, Outcome::Waiting | Outcome::Closed)
     }
 }
 
@@ -260,7 +335,7 @@ pub(crate) fn report_message(reports: &[Report], host: &str, quote: bool) -> Str
         .iter()
         .map(|r| {
             let what = match r.outcome {
-                Outcome::Finished if r.more => "ended a turn; agents still work for it, so its next answer is reported too",
+                Outcome::Finished if r.more => "ended a turn; agents still work for it or its own jobs still run, so its next answer is reported too",
                 Outcome::Finished => "finished its turn",
                 Outcome::Aborted => "stopped: its turn was aborted",
                 Outcome::Error => "ended with an error",
@@ -312,10 +387,10 @@ fn waiting_text(lead: Option<&str>, request: &UiRequest, manager: bool) -> Strin
 }
 
 impl Agents {
-    /// `owner` handed work to `target` (both on this host): it is owed a report when `target`
-    /// ends the turn. Returns `false` when nothing is owed: `target` is unknown, is `owner`, or
-    /// is itself owed a report by `owner` (the message answers its work).
-    pub(crate) fn await_report(&self, owner: &str, target: &str) -> bool {
+    /// `owner` hands work to `target` (both on this host) in the message `watch`: it is owed a
+    /// report when `target` has answered. Returns `false` when nothing is owed: `target` is
+    /// unknown, is `owner`, or is itself owed a report by `owner` (the message answers its work).
+    pub(crate) fn await_report(&self, owner: &str, target: &str, watch: Option<&str>) -> bool {
         if !self.would_await(owner, target) {
             return false;
         }
@@ -323,10 +398,8 @@ impl Agents {
         let quiet = self.on_round(owner);
         {
             let mut st = owner_agent.state.lock();
-            if !st.awaiting.iter().any(|a| a.agent_id == target) {
-                st.awaiting.push(Awaited { agent_id: target.to_owned(), since: now_ms(), quiet, host: None, watch: None, seen: 0 });
-                st.sync_awaiting();
-            }
+            st.awaiting.push(Awaited { agent_id: target.to_owned(), since: now_ms(), quiet, host: None, watch: watch.map(str::to_owned), seen: 0 });
+            st.sync_awaiting();
         }
         self.changed(&owner_agent);
         true
@@ -334,26 +407,60 @@ impl Agents {
 
     /// Whether handing work from `owner` to `target` owes `owner` a report
     /// ([`Agents::await_report`]).
-    pub(crate) fn would_await(&self, owner: &str, target: &str) -> bool {
+    fn would_await(&self, owner: &str, target: &str) -> bool {
         owner != target
             && self.get(owner).is_ok()
             && self.get(target).is_ok_and(|t| !t.state.lock().awaiting.iter().any(|a| a.agent_id == owner))
     }
 
-    /// `owner` got `target`'s answer with `coocoo_wait`: no report of it any more.
-    pub(crate) fn report_collected(&self, owner: &str, target: &str) {
-        let Ok(agent) = self.get(owner) else { return };
-        let changed = {
+    /// The message `watch` to `target` did not go out.
+    pub(crate) fn unawait(&self, target: &str, watch: &str) {
+        for owner in self.owners_of(target) {
+            let gone = {
+                let mut st = owner.state.lock();
+                let before = st.awaiting.len();
+                st.awaiting.retain(|a| a.host.is_some() || a.watch.as_deref() != Some(watch));
+                st.sync_awaiting();
+                st.awaiting.len() != before
+            };
+            if gone {
+                self.changed(&owner);
+            }
+        }
+    }
+
+    /// `owner` is owed a report by `target`.
+    pub(crate) fn awaits(&self, owner: &str, target: &str) -> bool {
+        self.get(owner).is_ok_and(|o| o.state.lock().awaiting.iter().any(|a| a.agent_id == target))
+    }
+
+    /// `target` has answered everything `owner` gave it, and `owner` has not got all of it yet.
+    pub(crate) fn all_answered(&self, owner: &str, target: &str) -> bool {
+        self.get(owner).is_ok_and(|o| {
+            let st = o.state.lock();
+            st.reports.iter().any(|r| r.agent_id == target && r.is_answer()) && !st.awaiting.iter().any(|a| a.agent_id == target)
+        })
+    }
+
+    /// `owner` collects `target`'s answers with `coocoo_wait`: those it has not got yet, oldest
+    /// first. No report of them any more.
+    pub(crate) fn report_collected(&self, owner: &str, target: &str) -> Vec<Report> {
+        let Ok(agent) = self.get(owner) else { return Vec::new() };
+        let (mut answers, changed) = {
             let mut st = agent.state.lock();
-            let before = st.awaiting.len() + st.reports.len();
+            let before = st.awaiting.len();
             st.awaiting.retain(|a| a.agent_id != target);
-            st.reports.retain(|r| r.agent_id != target);
             st.sync_awaiting();
-            st.awaiting.len() + st.reports.len() != before
+            let (answers, others): (Vec<Report>, Vec<Report>) = std::mem::take(&mut st.reports).into_iter().partition(|r| r.agent_id == target);
+            st.reports = others;
+            let changed = st.awaiting.len() != before || !answers.is_empty();
+            (answers, changed)
         };
         if changed {
             self.changed(&agent);
         }
+        answers.retain(Report::is_answer);
+        answers
     }
 
     /// `target` was archived or deleted: nobody waits for it any more.
@@ -374,39 +481,103 @@ impl Agents {
         self.agents.read().values().filter(|a| a.state.lock().awaiting.iter().any(|w| w.agent_id == target)).cloned().collect()
     }
 
-    /// `agent` finished its work (turn end, crash, failed start; `stop`: the turn's worst prompt
-    /// outcome, if it had one): report it to whoever is owed that, and deliver what is due to
-    /// `agent` itself now that it is between turns.
+    /// `agent` finished its work (crash, failed start; `stop`: how its prompts ended, if it had
+    /// any): report it to whoever is owed that, and deliver what is due to `agent` itself now
+    /// that it is between turns.
     pub(crate) fn report_turn_end(&self, agent: &Arc<Agent>, stop: Option<PromptStatus>) {
         if self.draining.load(Ordering::Acquire) {
-            // The turn a restart paused: it goes on afterwards.
+            return;
+        }
+        let ended = agent.state.lock().turn_ended(&agent.id, stop);
+        self.report_turn_over(agent, ended);
+    }
+
+    /// `turn` of `agent` ended if it `finished`: what is due for it, taken from its state `st`
+    /// before another turn can begin.
+    pub(crate) fn turn_over(&self, agent: &Agent, st: &mut State, finished: bool, turn: Option<&Turn>) -> Option<Ended> {
+        if !finished || self.draining.load(Ordering::Acquire) {
+            // The turn a restart paused goes on afterwards.
+            return None;
+        }
+        st.turn_ended(&agent.id, turn.map(|turn| turn.since_answer))
+    }
+
+    /// The second half of [`Agents::report_turn_end`].
+    pub(crate) fn report_turn_over(&self, agent: &Arc<Agent>, ended: Option<Ended>) {
+        if let Some(ended) = ended {
+            self.hand_in(agent, &ended);
+        }
+        if self.draining.load(Ordering::Acquire) {
             return;
         }
         self.relay_turn_ended(agent);
-        let report = agent.state.lock().turn_report(&agent.id, stop);
-        if let Some(report) = report {
-            self.mail_report(&agent.id, &report);
-            for owner in self.owners_of(&agent.id) {
-                {
-                    let mut st = owner.state.lock();
-                    let Some(at) = st.awaiting.iter().position(|a| a.agent_id == agent.id) else { continue };
-                    let quiet = st.awaiting[at].quiet;
-                    if report.more {
-                        st.awaiting[at].seen = now_ms();
-                    } else {
-                        st.awaiting.remove(at);
-                    }
-                    st.sync_awaiting();
-                    st.reports.push(Report { quiet, ..report.clone() });
+        self.deliver_reports(agent);
+    }
+
+    /// Queue an answer of `agent` at whoever it is owed to (blocking unless it is the last one).
+    pub(crate) fn hand_in(&self, agent: &Arc<Agent>, ended: &Ended) {
+        let Ended { report, read, last } = ended;
+        // Messages accepted since the answer are not answered by it. Asked after the owner's
+        // record of a message was found: by then the message is known here.
+        let concerned = |watch: Option<&str>| match watch {
+            Some(watch) => read.iter().any(|r| r == watch) || (*last && !agent.state.lock().tracks(watch)),
+            None => *last,
+        };
+        let mut watches = self.watches_of(&agent.id);
+        watches.retain(|w| concerned(Some(w)));
+        self.mail_report(&agent.id, report, &watches);
+        for owner in self.owners_of(&agent.id) {
+            let mut settled: Vec<Option<String>> =
+                owner.state.lock().awaiting.iter().filter(|a| a.agent_id == agent.id && a.host.is_none()).map(|a| a.watch.clone()).collect();
+            settled.retain(|w| concerned(w.as_deref()));
+            let open = {
+                let mut st = owner.state.lock();
+                let (mut owed, mut quiet) = (false, true);
+                for a in st.awaiting.iter_mut().filter(|a| a.agent_id == agent.id && settled.contains(&a.watch)) {
+                    (owed, quiet) = (true, quiet && a.quiet);
+                    a.seen = now_ms();
+                }
+                if !owed {
+                    // Collected meanwhile.
+                    continue;
                 }
                 if !report.more {
-                    self.improver_handed_back(&owner.id, &agent.id);
+                    st.awaiting.retain(|a| a.agent_id != agent.id || !settled.contains(&a.watch));
                 }
-                self.changed(&owner);
-                self.deliver_reports(&owner);
+                st.sync_awaiting();
+                st.reports.push(Report { quiet, ..report.clone() });
+                st.awaiting.iter().any(|a| a.agent_id == agent.id)
+            };
+            if !last {
+                // After a crash nothing else would tell: the agent is in another turn by now.
+                crate::write_meta(&owner);
             }
+            if !open {
+                self.improver_handed_back(&owner.id, &agent.id);
+            }
+            self.changed(&owner);
+            self.deliver_reports(&owner);
         }
-        self.deliver_reports(agent);
+    }
+
+    /// Nothing will come of the message `watch` to `agent`: tell whoever sent it `why` (blocking).
+    pub(crate) fn report_undone(&self, agent: &Arc<Agent>, watch: Option<String>, why: String) {
+        let Some(watch) = watch else { return };
+        let report = Report {
+            agent_id: agent.id.clone(),
+            title: agent.summary().title,
+            outcome: Outcome::Error,
+            text: None,
+            error: Some(why),
+            quiet: false,
+            at: now_ms(),
+            request_id: None,
+            host: None,
+            more: false,
+            trails: Vec::new(),
+            foreign: false,
+        };
+        self.hand_in(agent, &Ended { report, read: vec![watch], last: false });
     }
 
     /// `agent` opened `request` for the user: tell its owners, with what it asks.
@@ -415,8 +586,8 @@ impl Agents {
             return;
         }
         let owners = self.owners_of(&agent.id);
-        let remote = self.watched_remotely(&agent.id);
-        if owners.is_empty() && !remote {
+        let watches = self.watches_of(&agent.id);
+        if owners.is_empty() && watches.is_empty() {
             return;
         }
         let lead = crate::relay::lead_text(agent);
@@ -434,9 +605,9 @@ impl Agents {
             trails: Vec::new(),
             foreign: false,
         };
-        if remote {
+        if !watches.is_empty() {
             let foreign = !self.fleet_may_act(&agent.summary());
-            self.mail_report(&agent.id, &Report { text: Some(waiting_text(lead.as_deref(), request, !foreign)), foreign, ..report.clone() });
+            self.mail_report(&agent.id, &Report { text: Some(waiting_text(lead.as_deref(), request, !foreign)), foreign, ..report.clone() }, &watches);
         }
         let asking = agent.summary();
         for owner in owners {
@@ -492,10 +663,12 @@ impl Agents {
             .collect();
         if !reports.is_empty() {
             let mut st = owner.state.lock();
-            // A turn that started meanwhile has news of its own.
-            if !st.busy() {
-                st.take_news(&owner.id, &mut reports);
+            if st.busy() {
+                // A turn started meanwhile: they go out when it ends.
+                st.reports.splice(0..0, reports);
+                return None;
             }
+            st.take_news(&owner.id, &mut reports);
         }
         self.changed(owner);
         if reports.is_empty() {
@@ -547,29 +720,35 @@ impl Agents {
         let mut due = Vec::new();
         for owner in &all {
             let awaiting = owner.state.lock().awaiting.clone();
-            let mut settled: Vec<(String, Option<Report>)> = Vec::new();
+            let mut settled: Vec<(&Awaited, Option<Report>)> = Vec::new();
             // Those of agents on linked hosts are settled there.
             for entry in awaiting.iter().filter(|a| a.host.is_none()) {
                 let Ok(target) = self.get(&entry.agent_id) else {
-                    settled.push((entry.agent_id.clone(), None));
+                    settled.push((entry, None));
                     continue;
                 };
                 let st = target.state.lock();
                 if st.life == Life::Stopped {
-                    settled.push((entry.agent_id.clone(), None));
-                } else if let Some(report) = st.unseen_report(&target.id, entry.since.max(entry.seen + 1)) {
-                    settled.push((entry.agent_id.clone(), Some(Report { quiet: entry.quiet, ..report })));
+                    settled.push((entry, None));
+                } else if let Some(report) = st.unseen_report(&target.id, entry.watch.as_deref(), entry.since.max(entry.seen + 1)) {
+                    settled.push((entry, Some(Report { quiet: entry.quiet, ..report })));
                 }
             }
             let has_reports = {
                 let mut st = owner.state.lock();
-                for (id, report) in &settled {
+                let mut told: Vec<&str> = Vec::new();
+                for (entry, report) in &settled {
+                    let same = |a: &Awaited| a.agent_id == entry.agent_id && a.watch == entry.watch;
                     if report.as_ref().is_some_and(|r| r.more) {
-                        st.awaiting.iter_mut().filter(|a| a.agent_id == *id).for_each(|a| a.seen = now_ms());
+                        st.awaiting.iter_mut().filter(|a| same(a)).for_each(|a| a.seen = now_ms());
                     } else {
-                        st.awaiting.retain(|a| a.agent_id != *id);
+                        st.awaiting.retain(|a| !same(a));
                     }
-                    st.reports.extend(report.clone());
+                    // One answer for all its messages.
+                    if !told.contains(&entry.agent_id.as_str()) {
+                        st.reports.extend(report.clone());
+                        told.push(&entry.agent_id);
+                    }
                 }
                 st.sync_awaiting();
                 !st.reports.is_empty()
@@ -620,7 +799,7 @@ mod tests {
     fn finish(agent: &Agent, answer: &str) {
         let mut st = agent.state.lock();
         st.outstanding = 0;
-        st.last_output = Some(answer.to_owned());
+        (st.last_output, st.silent) = (Some(answer.to_owned()), false);
         st.summary.last_activity_at = now_ms();
         st.sync();
     }
@@ -636,8 +815,8 @@ mod tests {
         let c = add(&agents, "c", Life::Live, busy);
         let w = add(&agents, "w", Life::Live, busy);
         let v = add(&agents, "v", Life::Live, busy);
-        assert!(agents.await_report("c", "w"));
-        assert!(agents.await_report("c", "v"));
+        assert!(agents.await_report("c", "w", None));
+        assert!(agents.await_report("c", "v", None));
         finish(&w, "Implemented and committed.");
         agents.report_turn_end(&w, Some(PromptStatus::Completed));
         // The coordinator is in a turn: the report waits for its end.
@@ -689,7 +868,7 @@ mod tests {
         }
         assert!(c.summary().awaiting.is_empty());
         for target in ["w", "v", "u"] {
-            agents.await_report("c", target);
+            agents.await_report("c", target, None);
         }
         assert_eq!(c.summary().awaiting, ["w", "v", "u"], "in hand-out order");
         assert_eq!(awaiting_event(&mut events, "c").await, ["w", "v", "u"]);
@@ -714,7 +893,7 @@ mod tests {
         let agents = fleet(&root);
         let c = add(&agents, "c", Life::Live, busy);
         let w = add(&agents, "w", Life::Live, busy);
-        assert!(agents.await_report("c", "w"));
+        assert!(agents.await_report("c", "w", None));
         {
             let mut st = w.state.lock();
             st.take_process(Life::Crashed);
@@ -736,19 +915,121 @@ mod tests {
         let c = add(&agents, "c", Life::Live, busy);
         let w = add(&agents, "w", Life::Live, busy);
         // The agent finished while the coordinator worked on, then it waited for it anyway.
-        agents.await_report("c", "w");
+        agents.await_report("c", "w", None);
         finish(&w, "done");
         agents.report_turn_end(&w, Some(PromptStatus::Completed));
         agents.report_collected("c", "w");
         assert!(c.state.lock().reports.is_empty());
         // It waited before the agent finished.
         w.state.lock().outstanding = 1;
-        agents.await_report("c", "w");
+        agents.await_report("c", "w", None);
         agents.report_collected("c", "w");
         finish(&w, "done again");
         agents.report_turn_end(&w, Some(PromptStatus::Completed));
         c.state.lock().outstanding = 0;
         assert!(agents.due_reports(&c).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The agent `w` reads the message `watch` (after `answer`, if it had finished one).
+    fn reads(agents: &Agents, w: &Arc<Agent>, watch: &str, answer: Option<&str>, background: bool) {
+        let ended = {
+            let mut st = w.state.lock();
+            if let Some(answer) = answer {
+                (st.last_output, st.silent) = (Some(answer.to_owned()), false);
+                st.answered = Some((PromptStatus::Completed, None));
+            }
+            let ended = st.answer_ended("w", background);
+            st.working.push(watch.to_owned());
+            ended
+        };
+        if let Some(ended) = ended {
+            agents.hand_in(w, &ended);
+        }
+    }
+
+    fn texts(owner: &Agent) -> Vec<String> {
+        owner.state.lock().reports.iter().map(|r| r.text.clone().unwrap_or_default()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_answer_goes_to_the_messages_read_before_it() {
+        let root = temp();
+        let agents = fleet(&root);
+        let (c, d) = (add(&agents, "c", Life::Live, busy), add(&agents, "d", Life::Live, busy));
+        let w = add(&agents, "w", Life::Live, busy);
+        for (owner, watch) in [("c", "1"), ("d", "2"), ("c", "3"), ("c", "4")] {
+            assert!(agents.await_report(owner, "w", Some(watch)));
+        }
+        assert_eq!(c.summary().awaiting, ["w"], "named once");
+        reads(&agents, &w, "1", None, false);
+        // Read in the middle of the work: one answer for both.
+        reads(&agents, &w, "2", None, false);
+        assert!(texts(&c).is_empty() && texts(&d).is_empty());
+        reads(&agents, &w, "3", Some("one and two"), false);
+        assert_eq!((texts(&c), texts(&d)), (vec!["one and two".to_owned()], vec!["one and two".to_owned()]));
+        assert!(d.state.lock().awaiting.is_empty() && !agents.all_answered("c", "w"));
+        // `4` arrives between the end of the turn and its report.
+        w.state.lock().arriving = Some("4".into());
+        finish(&w, "three");
+        agents.report_turn_end(&w, Some(PromptStatus::Completed));
+        assert_eq!((texts(&c).len(), texts(&d).len()), (2, 1));
+        assert_eq!(c.summary().awaiting, ["w"], "still owed the last one");
+        reads(&agents, &w, "4", None, false);
+        w.state.lock().arriving = None;
+        // A turn that ends without a word does not repeat the last answer.
+        w.state.lock().silent = true;
+        agents.report_turn_end(&w, Some(PromptStatus::Completed));
+        assert!(agents.all_answered("c", "w"));
+        let collected: Vec<Option<String>> = agents.report_collected("c", "w").into_iter().map(|r| r.text).collect();
+        assert_eq!(collected, [Some("one and two".into()), Some("three".into()), None]);
+        assert!(texts(&c).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// What was not read is not settled by a restart, but by its own answer.
+    #[tokio::test]
+    async fn a_restart_leaves_waiting_messages_owed() {
+        let root = temp();
+        let agents = fleet(&root);
+        let c = add(&agents, "c", Life::Hibernated, |_| {});
+        let w = add(&agents, "w", Life::Crashed, |st| st.working = vec!["1".into(), "2".into()]);
+        let waiting = crate::state::PendingPrompt { watch: Some("3".into()), ..crate::state::PendingPrompt::new("m".into(), None, crate::state::Delivery::FollowUp) };
+        w.state.lock().outbox.push(waiting, false);
+        for watch in ["1", "2", "3"] {
+            agents.await_report("c", "w", Some(watch));
+        }
+        agents.settle_reports();
+        let st = c.state.lock();
+        assert_eq!((st.reports.len(), st.awaiting.len()), (1, 1), "one error for the two it had read");
+        assert_eq!(st.awaiting[0].watch.as_deref(), Some("3"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// News coming back to a coordinator does not end the wait for an agent whose jobs still run,
+    /// nor for what was handed out since.
+    #[tokio::test]
+    async fn a_circle_is_not_at_rest_while_an_answer_is_to_come() {
+        let root = temp();
+        let agents = fleet(&root);
+        for (background, handed_out_since, rest) in [(false, false, true), (true, false, false), (false, true, false)] {
+            let c = add(&agents, "c", Life::Live, |st| st.summary.role = Some(AgentRole::Coordinator));
+            let mut w = State::new(crate::state::tests::summary(AgentStatus::Idle), Life::Live);
+            w.summary.role = Some(AgentRole::Coordinator);
+            w.news = Some(vec![Trail { via: vec!["c".into()], waits: vec!["w".into()], unread: false }]);
+            let owed = |id: &str, since| Awaited { agent_id: id.into(), since, quiet: false, host: None, watch: None, seen: 0 };
+            w.awaiting.push(owed("c", 1));
+            let mut report = w.report("w", Outcome::Finished, None, background).unwrap();
+            report.at = 10;
+            let mut st = c.state.lock();
+            st.awaiting.push(owed("w", 1));
+            if handed_out_since {
+                st.awaiting.push(owed("w", 11));
+            }
+            st.take_news("c", &mut [report]);
+            assert_eq!(st.awaiting.is_empty(), rest, "background: {background}, since: {handed_out_since}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -758,10 +1039,10 @@ mod tests {
         let agents = fleet(&root);
         let c = add(&agents, "c", Life::Live, busy);
         let w = add(&agents, "w", Life::Live, busy);
-        assert!(agents.await_report("c", "w"));
+        assert!(agents.await_report("c", "w", None));
         // w answers the coordinator with coocoo_send: that is the answer, nothing is owed back.
-        assert!(!agents.await_report("w", "c"));
-        assert!(!agents.await_report("c", "c"));
+        assert!(!agents.await_report("w", "c", None));
+        assert!(!agents.await_report("c", "c", None));
         finish(&w, "done");
         agents.report_turn_end(&w, Some(PromptStatus::Completed));
         c.state.lock().outstanding = 0;
@@ -780,7 +1061,7 @@ mod tests {
         let agents = fleet(&root);
         let c = add(&agents, "c", Life::Live, busy);
         let w = add(&agents, "w", Life::Live, busy);
-        agents.await_report("c", "w");
+        agents.await_report("c", "w", None);
         let request = UiRequest {
             id: "r".into(),
             agent_id: "w".into(),
@@ -815,7 +1096,7 @@ mod tests {
         let agents = fleet(&root);
         let c = add(&agents, "c", Life::Live, busy);
         let w = add(&agents, "w", Life::Live, busy);
-        agents.await_report("c", "w");
+        agents.await_report("c", "w", None);
         agents.draining.store(true, Ordering::Release);
         finish(&w, "Paused at step 2.");
         agents.report_turn_end(&w, Some(PromptStatus::Completed));
@@ -835,7 +1116,7 @@ mod tests {
             let cut = add(&agents, "cut", Life::Live, busy);
             let done = add(&agents, "done", Life::Live, busy);
             for target in ["paused", "unseen", "cut", "done"] {
-                agents.await_report("c", target);
+                agents.await_report("c", target, None);
             }
             // `done` was reported, the daemon stopped before the coordinator's turn ended.
             finish(&done, "Done before the restart.");

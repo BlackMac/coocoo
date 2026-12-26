@@ -115,7 +115,7 @@ async fn an_intermediate_report_is_not_repeated_after_a_restart() {
         x.state.lock().outstanding = 1;
         w.state.lock().outstanding = 1;
         w.state.lock().sync();
-        assert!(agents.await_report("x", "c") && agents.await_report("c", "w"));
+        assert!(agents.await_report("x", "c", None) && agents.await_report("c", "w", None));
         c.state.lock().last_output = Some("Handed to w.".into());
         c.state.lock().touch();
         agents.report_turn_end(&c, None);

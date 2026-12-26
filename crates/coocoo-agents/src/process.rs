@@ -766,7 +766,7 @@ impl Agents {
             Some(detail) => format!("omp exited unexpectedly: {detail}"),
             None => "omp exited unexpectedly".to_owned(),
         };
-        let (proc, requests, waiting) = {
+        let (proc, requests, waiting, cut) = {
             let mut st = agent.state.lock();
             if st.generation != generation || st.deleted {
                 return;
@@ -776,7 +776,10 @@ impl Agents {
             st.summary.unread = true;
             st.summary.last_activity_at = now_ms();
             st.sync();
-            (taken.0, taken.1, st.outbox.due())
+            let waiting = st.outbox.due();
+            // The next process gets only what this one had not read.
+            let cut = if waiting && !self.draining.load(Ordering::Acquire) { st.turn_ended(&agent.id, None) } else { None };
+            (taken.0, taken.1, waiting, cut)
         };
         tracing::warn!(agent = %agent.id, %message, "agent process crashed");
         // Reaps the process group; this is a plain thread, so blocking is fine.
@@ -787,7 +790,10 @@ impl Agents {
         self.push_item_blocking(agent, ItemKind::Error, format!("{message}. {next}"));
         self.changed(agent);
         if waiting {
-            // The end of that turn is reported, unless nothing is left to send.
+            if let Some(cut) = cut {
+                self.hand_in(agent, &crate::report::Ended { last: false, ..cut });
+            }
+            // The rest is reported there if nothing is left to send.
             self.wake_waiting(agent, true);
             return;
         }
@@ -1087,11 +1093,29 @@ impl Sink for LiveSink<'_> {
                 }
             }
             Effect::Read(text) => {
-                let mut ours = false;
+                // Read after an answer, in a turn that goes on: that answer belongs to the
+                // messages before this one, and nothing else reports it.
+                let mut client = None;
                 self.update(|st| {
-                    ours = st.outbox.seen(&text);
-                    ours
+                    client = st.proc.as_ref().filter(|_| st.answered.is_some() && !st.working.is_empty()).map(|p| p.client.clone());
+                    false
                 });
+                let background = client.is_some_and(|c| c.call(&GetStateCommand {}).is_ok_and(|s| s.has_pending_async_work));
+                let (mut ours, mut ended) = (false, None);
+                self.update(|st| {
+                    ended = st.answer_ended(&agent.id, background);
+                    if let Some(seen) = st.outbox.seen(&text) {
+                        ours = seen.sure;
+                        st.working.extend(seen.watch);
+                        if !seen.goes_on {
+                            st.news = None;
+                        }
+                    }
+                    true
+                });
+                if let Some(ended) = ended {
+                    agents.hand_in(agent, &ended);
+                }
                 if ours {
                     outbox::save(agent);
                     // It may have opened its turn inside a run that was going on.
@@ -1102,18 +1126,18 @@ impl Sink for LiveSink<'_> {
                 // Dropped by omp and sent again: that is no outcome of the turn.
                 let again = self.update(|_| true) && agents.prompt_over(agent, request.as_deref(), Some(status), settled, error.as_deref());
                 let status = if again { PromptStatus::Completed } else { status };
-                let (mut started, mut finished, mut ended) = (false, false, None);
+                let (mut started, mut finished, mut ended, mut due) = (false, false, None, None);
                 if self.update(|st| {
                     // A prompt that failed before the agent started opens (and ends) its turn here.
                     started = st.turn.is_none();
                     finished = st.on_prompt_result(status, settled, error);
                     ended = if finished { st.turn.take() } else { None };
+                    due = agents.turn_over(agent, st, finished, ended.as_ref());
                     true
                 }) {
                     if started {
                         agents.record_agent(agent, "turn.start", |event| event);
                     }
-                    let stop = ended.as_ref().map(|turn| turn.stop);
                     if let Some(turn) = ended {
                         self.turn_ended(turn);
                     }
@@ -1121,7 +1145,7 @@ impl Sink for LiveSink<'_> {
                         agents.schedule_refresh(agent, true);
                         agents.run_ended(agent);
                         agents.round_ended(agent);
-                        agents.report_turn_end(agent, stop);
+                        agents.report_turn_over(agent, due);
                         agents.restart_for_secrets_when_idle(agent);
                     }
                     agents.changed(agent);
@@ -1131,13 +1155,13 @@ impl Sink for LiveSink<'_> {
                 if self.update(|_| true) {
                     agents.prompt_over(agent, None, None, true, None);
                 }
-                let (mut finished, mut ended) = (false, None);
+                let (mut finished, mut ended, mut due) = (false, None, None);
                 if self.update(|st| {
                     finished = st.on_settled();
                     ended = if finished { st.turn.take() } else { None };
+                    due = agents.turn_over(agent, st, finished, ended.as_ref());
                     true
                 }) {
-                    let stop = ended.as_ref().map(|turn| turn.stop);
                     if let Some(turn) = ended {
                         self.turn_ended(turn);
                     }
@@ -1145,7 +1169,7 @@ impl Sink for LiveSink<'_> {
                         agents.schedule_refresh(agent, true);
                         agents.run_ended(agent);
                         agents.round_ended(agent);
-                        agents.report_turn_end(agent, stop);
+                        agents.report_turn_over(agent, due);
                         agents.restart_for_secrets_when_idle(agent);
                     }
                     agents.changed(agent);
@@ -1224,10 +1248,17 @@ impl Sink for LiveSink<'_> {
                 if self.update(|st| {
                     st.summary.preview = Some(preview(&text, 240));
                     st.last_output = Some(text);
+                    st.silent = false;
                     true
                 }) {
                     agents.changed(agent);
                 }
+            }
+            Effect::Answer(answer) => {
+                self.update(|st| {
+                    st.answered = answer;
+                    false
+                });
             }
             Effect::Refresh => agents.schedule_refresh(agent, false),
             Effect::TodosCleared => {
@@ -1270,7 +1301,10 @@ impl Sink for LiveSink<'_> {
                 });
             }
             Effect::RetryStart { attempt } => {
-                if self.update(|_| true) {
+                if self.update(|st| {
+                    st.answered = None;
+                    true
+                }) {
                     agents.record_agent(agent, "retry.start", |event| event.meta("attempt", attempt));
                 }
             }

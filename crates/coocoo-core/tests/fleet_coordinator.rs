@@ -16,13 +16,15 @@ use tokio_tungstenite::tungstenite::Message;
 
 mod circles;
 mod improver;
+mod reports;
 
 const STEP: Duration = Duration::from_secs(20);
 
 /// An omp whose “model” does what a line `RUN [steps]` of the prompt says, in order:
 /// `{"tool", "args"}` calls a host tool, `{"ask": {select payload}}` opens a dialog, `{"sleep"}`
-/// waits. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
-/// or `ok`. Told that a restart cut it off, it does the steps again. What it was started with and
+/// waits, `{"die"}` ends the process. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
+/// or `ok`. Told that a restart cut it off, it does the steps again. While a file `.background` is
+/// in its directory it has jobs running. What it was started with and
 /// its tools and prompts it appends to a file `.record` in its directory, if there is one. Its models think at
 /// low or high only; `medium` becomes `low`.
 const SCRIPTED_OMP: &str = r#"#!/usr/bin/env python3
@@ -74,6 +76,14 @@ def handle(msg):
         level = real(msg["level"])
     if kind == "get_state" and level:
         data = {"sessionId": "s", "thinkingLevel": level, "thinkingLevels": ["off", "auto", "low", "high"]}
+    if kind == "get_state" and os.path.exists(".background"):
+        data = {"sessionId": "s", "hasPendingAsyncWork": True}
+    if kind == "remove_queued_message":
+        found = [m for m in queue if m["message"] == msg["message"]]
+        for m in found:
+            queue.remove(m)
+            send({"type": "prompt_result", "id": m["id"], "agentInvoked": True, "status": "aborted", "sessionSettled": False})
+        data = {"removed": bool(found)}
     if kind == "prompt":
         record({"prompt": msg["message"]})
         data = {"agentInvoked": True}
@@ -100,10 +110,13 @@ def step(s):
                 msg = read(max(end - time.time(), 0.001))
             except lines_queue.Empty:
                 break
-            if msg["type"] == "abort":
+            if msg["type"] in ("abort", "prompt", "get_state", "remove_queued_message"):
                 handle(msg)
-            later.append(msg)
+            else:
+                later.append(msg)
         return None
+    if "die" in s:
+        os._exit(3)
     if "ask" in s:
         send(dict({"type": "extension_ui_request", "id": rid, "method": "select"}, **s["ask"]))
         dialog = rid
@@ -1773,13 +1786,15 @@ async fn a_report_from_another_host_arrives_once() {
     f.ui = Client::connect(&f.a).await;
     assert_eq!(f.ui.reports(&x, 3).await.len(), 3);
 
-    // The other host restarts, its agent paused and resumed: one report, of the resumed turn.
+    // The other host restarts when its agent has answered and reads that it is to pause: one report.
     let addr = f.b.local_addr().to_string();
     f.ui.result(None, &x, send(&f.c, json!([{ "sleep": 1.0 }]))).await;
     f.b.drain().await;
     f.b.shutdown().await;
     f.b = f.home_b.start(&addr).await;
     assert_eq!(f.ui.reports(&x, 4).await.len(), 4);
+    f.ui.online(&b).await;
+    f.ui.until(Some(&b), "agents.get", json!({ "id": f.c }), |a| a["summary"]["status"] == "idle").await;
 
     // A coordinator that hands the work on is not finished yet.
     let spawn = json!([{ "tool": "coocoo_spawn", "args": { "prompt": "RUN [{\"sleep\": 0.8}]", "title": "worker" } }]);

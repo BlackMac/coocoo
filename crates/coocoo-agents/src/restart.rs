@@ -91,7 +91,7 @@ impl Agents {
         };
         self.changed(agent);
         self.record_own_prompt(&agent.id, PAUSE);
-        let prompt = PendingPrompt { message: PAUSE.to_owned(), images: None, delivery: Delivery::Steer };
+        let prompt = PendingPrompt::new(PAUSE.to_owned(), None, Delivery::Steer);
         self.send_prompt(agent, client, prompt, None).await
     }
 

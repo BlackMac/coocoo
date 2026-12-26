@@ -129,7 +129,7 @@ impl Agents {
         let agent = agent.clone();
         self.handle().spawn(async move {
             me.record_own_prompt(&agent.id, &message);
-            let prompt = PendingPrompt { message, images: None, delivery: Delivery::Aside };
+            let prompt = PendingPrompt::new(message, None, Delivery::Aside);
             if let Err(err) = me.send_prompt(&agent, client, prompt, None).await {
                 tracing::warn!(agent = %agent.id, %err, "cannot pass a notice on to the agent");
                 agent.state.lock().mentions.splice(0..0, mentions);

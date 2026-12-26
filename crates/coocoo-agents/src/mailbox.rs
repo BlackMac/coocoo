@@ -7,6 +7,7 @@
 //!   with a `report` id. The target's host notes it as a [`Watch`] of the calling agent (who that
 //!   is comes from the request's origin, not from its parameters) and the owner's host as an
 //!   [`Awaited`] with that id.
+//!   Every message has a watch of its own; one report may settle several.
 //! - **Mail**: what ends a watch (or a passed-on request) becomes a [`Mail`] with a growing `seq`
 //!   in [`Mailbox`] (`<data_dir>/fleet-mail.json`), announced with the event `fleet.mail`. The
 //!   owner's host fetches it with `fleet.mail`, writes it into the owner's `meta.json` and only
@@ -171,29 +172,30 @@ impl Agents {
         result
     }
 
-    /// The request being handled asks for a report (`report`: its watch id) of `target`'s turn:
-    /// note it for the agent of the linked host that sent it. `false` when nothing is owed: the
-    /// request comes from no such agent, or `target` works for it and this message answers it.
+    /// The request being handled asks for a report (`report`: its watch id) of `target`'s answer:
+    /// note it for the agent that sent it, of this host or a linked one. `false` when nothing is
+    /// owed: the request comes from no agent, or `target` works for it and this message answers it.
     pub(crate) fn watch(&self, watch: Option<&str>, target: &Agent) -> bool {
         let Some(id) = watch.filter(|w| !w.is_empty()) else { return false };
-        let Some(host) = current_peer().filter(|h| !h.is_empty()) else { return false };
         let Some(owner) = current_origin().filter(|o| o.actor == Actor::Agent).and_then(|o| o.agent_id) else { return false };
+        let Some(host) = current_peer() else { return self.await_report(&owner, &target.id, Some(id)) };
+        if host.is_empty() {
+            return false;
+        }
         if target.state.lock().awaiting.iter().any(|a| a.agent_id == owner && a.host.as_deref() == Some(host.as_str())) {
             return false;
         }
         let watch = Watch { id: id.to_owned(), host, owner, agent_id: target.id.clone(), since: now_ms(), told: 0 };
         self.mailbox(|m| {
-            // Messaged again before it answered: one report for both, under the newer id. The
-            // owner's host drops the older one at its next fetch.
-            m.watches.retain(|w| !(w.host == watch.host && w.owner == watch.owner && w.agent_id == watch.agent_id));
             m.watches.push(watch);
             (true, true, Vec::new())
         })
     }
 
-    /// The prompt a watch was noted for did not go out.
-    pub(crate) fn unwatch(&self, watch: Option<&str>) {
+    /// The prompt to `target` a watch was noted for did not go out.
+    pub(crate) fn unwatch(&self, watch: Option<&str>, target: &Agent) {
         let Some(id) = watch else { return };
+        self.unawait(&target.id, id);
         self.mailbox(|m| {
             let before = m.watches.len();
             m.watches.retain(|w| w.id != id);
@@ -201,14 +203,25 @@ impl Agents {
         });
     }
 
-    /// `report` ends (or, with `more`, goes on) what `agent_id` owes agents of linked hosts.
-    pub(crate) fn mail_report(&self, agent_id: &str, report: &Report) {
+    /// Ids of the watches of `agent_id`.
+    pub(crate) fn watches_of(&self, agent_id: &str) -> Vec<String> {
+        self.mail.lock().watches.iter().filter(|w| w.agent_id == agent_id).map(|w| w.id.clone()).collect()
+    }
+
+    /// `report` ends (or, with `more`, goes on) what `agent_id` owes agents of linked hosts under
+    /// `watches`. An owner gets it once, under the newest of its watches; its host drops the
+    /// others at its next fetch.
+    pub(crate) fn mail_report(&self, agent_id: &str, report: &Report, watches: &[String]) {
+        if watches.is_empty() {
+            return;
+        }
         self.mailbox(|m| {
-            let mut due = Vec::new();
+            let mut due: Vec<(String, String, String)> = Vec::new();
             m.watches.retain_mut(|w| {
-                if w.agent_id != agent_id {
+                if w.agent_id != agent_id || !watches.contains(&w.id) {
                     return true;
                 }
+                due.retain(|(host, owner, _)| (host, owner) != (&w.host, &w.owner));
                 due.push((w.host.clone(), w.owner.clone(), w.id.clone()));
                 w.told = now_ms();
                 report.more || report.outcome == Outcome::Waiting
@@ -218,10 +231,6 @@ impl Agents {
                 due.into_iter().map(|(host, owner, watch)| m.post(&host, &owner, Body::Report { watch, report: report.clone() })).collect();
             ((), changed, hosts)
         });
-    }
-
-    pub(crate) fn watched_remotely(&self, agent_id: &str) -> bool {
-        self.mail.lock().watches.iter().any(|w| w.agent_id == agent_id)
     }
 
     /// `agent_id` was archived or deleted: it owes nothing any more.
@@ -237,6 +246,7 @@ impl Agents {
     /// The watches of agents that ended unseen, after a start ([`Agents::settle_reports`]).
     pub(crate) fn settle_watches(&self) {
         let watches = self.mail.lock().watches.clone();
+        let mut unseen: Vec<(Report, Vec<String>)> = Vec::new();
         for w in watches {
             let Ok(target) = self.get(&w.agent_id) else {
                 self.mail_target_gone(&w.agent_id);
@@ -246,10 +256,15 @@ impl Agents {
                 self.mail_target_gone(&w.agent_id);
                 continue;
             }
-            let report = target.state.lock().unseen_report(&target.id, w.since.max(w.told + 1));
-            if let Some(report) = report {
-                self.mail_report(&w.agent_id, &report);
+            let report = target.state.lock().unseen_report(&target.id, Some(&w.id), w.since.max(w.told + 1));
+            match (report, unseen.iter_mut().find(|(r, _)| r.agent_id == w.agent_id)) {
+                (Some(_), Some((_, ids))) => ids.push(w.id),
+                (Some(report), None) => unseen.push((report, vec![w.id])),
+                (None, _) => {}
             }
+        }
+        for (report, ids) in unseen {
+            self.mail_report(&report.agent_id, &report, &ids);
         }
     }
 
@@ -357,7 +372,6 @@ impl Agents {
         let quiet = self.on_round(owner);
         {
             let mut st = agent.state.lock();
-            st.awaiting.retain(|a| !(a.agent_id == target && a.host.as_deref() == Some(host)));
             st.awaiting.push(Awaited {
                 agent_id: target.to_owned(),
                 since: now_ms(),
@@ -510,13 +524,15 @@ impl Agents {
                     };
                     report.quiet = st.awaiting[at].quiet;
                     report.host = Some(host.to_owned());
+                    // By this host's clock, as what is owed here.
+                    report.at = now_ms();
                     if report.more || report.outcome == Outcome::Waiting {
                         st.awaiting[at].seen = mail.seq;
                     } else {
                         st.awaiting.remove(at);
                     }
                     st.sync_awaiting();
-                    ended = !st.awaiting.iter().any(|a| a.watch.as_deref() == Some(watch.as_str()));
+                    ended = !st.awaiting.iter().any(|a| a.agent_id == from);
                     st.reports.push(report);
                 }
                 if ended {

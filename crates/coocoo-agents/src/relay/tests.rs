@@ -170,7 +170,7 @@ async fn the_report_and_the_tools_carry_what_is_asked() {
     let agents = fleet(&root);
     let c = agents.get("c").unwrap();
     let w = add(&agents, "w", "p", Life::Live, |st| st.outstanding = 1);
-    assert!(agents.await_report("c", "w"));
+    assert!(agents.await_report("c", "w", None));
     assistant(&w, "Both work; Postgres scales better, SQLite is simpler.");
     let request = ask(&w, "q1");
     agents.request_opened(&w, &request);

@@ -68,6 +68,16 @@ pub(crate) struct PendingPrompt {
     pub message: String,
     pub images: Option<Vec<ImageContent>>,
     pub delivery: Delivery,
+    /// Whoever sent it is owed a report under this id ([`crate::report::Awaited::watch`]).
+    pub watch: Option<String>,
+    /// It brings reports or the end of a restart, no news of its own ([`State::news`]).
+    pub goes_on: bool,
+}
+
+impl PendingPrompt {
+    pub fn new(message: String, images: Option<Vec<ImageContent>>, delivery: Delivery) -> Self {
+        Self { message, images, delivery, watch: None, goes_on: false }
+    }
 }
 
 /// The turn being worked on, for the usage log: from the first `agent_start` (or a prompt that
@@ -77,11 +87,13 @@ pub(crate) struct Turn {
     pub tools: u32,
     /// The worst outcome of its prompts (error over aborted over completed).
     pub stop: PromptStatus,
+    /// The same since its latest answer that was reported ([`State::answer_ended`]).
+    pub since_answer: PromptStatus,
 }
 
 impl Turn {
     fn new() -> Self {
-        Self { started_at: now_ms(), tools: 0, stop: PromptStatus::Completed }
+        Self { started_at: now_ms(), tools: 0, stop: PromptStatus::Completed, since_answer: PromptStatus::Completed }
     }
 
     fn note(&mut self, status: PromptStatus) {
@@ -90,8 +102,10 @@ impl Turn {
             PromptStatus::Aborted => 1,
             PromptStatus::Error => 2,
         };
-        if rank(status) > rank(self.stop) {
-            self.stop = status;
+        for worst in [&mut self.stop, &mut self.since_answer] {
+            if rank(status) > rank(*worst) {
+                *worst = status;
+            }
         }
     }
 }
@@ -181,6 +195,9 @@ pub(crate) struct Meta {
     /// [`State::news`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub news: Option<Vec<Trail>>,
+    /// [`State::working`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub working: Vec<String>,
     /// Other agents' requests this one passed on to the user ([`crate::relay`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<UiRequest>,
@@ -290,6 +307,17 @@ pub(crate) struct State {
     /// What its current (or last) turn works on when only intermediate reports started it, else
     /// `None`: news of its own ([`crate::report`]).
     pub news: Option<Vec<Trail>>,
+    /// The messages with a report owed that it has read and not answered finally
+    /// ([`crate::report::Awaited::watch`]): its next answer is about them.
+    pub working: Vec<String>,
+    /// The same id of a message that is being accepted, until it is in the outbox.
+    pub arriving: Option<String>,
+    /// Its latest message ended an answer (how, and the error); it has read and done nothing since.
+    pub answered: Option<(PromptStatus, Option<String>)>,
+    /// It has said nothing since its last answer: `last_output` belongs to that one.
+    pub silent: bool,
+    /// Its turn goes on with what a restart of the daemon cut off.
+    pub resuming: bool,
     /// Copies of other agents' requests this one passed on to the user: shown in its chat
     /// (`AgentDetail.requests`, counted in `pendingRequests`) but not its own dialogs, so they
     /// neither block its turns nor go with its process ([`crate::relay`]).
@@ -341,6 +369,11 @@ impl State {
             news: None,
             relays: Vec::new(),
             relay_again: Vec::new(),
+            working: Vec::new(),
+            arriving: None,
+            answered: None,
+            silent: false,
+            resuming: false,
         };
         state.sync();
         state
@@ -369,6 +402,7 @@ impl State {
         state.awaiting = meta.awaiting;
         state.reports = meta.reports;
         state.news = meta.news;
+        state.working = meta.working;
         state.relays = meta.relays;
         state.relay_again = meta.relay_again;
         state.mentions = meta.mentions;
@@ -403,6 +437,7 @@ impl State {
             awaiting: self.awaiting.clone(),
             reports: self.reports.clone(),
             news: self.news.clone(),
+            working: self.working.clone(),
             relays: self.relays.clone(),
             relay_again: self.relay_again.clone(),
             mentions: self.mentions.clone(),
@@ -572,10 +607,16 @@ impl State {
         true
     }
 
-    /// Mirror [`State::awaiting`] into the summary; call after changing it.
+    /// Mirror [`State::awaiting`] into the summary, each agent once; call after changing it.
     pub fn sync_awaiting(&mut self) {
-        if !self.summary.awaiting.iter().eq(self.awaiting.iter().map(|a| &a.agent_id)) {
-            self.summary.awaiting = self.awaiting.iter().map(|a| a.agent_id.clone()).collect();
+        let mut ids: Vec<&String> = Vec::with_capacity(self.awaiting.len());
+        for a in &self.awaiting {
+            if !ids.contains(&&a.agent_id) {
+                ids.push(&a.agent_id);
+            }
+        }
+        if !self.summary.awaiting.iter().eq(ids.iter().copied()) {
+            self.summary.awaiting = ids.into_iter().cloned().collect();
         }
     }
 
@@ -589,6 +630,7 @@ impl State {
         self.streaming = true;
         self.summary.error = None;
         let started = self.turn.is_none();
+        self.silent |= started;
         self.turn.get_or_insert_with(Turn::new);
         self.touch();
         self.sync();
@@ -669,6 +711,8 @@ impl State {
         self.subagents.clear();
         self.waits.clear();
         self.turn = None;
+        self.answered = None;
+        self.resuming = false;
         self.fallback_pending = false;
         self.spawn_versions.clear();
         self.outbox.landed();
@@ -811,6 +855,7 @@ pub(crate) mod tests {
             awaiting: Vec::new(),
             reports: Vec::new(),
             news: None,
+            working: Vec::new(),
             relays: Vec::new(),
             relay_again: Vec::new(),
             mentions: Vec::new(),

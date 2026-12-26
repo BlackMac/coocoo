@@ -54,6 +54,12 @@ pub(crate) struct Outgoing {
     /// the agent by itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// [`PendingPrompt::watch`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<String>,
+    /// [`PendingPrompt::goes_on`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goes_on: bool,
     /// It counts in `State::outstanding`.
     #[serde(skip)]
     pub reserved: bool,
@@ -88,6 +94,22 @@ struct Flight {
 #[derive(Debug, Default)]
 pub(crate) struct Outbox(Vec<Outgoing>);
 
+/// A message the agent read.
+pub(crate) struct Seen {
+    /// It is out of the outbox; else omp may have rewritten it, and its prompt's end decides.
+    pub sure: bool,
+    pub watch: Option<String>,
+    pub goes_on: bool,
+}
+
+/// A message the user takes back.
+pub(crate) struct Withdrawn {
+    pub id: String,
+    pub watch: Option<String>,
+    /// omp has it: [`Outbox::withdrawn`] follows with its answer. Else it is gone.
+    pub with_omp: bool,
+}
+
 /// What becomes of a message whose prompt is over although the agent has not read it.
 #[derive(Debug, PartialEq)]
 enum Fate {
@@ -99,14 +121,24 @@ impl Outbox {
     /// Add a message that already counts as outstanding; `first`: in front of all others.
     pub fn push(&mut self, prompt: PendingPrompt, first: bool) -> String {
         let id = new_id();
-        let PendingPrompt { message, images, delivery } = prompt;
-        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, reserved: true, flight: None };
+        let PendingPrompt { message, images, delivery, watch, goes_on } = prompt;
+        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, reserved: true, flight: None };
         self.0.insert(if first { 0 } else { self.0.len() }, entry);
         id
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The message with this [`Outgoing::watch`] is here.
+    pub fn holds(&self, watch: &str) -> bool {
+        self.0.iter().any(|e| e.watch.as_deref() == Some(watch))
+    }
+
+    /// Messages the agent is still going to read by itself.
+    pub fn pending(&self) -> bool {
+        self.0.iter().any(|e| !e.stopped)
     }
 
     fn get(&mut self, id: &str) -> Option<&mut Outgoing> {
@@ -175,18 +207,17 @@ impl Outbox {
         }
     }
 
-    /// The agent read the user message `text`. Returns whether that was one of these.
-    pub fn seen(&mut self, text: &str) -> bool {
+    /// The agent read the user message `text`: which of these that was.
+    pub fn seen(&mut self, text: &str) -> Option<Seen> {
         let flying = |e: &Outgoing| e.flight.is_some() && e.sent.as_ref().is_some_and(|sent| same(&sent.text, text));
         if let Some(at) = self.0.iter().position(flying) {
-            self.0.remove(at);
-            return true;
+            let Outgoing { watch, goes_on, .. } = self.0.remove(at);
+            return Some(Seen { sure: true, watch, goes_on });
         }
         let like = |e: &&mut Outgoing| e.flight.as_ref().is_some_and(|f| !f.doubtful) && e.sent.as_ref().is_some_and(|sent| alike(&sent.text, text));
-        if let Some(flight) = self.0.iter_mut().find(like).and_then(|e| e.flight.as_mut()) {
-            flight.doubtful = true;
-        }
-        false
+        let entry = self.0.iter_mut().find(like)?;
+        entry.flight.as_mut()?.doubtful = true;
+        Some(Seen { sure: false, watch: entry.watch.clone(), goes_on: entry.goes_on })
     }
 
     /// The prompt of command `request` is over: the id of its message if the agent has not read
@@ -206,17 +237,16 @@ impl Outbox {
         self.0.iter().filter_map(|e| Some((e.id.clone(), e.flight.as_ref()?.ended?))).collect()
     }
 
-    /// The user takes back the queued message `text`. Returns its id, and whether omp has it:
-    /// then [`Self::withdrawn`] follows with omp's answer, else it is gone.
-    pub fn withdraw(&mut self, text: &str) -> Option<(String, bool)> {
+    /// The user takes back the queued message `text`.
+    pub fn withdraw(&mut self, text: &str) -> Option<Withdrawn> {
         let at = self.0.iter().rposition(|e| same(e.text(), text))?;
-        match &mut self.0[at].flight {
-            Some(flight) => {
-                flight.withdrawn = true;
-                Some((self.0[at].id.clone(), true))
-            }
-            None => Some((self.0.remove(at).id, false)),
+        let entry = &mut self.0[at];
+        let (id, watch, with_omp) = (entry.id.clone(), entry.watch.clone(), entry.flight.is_some());
+        match &mut entry.flight {
+            Some(flight) => flight.withdrawn = true,
+            None => drop(self.0.remove(at)),
         }
+        Some(Withdrawn { id, watch, with_omp })
     }
 
     pub fn withdrawn(&mut self, id: &str, removed: bool) {
@@ -385,7 +415,11 @@ impl Agents {
     /// it with `first`. An error means that this prompt will not reach the agent. The caller
     /// holds `agent.sending`.
     pub(crate) async fn deliver(self: &Arc<Self>, agent: &Arc<Agent>, prompt: PendingPrompt, first: bool) -> ApiResult<()> {
-        let id = agent.state.lock().outbox.push(prompt, first);
+        let id = {
+            let mut st = agent.state.lock();
+            st.arriving = None;
+            st.outbox.push(prompt, first)
+        };
         self.changed(agent);
         let sent = match self.ensure_live(agent).await {
             Ok(client) => self.send_waiting(agent, &client, Some(&id)).await,
@@ -434,11 +468,16 @@ impl Agents {
             if entry.tries > 0 && self.settle_earlier_try(agent, &entry).await {
                 continue;
             }
-            let prompt = PendingPrompt { message: entry.message.clone(), images: entry.images.clone(), delivery: entry.delivery };
+            let prompt = PendingPrompt::new(entry.message.clone(), entry.images.clone(), entry.delivery);
             let sent = self.send_prompt(agent, client.clone(), prompt, Some(&entry)).await;
             match sent {
                 Ok(()) if entry.slash() => {
-                    agent.state.lock().outbox.take(&entry.id);
+                    {
+                        let mut st = agent.state.lock();
+                        if let Some(entry) = st.outbox.take(&entry.id) {
+                            st.working.extend(entry.watch);
+                        }
+                    }
                     save_off(agent).await;
                 }
                 Ok(()) => {}
@@ -479,13 +518,23 @@ impl Agents {
         if !read && entry.tries < MAX_TRIES {
             return false;
         }
-        {
+        let resumed = {
             let mut st = agent.state.lock();
             st.outbox.take(&entry.id);
             st.cancel_prompt();
-        }
+            if read && st.resuming {
+                st.working.extend(entry.watch.clone());
+            }
+            st.resuming
+        };
         save_off(agent).await;
         self.changed(agent);
+        if read && !resumed && entry.watch.is_some() {
+            // Nobody tells the agent to go on with it.
+            let (me, agent, watch) = (self.clone(), agent.clone(), entry.watch.clone());
+            let told = move || me.report_undone(&agent, watch, "the agent's process ended while it worked on your message".to_owned());
+            let _ = tokio::task::spawn_blocking(told).await;
+        }
         if !read {
             self.give_up_off(agent, entry.clone(), "the agent's process ended twice before it read it".to_owned()).await;
         }
@@ -500,8 +549,8 @@ impl Agents {
     /// Say in the chat that `entry` did not reach the agent, and why (blocking).
     fn give_up(&self, agent: &Arc<Agent>, entry: &Outgoing, why: &str) {
         tracing::warn!(agent = %agent.id, why, "message not delivered");
+        self.report_undone(agent, entry.watch.clone(), format!("your message did not reach it: {why}"));
         if !entry.stopped {
-            // Whoever is owed a report on this turn learns it, too.
             let mut st = agent.state.lock();
             st.summary.error.get_or_insert_with(|| format!("a message did not reach the agent: {why}"));
             st.sync();
@@ -612,8 +661,18 @@ impl Agents {
             let Some(entry) = agent.state.lock().outbox.get(&id).cloned() else { continue };
             // Without a flight the process ended meanwhile, and the next one gets it.
             let Some(flight) = &entry.flight else { continue };
-            if flight.doubtful || flight.withdrawn || entry.slash() || entry.sent.as_ref().is_none_or(|sent| arrived(&files, sent)) {
+            if flight.withdrawn {
                 agent.state.lock().outbox.take(&id);
+                self.report_undone(agent, entry.watch, crate::report::TAKEN_BACK.to_owned());
+                continue;
+            }
+            if flight.doubtful || entry.slash() || entry.sent.as_ref().is_none_or(|sent| arrived(&files, sent)) {
+                let mut st = agent.state.lock();
+                st.outbox.take(&id);
+                if !flight.doubtful {
+                    // Else noted when it was seen.
+                    st.working.extend(entry.watch);
+                }
                 continue;
             }
             match entry.fate(status, error.map(str::to_owned)) {
@@ -643,7 +702,7 @@ mod tests {
     use super::*;
 
     fn prompt(message: &str, delivery: Delivery) -> PendingPrompt {
-        PendingPrompt { message: message.into(), images: None, delivery }
+        PendingPrompt::new(message.into(), None, delivery)
     }
 
     /// An outbox whose messages are all with omp, as commands `r0`, `r1`…
@@ -659,11 +718,12 @@ mod tests {
     #[test]
     fn a_message_leaves_when_the_agent_reads_it() {
         let mut outbox = flying(&[("one two", Delivery::FollowUp), ("same", Delivery::FollowUp), ("same", Delivery::FollowUp)]);
-        assert!(outbox.seen("same\n"));
-        assert!(outbox.seen("same") && !outbox.seen("same"), "each message counts once");
+        let mut seen = |text: &str| outbox.seen(text).is_some_and(|seen| seen.sure);
+        assert!(seen("same\n"));
+        assert!(seen("same") && !seen("same"), "each message counts once");
         assert_eq!(outbox.0.len(), 1);
         assert!(!outbox.0[0].flight.as_ref().unwrap().doubtful);
-        assert!(!outbox.seen("one  two") && outbox.0[0].flight.as_ref().unwrap().doubtful, "rewritten by omp?");
+        assert!(outbox.seen("one  two").is_some_and(|seen| !seen.sure) && outbox.0[0].flight.as_ref().unwrap().doubtful, "rewritten by omp?");
     }
 
     #[test]
@@ -702,7 +762,7 @@ mod tests {
         assert_eq!(outbox.waiting(true), (vec![], vec!["two".to_owned()]), "shown as queued");
         outbox.turn_began();
         assert_eq!(outbox.next().unwrap().message, "two");
-        assert!(matches!(outbox.withdraw("two"), Some((_, false))) && matches!(outbox.withdraw("one"), Some((_, true))));
+        assert!(outbox.withdraw("two").is_some_and(|w| !w.with_omp) && outbox.withdraw("one").is_some_and(|w| w.with_omp));
         assert_eq!(outbox.0.len(), 1);
     }
 

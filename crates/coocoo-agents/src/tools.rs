@@ -165,9 +165,9 @@ impl ToolEnv {
     }
 
     /// Hand work to an agent by calling `method` (which starts or prompts it) on `host`, `None` =
-    /// this one: the result, and what to do next. Registers the report that is owed; `target` is
-    /// the agent if it exists already, else `created` finds it in the result. `wait_hint` is the
-    /// advice for an agent that gets no reports.
+    /// this one: the result, and what to do next. The agent's host notes the report that is owed
+    /// ([`Agents::watch`]); `target` is the agent if it exists already, else `created` finds it in
+    /// the result. `wait_hint` is the advice for an agent that gets no reports.
     fn hand_out(
         &self,
         host: Option<&str>,
@@ -177,20 +177,21 @@ impl ToolEnv {
         created: &str,
         wait_hint: &str,
     ) -> Result<(Value, String), HostToolError> {
-        const REPORTS: &str = "Coocoo reports to you by itself (a message with its status and final answer) when it ends the turn this caused. Tell the user what you handed out and end your turn; do not block in coocoo_wait.";
+        const REPORTS: &str = "Coocoo reports to you by itself (a message with its status and final answer) when it has answered this. Tell the user what you handed out and end your turn; do not block in coocoo_wait.";
         const ANSWER: &str = "It handed work to you, so this message is your answer to it: no report comes back.";
         const QUEUED: &str = "It is in a turn and reads the message when that ends.";
         let queued = |result: &Value, next: &str| if result["queued"] == true { format!("{QUEUED} {next}") } else { next.to_owned() };
         let agents = self.agents.upgrade().filter(|agents| self.gets_reports(agents));
         let find = |result: &Value| target.or_else(|| result[created].as_str()).map(str::to_owned);
-        let (Some(agents), Some(host)) = (&agents, host) else {
+        let Some(agents) = &agents else {
             let result = self.call(host.map(str::to_owned), method, params)?;
-            let next = match (&agents, find(&result)) {
-                (Some(agents), Some(id)) if agents.await_report(&self.agent_id, &id) => REPORTS,
-                (Some(_), _) => ANSWER,
-                (None, _) => wait_hint,
-            };
-            let next = queued(&result, next);
+            let next = queued(&result, wait_hint);
+            return Ok((result, next));
+        };
+        let Some(host) = host else {
+            params["report"] = json!(coocoo_proto::util::new_id());
+            let result = self.call(None, method, params)?;
+            let next = queued(&result, if result["watched"] == false { ANSWER } else { REPORTS });
             return Ok((result, next));
         };
         // Asked first: a daemon without reports would ignore `report` silently.
@@ -525,11 +526,8 @@ impl ToolEnv {
             Some(title) => format!("agent “{}”", crate::report::title(&title)),
             None => "agent".to_owned(),
         };
-        // The receiver's host adds it when that is another one.
-        let reported = host.is_none() && self.agents.upgrade().is_some_and(|agents| self.gets_reports(&agents) && agents.would_await(&self.agent_id, &id));
-        let note = if reported { REPORTED_NOTE } else { "" };
         let message = format!(
-            "[Message from {from} (agentId {}, host {}) via coocoo_send]\n\n{message}{note}",
+            "[Message from {from} (agentId {}, host {}) via coocoo_send]\n\n{message}",
             self.agent_id,
             self.orchestrator.local_host_id()
         );
@@ -1003,9 +1001,15 @@ impl ToolEnv {
                 .unwrap_or_default();
             output["requests"].as_array().into_iter().flatten().any(|r| r["id"].as_str().is_some_and(|rid| !relayed.iter().any(|x| x == rid)))
         };
+        let answered = || local.as_ref().is_some_and(|agents| agents.all_answered(&self.agent_id, &id));
         let result: Result<(Value, bool), ApiError> = self.handle.block_on(async {
             loop {
+                // Before the look at the agent: its status must not be older than the answer.
+                let answered = answered();
                 let output = orchestrator.call(host.clone(), "agents.output".to_owned(), json!({ "id": id })).await?;
+                if answered {
+                    return Ok((output, false));
+                }
                 let status = output["status"].as_str().unwrap_or_default();
                 if DONE_STATUSES.contains(&status) || (manager && status == "waiting" && unhandled(&output)) {
                     return Ok((output, false));
@@ -1032,15 +1036,38 @@ impl ToolEnv {
             }
         });
         let (output, timed_out) = result.map_err(|e| Box::new(e) as HostToolError)?;
-        let waiting = output["status"] == "waiting";
+        let all = !timed_out && answered();
+        let waiting = output["status"] == "waiting" && !all;
+        let mut answers = Vec::new();
         if !timed_out
             && !waiting
-            && let Some(agents) = self.agents.upgrade()
+            && let Some(agents) = &local
         {
+            if !all
+                && let Some(host) = &host
+                && agents.awaits(&self.agent_id, &id)
+                && let Err(err) = self.handle.block_on(agents.fetch_mail(host))
+            {
+                tracing::debug!(%host, %err, "cannot fetch the answers before");
+            }
             // Got the answer here: no report of it later.
-            agents.report_collected(&self.agent_id, &id);
+            answers = agents.report_collected(&self.agent_id, &id);
         }
         let mut report = json!({ "agentId": id, "status": output["status"], "text": output.get("text") });
+        // The answers to this agent's own messages; what the agent said last may be for others.
+        if all && let Some(last) = answers.pop() {
+            report["text"] = json!(last.text);
+            if let Some(error) = last.error {
+                report["error"] = json!(error);
+            }
+            if !DONE_STATUSES.contains(&output["status"].as_str().unwrap_or_default()) {
+                report["note"] = json!("This is its answer to you; it works on other messages now.");
+            }
+        }
+        answers.retain(|r| all || r.text.as_deref() != output["text"].as_str());
+        if !answers.is_empty() {
+            report["earlierAnswers"] = answers.into_iter().map(|r| r.text.or(r.error).unwrap_or_default()).collect();
+        }
         let requests = self.request_views(&output);
         if !requests.is_empty() {
             report["requests"] = Value::Array(requests);
