@@ -293,6 +293,11 @@ limit, rules) and *Open Project* (the project's page, its row shown in the *Proj
   agents work for it: blue while they work, amber when one waits for you, red after an error; its
   tooltip names them, and a click on the count in the chat header opens the *Subagents* tab, which
   lists them.
+- **A quiet chat.** Reports that need nothing from you, and what the coordinator says about them while the
+  work goes on, are folded into one line with their number, the time and the latest state; a tap opens
+  it, and the browser's search and links find what is inside. Errors, questions, dialogs, entries of *Needs
+  you* and the answer to what you asked for always stay open, and so does everything Coocoo is not sure
+  about. Switch it off under *Hosts & Settings → Appearance* (per device).
 - **Questions of its agents.** When an agent it handed work to asks you something (a question,
   a choice, a form, a secret), the coordinator gets the question itself. It answers when its
   rules, the task or your conversation settle it; both chats show the answer as given by the

@@ -464,6 +464,9 @@ export interface TimelineItem {
   /** Images of a user message or a tool result (screenshots, viewed image files), as the agent
    *  got them (fetch with `agents.image`). */
   images?: TimelineImage[];
+  /** On an agent's answer: everything from `seq` `from` (a message with `reports` reports of other
+   *  agents, at `since`) up to it needs nothing from the user. Absent from daemons up to 0.26. */
+  quiet?: { from: number; since: number; reports: number };
 }
 
 /** One image of a user message or tool result, stored with the agent. */

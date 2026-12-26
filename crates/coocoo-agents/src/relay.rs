@@ -554,6 +554,7 @@ impl Agents {
                 return None;
             }
             st.relays.push(copy.clone());
+            st.stretch = None;
             st.sync();
         }
         self.emitter.emit(events::AGENT_REQUEST, &copy);

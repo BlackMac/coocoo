@@ -179,6 +179,9 @@ struct PromptParams {
     /// The orders the reports in it belong to; not a request parameter.
     #[serde(skip)]
     topic: Option<Topic>,
+    /// [`PendingPrompt::reports`]; not a request parameter.
+    #[serde(skip)]
+    reports: u32,
 }
 
 #[derive(Deserialize)]
@@ -751,7 +754,7 @@ impl Agents {
         // Told that the restart is over, an agent goes on with its task before it gets what waits.
         let first = p.trigger == Some(RESTART);
         let topic = p.topic.or((p.notice && p.report.is_none()).then_some(Topic::Notice));
-        let prompt = PendingPrompt { watch: p.report.clone(), goes_on, topic, ..PendingPrompt::new(p.message, images, delivery) };
+        let prompt = PendingPrompt { watch: p.report.clone(), goes_on, topic, reports: p.reports, ..PendingPrompt::new(p.message, images, delivery) };
         if let Err(err) = self.deliver(&agent, prompt, first).await {
             self.unwatch(p.report.as_deref(), &agent);
             return Err(err);
@@ -793,10 +796,10 @@ impl Agents {
     }
 
     /// Bring agent `id` its reports ([`crate::report`]), which are about `topic`: a new turn, or
-    /// a follow-up of the running one.
-    pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String, topic: Topic) -> ApiResult<Value> {
+    /// a follow-up of the running one. `finished`: [`PendingPrompt::reports`].
+    pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String, topic: Topic, finished: u32) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
-        self.prompt(PromptParams { id: id.to_owned(), message, trigger: Some("report"), topic: Some(topic), ..Default::default() }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, trigger: Some("report"), topic: Some(topic), reports: finished, ..Default::default() }).await
     }
 
     /// Bring the Improver `id` what the user wrote in its feed.

@@ -337,12 +337,18 @@
 
     <section>
       <h2 class="section-title">Appearance</h2>
-      <div class="card pad row">
-        <span>Theme</span>
-        <div class="seg" role="radiogroup" aria-label="Theme">
-          {#each THEMES as t (t.id)}
-            <button role="radio" aria-checked={ui.themePref === t.id} class:on={ui.themePref === t.id} onclick={() => ui.setTheme(t.id)}><t.icon size={13} />{t.label}</button>
-          {/each}
+      <div class="card pad" style="display:flex;flex-direction:column;gap:12px">
+        <div class="row">
+          <span>Theme</span>
+          <div class="seg" role="radiogroup" aria-label="Theme">
+            {#each THEMES as t (t.id)}
+              <button role="radio" aria-checked={ui.themePref === t.id} class:on={ui.themePref === t.id} onclick={() => ui.setTheme(t.id)}><t.icon size={13} />{t.label}</button>
+            {/each}
+          </div>
+        </div>
+        <div class="row">
+          <label class="lbl" for="fold-reports">Fold agents' reports in chats when they need nothing from you</label>
+          <label class="switch"><input id="fold-reports" type="checkbox" bind:checked={ui.foldReports} /></label>
         </div>
       </div>
     </section>

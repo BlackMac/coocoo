@@ -715,6 +715,7 @@ impl Agents {
                         tool: None,
                         partial: false,
                         images: Vec::new(),
+                        quiet: None,
                     };
                     if let Err(err) = agent.timeline.lock().upsert(&item) {
                         tracing::warn!(agent = %agent.id, %err, "timeline write failed");
@@ -1044,10 +1045,25 @@ impl Sink for LiveSink<'_> {
                 if let Err(err) = agent.timeline.lock().upsert(&item) {
                     tracing::warn!(agent = %agent.id, %err, "timeline write failed");
                 }
-                if item.kind == ItemKind::User
-                    && let Some(text) = &item.text
-                {
-                    agents.improver_got(&agent.id, text);
+                match item.kind {
+                    ItemKind::User => {
+                        self.update(|st| {
+                            if let Some(stretch) = &mut st.stretch {
+                                stretch.from.get_or_insert((item.seq, item.ts));
+                            }
+                            false
+                        });
+                        if let Some(text) = &item.text {
+                            agents.improver_got(&agent.id, text);
+                        }
+                    }
+                    ItemKind::Error => {
+                        self.update(|st| {
+                            st.stretch = None;
+                            false
+                        });
+                    }
+                    _ => {}
                 }
                 agents.emit_item(&agent.id, item);
             }
@@ -1107,18 +1123,20 @@ impl Sink for LiveSink<'_> {
                     false
                 });
                 let background = client.is_some_and(|c| c.call(&GetStateCommand {}).is_ok_and(|s| s.has_pending_async_work));
-                let (mut ours, mut ended) = (false, None);
+                let (mut ours, mut ended, mut quiet) = (false, None, None);
                 self.update(|st| {
                     ended = st.answer_ended(&agent.id, background);
+                    quiet = st.quiet_answer.take();
                     if let Some(seen) = st.outbox.seen(&text) {
                         ours = seen.sure;
                         if !seen.goes_on {
                             st.news = None;
                         }
-                        st.has_read(seen.watch, seen.goes_on, seen.topic);
+                        st.has_read(seen.watch, seen.goes_on, seen.topic, seen.reports);
                     }
                     true
                 });
+                agents.note_quiet(agent, quiet);
                 if let Some(ended) = ended {
                     agents.hand_in(agent, &ended);
                 }
@@ -1132,13 +1150,14 @@ impl Sink for LiveSink<'_> {
                 // Dropped by omp and sent again: that is no outcome of the turn.
                 let again = self.update(|_| true) && agents.prompt_over(agent, request.as_deref(), Some(status), settled, error.as_deref());
                 let status = if again { PromptStatus::Completed } else { status };
-                let (mut started, mut finished, mut ended, mut due) = (false, false, None, None);
+                let (mut started, mut finished, mut ended, mut due, mut quiet) = (false, false, None, None, None);
                 if self.update(|st| {
                     // A prompt that failed before the agent started opens (and ends) its turn here.
                     started = st.turn.is_none();
                     finished = st.on_prompt_result(status, settled, error);
                     ended = if finished { st.turn.take() } else { None };
                     due = agents.turn_over(agent, st, finished, ended.as_ref());
+                    quiet = st.quiet_answer.take();
                     true
                 }) {
                     if started {
@@ -1147,6 +1166,7 @@ impl Sink for LiveSink<'_> {
                     if let Some(turn) = ended {
                         self.turn_ended(turn);
                     }
+                    agents.note_quiet(agent, quiet);
                     if finished {
                         agents.schedule_refresh(agent, true);
                         agents.run_ended(agent);
@@ -1161,16 +1181,18 @@ impl Sink for LiveSink<'_> {
                 if self.update(|_| true) {
                     agents.prompt_over(agent, None, None, true, None);
                 }
-                let (mut finished, mut ended, mut due) = (false, None, None);
+                let (mut finished, mut ended, mut due, mut quiet) = (false, None, None, None);
                 if self.update(|st| {
                     finished = st.on_settled();
                     ended = if finished { st.turn.take() } else { None };
                     due = agents.turn_over(agent, st, finished, ended.as_ref());
+                    quiet = st.quiet_answer.take();
                     true
                 }) {
                     if let Some(turn) = ended {
                         self.turn_ended(turn);
                     }
+                    agents.note_quiet(agent, quiet);
                     if finished {
                         agents.schedule_refresh(agent, true);
                         agents.run_ended(agent);
@@ -1253,6 +1275,9 @@ impl Sink for LiveSink<'_> {
                 self.secrets.redactor(agents).redact_string(&mut text);
                 if self.update(|st| {
                     st.summary.preview = Some(preview(&text, 240));
+                    if crate::report::asks(&text) {
+                        st.stretch = None;
+                    }
                     st.last_output = Some(text);
                     st.silent = false;
                     true

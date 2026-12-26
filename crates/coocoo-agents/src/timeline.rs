@@ -104,10 +104,10 @@ impl Timeline {
         self.tail.iter().cloned().collect()
     }
 
-    /// Time of the newest item of `kind` still in the in-memory tail.
-    pub fn last_ts(&mut self, kind: ItemKind) -> Option<i64> {
+    /// The newest item of `kind` still in the in-memory tail.
+    pub fn last(&mut self, kind: ItemKind) -> Option<&TimelineItem> {
         self.ensure_loaded();
-        self.tail.iter().rev().find(|i| i.kind == kind).map(|i| i.ts)
+        self.tail.iter().rev().find(|i| i.kind == kind)
     }
 
     /// Release the file handle (agent went offline).
@@ -270,7 +270,7 @@ mod tests {
     use super::*;
 
     fn item(seq: u64, kind: ItemKind, text: &str, partial: bool) -> TimelineItem {
-        TimelineItem { seq, id: seq.to_string(), ts: seq as i64, kind, text: Some(text.to_owned()), tool: None, partial, images: Vec::new() }
+        TimelineItem { seq, id: seq.to_string(), ts: seq as i64, kind, text: Some(text.to_owned()), tool: None, partial, images: Vec::new(), quiet: None }
     }
 
     fn temp_path(name: &str) -> PathBuf {

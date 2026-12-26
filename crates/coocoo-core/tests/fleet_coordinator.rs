@@ -22,7 +22,7 @@ const STEP: Duration = Duration::from_secs(20);
 
 /// An omp whose “model” does what a line `RUN [steps]` of the prompt says, in order:
 /// `{"tool", "args"}` calls a host tool, `{"ask": {select payload}}` opens a dialog, `{"sleep"}`
-/// waits, `{"die"}` ends the process. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
+/// waits, `{"die"}` ends the process; a line `SAY <text>` has it say that. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
 /// or `ok`. Told that a restart cut it off, it does the steps again. While a file `.background` is
 /// in its directory it has jobs running. What it was started with and
 /// its tools and prompts it appends to a file `.record` in its directory, if there is one. Its models think at
@@ -143,6 +143,8 @@ while True:
             line = open(".cut").read()
         if line == "[Coocoo daily round]" and os.path.exists(".round"):
             line = open(".round").read()
+        if line.startswith("SAY "):
+            said.append(line[4:])
         if line.startswith("RUN "):
             open(".cut", "w").write(line)
             try:

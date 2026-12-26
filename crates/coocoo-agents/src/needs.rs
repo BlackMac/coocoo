@@ -591,6 +591,7 @@ impl Agents {
         let Caller::Agent(agent) = caller else {
             return Err(ApiError::invalid("only agents add entries; the user's own tasks go on a board"));
         };
+        agent.state.lock().stretch = None;
         let me = agent.summary();
         let coordinator = self.coordinator_of(&me.id);
         let urgent = p.urgent.as_deref().filter(|u| !u.trim().is_empty()).map(|u| field("urgent", u, MAX_REASON)).transpose()?;
@@ -710,6 +711,7 @@ impl Agents {
                 None
             }
             Caller::Agent(agent) => {
+                agent.state.lock().stretch = None;
                 if let Some(title) = &p.title {
                     need.title = field("title", title, MAX_TITLE)?;
                 }

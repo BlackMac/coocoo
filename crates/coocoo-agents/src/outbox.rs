@@ -64,6 +64,9 @@ pub(crate) struct Outgoing {
     /// [`PendingPrompt::topic`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<Topic>,
+    /// [`PendingPrompt::reports`].
+    #[serde(default, skip_serializing_if = "crate::report::is_zero")]
+    pub reports: u32,
     /// It counts in `State::outstanding`.
     #[serde(skip)]
     pub reserved: bool,
@@ -109,6 +112,7 @@ pub(crate) struct Seen {
     pub watch: Option<String>,
     pub goes_on: bool,
     pub topic: Option<Topic>,
+    pub reports: u32,
 }
 
 /// A message the user takes back.
@@ -130,8 +134,8 @@ impl Outbox {
     /// Add a message that already counts as outstanding; `first`: in front of all others.
     pub fn push(&mut self, prompt: PendingPrompt, first: bool) -> String {
         let id = new_id();
-        let PendingPrompt { message, images, delivery, watch, goes_on, topic } = prompt;
-        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, topic, reserved: true, parked: false, flight: None };
+        let PendingPrompt { message, images, delivery, watch, goes_on, topic, reports } = prompt;
+        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, topic, reports, reserved: true, parked: false, flight: None };
         self.0.insert(if first { 0 } else { self.0.len() }, entry);
         id
     }
@@ -153,6 +157,7 @@ impl Outbox {
             watch: None,
             goes_on: false,
             topic: None,
+            reports: 0,
             reserved: false,
             parked: true,
             flight: None,
@@ -256,13 +261,13 @@ impl Outbox {
     pub fn seen(&mut self, text: &str) -> Option<Seen> {
         let flying = |e: &Outgoing| e.flight.is_some() && e.sent.as_ref().is_some_and(|sent| same(&sent.text, text));
         if let Some(at) = self.0.iter().position(flying) {
-            let Outgoing { watch, goes_on, topic, .. } = self.0.remove(at);
-            return Some(Seen { sure: true, watch, goes_on, topic });
+            let Outgoing { watch, goes_on, topic, reports, .. } = self.0.remove(at);
+            return Some(Seen { sure: true, watch, goes_on, topic, reports });
         }
         let like = |e: &&mut Outgoing| e.flight.as_ref().is_some_and(|f| !f.doubtful) && e.sent.as_ref().is_some_and(|sent| alike(&sent.text, text));
         let entry = self.0.iter_mut().find(like)?;
         entry.flight.as_mut()?.doubtful = true;
-        Some(Seen { sure: false, watch: entry.watch.clone(), goes_on: entry.goes_on, topic: entry.topic.clone() })
+        Some(Seen { sure: false, watch: entry.watch.clone(), goes_on: entry.goes_on, topic: entry.topic.clone(), reports: 0 })
     }
 
     /// The prompt of command `request` is over: the id of its message if the agent has not read
@@ -523,7 +528,7 @@ impl Agents {
                     {
                         let mut st = agent.state.lock();
                         if let Some(entry) = st.outbox.take(&entry.id) {
-                            st.has_read(entry.watch, entry.goes_on, entry.topic);
+                            st.has_read(entry.watch, entry.goes_on, entry.topic, 0);
                         }
                     }
                     save_off(agent).await;
@@ -571,7 +576,7 @@ impl Agents {
             st.outbox.take(&entry.id);
             st.cancel_prompt();
             if read && st.resuming {
-                st.has_read(entry.watch.clone(), entry.goes_on, entry.topic.clone());
+                st.has_read(entry.watch.clone(), entry.goes_on, entry.topic.clone(), 0);
             }
             st.resuming
         };
@@ -719,7 +724,7 @@ impl Agents {
                 st.outbox.take(&id);
                 if !flight.doubtful {
                     // Else noted when it was seen.
-                    st.has_read(entry.watch, entry.goes_on, entry.topic);
+                    st.has_read(entry.watch, entry.goes_on, entry.topic, 0);
                 }
                 continue;
             }

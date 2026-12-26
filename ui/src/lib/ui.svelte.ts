@@ -68,6 +68,7 @@ export type Dialog =
 
 const THEME_KEY = 'coocoo.theme';
 const PANEL_KEY = 'coocoo.panel';
+const FOLD_REPORTS_KEY = 'coocoo.foldReports';
 const TERM_FONT_KEY = 'coocoo.termFontSize';
 
 function load<T>(key: string, fallback: T): T {
@@ -123,6 +124,9 @@ class Ui {
   /** Terminal font size in px (pinch on a touch screen changes it). */
   termFontSize = $state(load(TERM_FONT_KEY, 12.5));
 
+  /** Fold agents' reports that need nothing from the user, and the answers to them, in chats. */
+  foldReports = $state(load(FOLD_REPORTS_KEY, true));
+
   constructor() {
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
       this.systemDark = e.matches;
@@ -134,6 +138,7 @@ class Ui {
       });
       $effect(() => save(PANEL_KEY, $state.snapshot(this.panel)));
       $effect(() => save(TERM_FONT_KEY, this.termFontSize));
+      $effect(() => save(FOLD_REPORTS_KEY, this.foldReports));
     });
   }
 

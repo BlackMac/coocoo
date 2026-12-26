@@ -223,7 +223,7 @@ fails, nothing hibernates in that round.
 | `agents.abort` | `{ id }` | `{}` |
 | `agents.removeQueued` | `{ id, queue: "steering" \| "followUp", message }` | `{ removed }` — withdraws a queued steer or follow-up before the agent gets it; `message` is the entry's text as `AgentDetail.queuedSteering`/`queuedFollowUp` lists it. The first `AgentDetail.queuedLiveSteered` steering entries already reached the running model and cannot be removed. `removed: false` once it was delivered. Without a process it withdraws a message waiting for the next one |
 | `agents.respond` | `{ id, requestId, response }` | `{}` — see `UiRequest` docs for `response` shapes; for a `secret` request only `{ cancelled: true }` (decline) is accepted, the value goes through `secrets.provide`; a copy passed on (`UiRequest.relay`, see `coordinators`) answers the original, also on a linked host (`relay.hostId`; `unavailable` while that is offline), first answer wins (an error once it was answered elsewhere). `forbidden` for agents, as is `secrets.provide` |
-| `agents.timeline` | `{ id, before?: seq, limit? (200) }` | `TimelinePage` — a `user` item's `images` (`TimelineImage[]`: `name`, `mime`, `size`, `width?`, `height?`) are the message's images as the agent got them (omp scales them to at most 1568 px and usually re-encodes them as WebP); a `tool` item's `images` are the images of its result (browser screenshots, image files the agent read), likewise as the agent got them. A tool item that started subagents also carries the images their tool calls returned (`subagent`: its id, `toolCall`: the call's item id in `agents.subagentTimeline`, `title`: the call's intent or tool name), read from their session files (omp's blob store for `blob:sha256:` data) on each update of the item, so they arrive while the subagents run. Fetch each with `agents.image`. Items from before images were stored end in `[N image(s)]` (tool output: `[image]`) instead |
+| `agents.timeline` | `{ id, before?: seq, limit? (200) }` | `TimelinePage` — a `user` item's `images` (`TimelineImage[]`: `name`, `mime`, `size`, `width?`, `height?`) are the message's images as the agent got them (omp scales them to at most 1568 px and usually re-encodes them as WebP); a `tool` item's `images` are the images of its result (browser screenshots, image files the agent read), likewise as the agent got them. A tool item that started subagents also carries the images their tool calls returned (`subagent`: its id, `toolCall`: the call's item id in `agents.subagentTimeline`, `title`: the call's intent or tool name), read from their session files (omp's blob store for `blob:sha256:` data) on each update of the item, so they arrive while the subagents run. Fetch each with `agents.image`. Items from before images were stored end in `[N image(s)]` (tool output: `[image]`) instead. An `assistant` item with `quiet` ends a stretch that needs nothing from the user, see “Quiet reports” |
 | `agents.output` | `{ id }` | `{ status: AgentStatus, text: String?, requests: UiRequest[] }` — full last assistant text and the agent's open dialogs |
 | `agents.markRead` | `{ id }` | `{}` |
 | `agents.rename` | `{ id, title }` | `AgentSummary`; the agent no longer titles itself (“Titles” below); a coordinator then keeps the title until the user wants another (see `coordinators`, “Its name”), and learns it at once in a turn, else in front of its next prompt (not shown in the chat) |
@@ -641,6 +641,22 @@ and does not fail `projects.add`.
   lists the ids of the agents it is owed a report by, in hand-out order (omitted when none); every
   change (hand-out, report, `coocoo_wait`, archive/delete of the agent, settling on start) is an
   `agent.updated` of the owner. Clients show that agents work for it while it is idle itself.
+- **Quiet reports.** `TimelineItem.quiet` (`{ from: seq, since: ts, reports: n }`) on an agent's answer
+  says that everything from the item `from` (the message with `n` reports, written at `since`) up to this
+  answer needs nothing from the user; clients may fold it. The daemon sets it when the answer is given, never
+  from the wording, and only when
+  - the agent read nothing else since its answer before, and every report was of a finished turn (no
+    error, abort, question or closed dialog),
+  - for every message behind that work (the user's, a schedule's, another agent's order; `orders`, as above)
+    an agent still works or a report is due, so the answer to that message is yet to come,
+  - meanwhile the agent had no error, opened or passed on no dialog, asked for no secret, neither added nor
+    changed an entry of “Needs you”, and attached no refinement to a card, and
+  - no text of its asks something (a question mark at the end of a word; this only ever keeps it open).
+
+  In doubt it is absent: when it is not known what the work was for, after a restart in the middle of the
+  turn, for messages of `coocoo_send`, in chats from before this and from daemons up to 0.26. It arrives as a further upsert of the answer.
+  Reports, turns and delivery do not depend on it. A client leaves the stretch open when it finds an error or a
+  message of the user in it, e.g. a slash command sent meanwhile.
 - **Reports from linked hosts.** A link goes one way, so the working agent's host keeps what is due
   and the owner's host fetches it. The owner's tool passes `report: "<id>"` with `agents.prompt`,
   `agents.create` or `boards.cardStart` (on its own host, too); the receiving daemon takes the owner from the request's

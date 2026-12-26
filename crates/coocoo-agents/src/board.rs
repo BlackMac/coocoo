@@ -1183,7 +1183,11 @@ impl Agents {
             return Err(ApiError::invalid(format!("at most {MAX_ATTACHMENTS} attachments")));
         }
         let agent = p.agent_id.as_deref().filter(|a| !a.is_empty()).map(|id| self.get(id)).transpose()?;
-        let summary = agent.map(|a| a.summary());
+        let summary = agent.map(|a| {
+            // The plan is for the user.
+            a.state.lock().stretch = None;
+            a.summary()
+        });
         self.edit_board(&p.project_id, |b| card_mut(b, &p.card_id).map(|_| ((), false)))?;
 
         // Read and check every file before the stored ones are replaced.

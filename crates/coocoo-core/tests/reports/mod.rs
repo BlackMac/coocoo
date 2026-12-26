@@ -4,6 +4,7 @@
 use super::*;
 
 mod notices;
+mod quiet;
 
 /// Its answer is `NEWS-<n>`, after `secs`.
 fn work(n: u32, secs: f64) -> String {

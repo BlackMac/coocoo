@@ -42,14 +42,16 @@
 //! - A message to an agent that is itself owed a report by the sender is the answer to that
 //!   work and owes nothing back; reports themselves are no `coocoo_send` and owe nothing either,
 //!   so nothing ping-pongs.
+//! - Which reports and answers to them need nothing from the user is noted in the chat
+//!   ([`State::judge_quiet`], `TimelineItem.quiet`): clients fold them. It changes nothing here.
 //! - During a restart's drain nothing is reported or delivered: paused agents report when they
 //!   finish after the restart; [`Agents::reports_after_restart`] settles what ended unseen.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentRole, AgentStatus, UiRequest};
+use coocoo_proto::util::{new_id, now_ms};
+use coocoo_proto::{AgentRole, AgentStatus, ItemKind, Quiet, UiRequest};
 use omp_rpc::PromptStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -105,7 +107,7 @@ pub(crate) enum Topic {
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct About {
     /// The messages with a report owed among it, and those that reports in it belong to
-    /// ([`Awaited::watch`]).
+    /// ([`Awaited::watch`]). Any other message, as the user's, counts under an id of its own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     orders: Vec<String>,
     /// Notices.
@@ -114,6 +116,25 @@ pub(crate) struct About {
     /// Anything else.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     other: bool,
+}
+
+/// What an agent does and says about one message with reports, as long as all of it may be quiet
+/// ([`State::judge_quiet`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Stretch {
+    /// `seq` and `ts` of the message, once it is in the chat.
+    pub from: Option<(u64, i64)>,
+    reports: u32,
+}
+
+/// Whether a text may ask the user something: a question mark that ends a word. The wording only
+/// ever keeps an answer open, it never folds one.
+pub(crate) fn asks(text: &str) -> bool {
+    text.char_indices().any(|(at, c)| match c {
+        '?' => text[at + 1..].chars().next().is_none_or(|next| !next.is_alphanumeric()),
+        '？' | '؟' => true,
+        _ => false,
+    })
 }
 
 /// An answer kept back from `orders`.
@@ -126,9 +147,8 @@ pub(crate) struct Held {
     orders: Vec<String>,
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero(n: &i64) -> bool {
-    *n == 0
+pub(crate) fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,7 +294,9 @@ impl State {
     }
 
     /// The agent read a message ([`crate::state::PendingPrompt`]).
-    pub(crate) fn has_read(&mut self, watch: Option<String>, goes_on: bool, topic: Option<Topic>) {
+    pub(crate) fn has_read(&mut self, watch: Option<String>, goes_on: bool, topic: Option<Topic>, reports: u32) {
+        let first = self.about.as_ref() == Some(&About::default());
+        self.stretch = (first && reports > 0).then_some(Stretch { from: None, reports });
         self.working.extend(watch.clone());
         match (&mut self.about, topic) {
             (Some(about), Some(Topic::Notice)) => about.notice = true,
@@ -286,7 +308,7 @@ impl State {
             // The end of a restart: the turn goes on with what it was about.
             (Some(about), None) if !goes_on => {
                 about.other = true;
-                about.orders.extend(watch);
+                about.orders.push(watch.unwrap_or_else(new_id));
             }
             _ => {}
         }
@@ -311,6 +333,22 @@ impl State {
                 || self.reports.iter().any(|r| r.is_answer() && !r.more && for_order(&r.orders)))
     }
 
+    /// The agent gave its answer. It was quiet, needing nothing from the user, when it followed
+    /// nothing but reports of finished work, nothing in between was for the user (whatever is
+    /// takes [`State::stretch`] away: an error, a dialog, an entry of “Needs you”, a question),
+    /// and for every message behind that work, the user's too, an agent is still at it: the
+    /// answer to that message is yet to come.
+    fn judge_quiet(&mut self, finished: bool) {
+        let stretch = self.stretch.take().filter(|_| finished);
+        let orders = self.about.as_ref().map_or(&[][..], |a| &a.orders);
+        let has = |orders: &Option<Vec<String>>, order| orders.as_ref().is_some_and(|o| o.contains(order));
+        let to_come = |order| self.awaiting.iter().any(|a| has(&a.orders, order)) || self.reports.iter().any(|r| has(&r.orders, order));
+        self.quiet_answer = match stretch {
+            Some(Stretch { from: Some((from, since)), reports }) if !orders.is_empty() && orders.iter().all(to_come) => Some(Quiet { from, since, reports }),
+            _ => None,
+        };
+    }
+
     /// Take what was kept back from `watches`, without the answer of `at`, which goes out now.
     fn take_held(&mut self, watches: &[String], at: i64) -> Vec<String> {
         let mut texts = Vec::new();
@@ -333,7 +371,9 @@ impl State {
     /// The turn just ended (`stop`: how, since the last answer): what is due for it. `None` when
     /// the agent is not between turns or has nothing new to say ([`State::trails`]).
     pub(crate) fn turn_ended(&mut self, agent_id: &str, stop: Option<PromptStatus>) -> Option<Ended> {
-        let outcome = self.outcome(stop)?;
+        let outcome = self.outcome(stop);
+        self.judge_quiet(outcome == Some(Outcome::Finished));
+        let outcome = outcome?;
         self.answered = None;
         self.resuming = false;
         self.ended(self.report(agent_id, outcome, self.summary.error.clone(), false), true)
@@ -351,6 +391,7 @@ impl State {
             PromptStatus::Completed if aborted => Outcome::Aborted,
             PromptStatus::Completed => Outcome::Finished,
         };
+        self.judge_quiet(outcome == Outcome::Finished);
         let report = if self.working.is_empty() { None } else { self.report(agent_id, outcome, error, background) };
         let ended = self.ended(report, false);
         self.silent = true;
@@ -625,7 +666,7 @@ impl Agents {
             if changed {
                 // The turn is about these now, too.
                 let orders = together(collected.iter().map(|a| &a.orders).chain(answers.iter().map(|r| &r.orders)));
-                st.has_read(None, true, Some(Topic::Reports(orders)));
+                st.has_read(None, true, Some(Topic::Reports(orders)), 0);
             }
             (answers, collected.into_iter().filter_map(|a| a.watch).collect::<Vec<_>>(), changed)
         };
@@ -697,6 +738,22 @@ impl Agents {
         }
         self.relay_turn_ended(agent);
         self.deliver_reports(agent);
+    }
+
+    /// Note at `agent`'s latest answer that it was `quiet`.
+    pub(crate) fn note_quiet(&self, agent: &Agent, quiet: Option<Quiet>) {
+        let Some(quiet) = quiet else { return };
+        let item = {
+            let mut timeline = agent.timeline.lock();
+            // Without an answer in the chat there is nothing to note it at.
+            let Some(mut item) = timeline.last(ItemKind::Assistant).filter(|i| i.seq > quiet.from).cloned() else { return };
+            item.quiet = Some(quiet);
+            if let Err(err) = timeline.upsert(&item) {
+                tracing::warn!(agent = %agent.id, %err, "timeline write failed");
+            }
+            item
+        };
+        self.emit_item(&agent.id, item);
     }
 
     /// Queue an answer of `agent` at whoever it is owed to (blocking unless it is the last one).
@@ -866,8 +923,9 @@ impl Agents {
         let Some(me) = self.me.upgrade() else { return };
         let owner = owner.clone();
         let topic = Topic::Reports(together(reports.iter().map(|r| &r.orders)));
+        let finished = if reports.iter().all(|r| r.outcome == Outcome::Finished) { reports.len() as u32 } else { 0 };
         self.handle().spawn(async move {
-            if let Err(err) = me.prompt_report(&owner.id, message, topic).await {
+            if let Err(err) = me.prompt_report(&owner.id, message, topic, finished).await {
                 tracing::warn!(agent = %owner.id, %err, "cannot deliver reports");
                 {
                     let mut st = owner.state.lock();
@@ -962,7 +1020,6 @@ mod circles;
 
 #[cfg(test)]
 mod tests {
-    use coocoo_proto::util::new_id;
     use coocoo_proto::{AgentSummary, Emitter, Paths};
 
     use super::*;

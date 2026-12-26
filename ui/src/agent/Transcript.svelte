@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { fleet, key, type Outgoing, type Timeline } from '../lib/fleet.svelte';
   import type { AgentSummary, TimelineItem } from '../lib/protocol';
   import { base64Bytes } from '../lib/images';
@@ -18,6 +18,17 @@
   let content = $state<HTMLDivElement>();
   /** Follow the tail while the user is at the bottom. */
   let stick = $state(true);
+
+  let lastTop = 0;
+  /** Heights of the content and of what is seen of it, as last known. */
+  let extent = '';
+  const extentOf = (el: HTMLElement) => `${el.scrollHeight}/${el.clientHeight}`;
+  function pin() {
+    if (!scroller) return;
+    scroller.scrollTop = scroller.scrollHeight;
+    lastTop = scroller.scrollTop;
+    extent = extentOf(scroller);
+  }
 
   const working = $derived(agent.status === 'running' || agent.status === 'starting');
 
@@ -67,28 +78,49 @@
     const n = outbox.length;
     if (n > outboxSize && scroller) {
       stick = true;
-      const el = scroller;
-      void tick().then(() => (el.scrollTop = el.scrollHeight));
+      void tick().then(pin);
     }
     outboxSize = n;
   });
 
-  // Keep pinned to the bottom as content grows (new items, streaming text, expanding rows).
+  // Keep pinned to the bottom as content grows (new items, streaming text, expanding rows) and the
+  // view changes (composer, keyboard).
   $effect(() => {
     if (!content || !scroller) return;
     const el = scroller;
     const ro = new ResizeObserver(() => {
-      if (stick) el.scrollTop = el.scrollHeight;
+      if (stick) pin();
+      else extent = extentOf(el);
     });
     ro.observe(content);
+    ro.observe(el);
     return () => ro.disconnect();
+  });
+
+  // A sent message makes way for the stored one: at the tail again before the browser reports the
+  // jump in between as a scroll of the user's.
+  $effect(() => {
+    void pending.length;
+    void timeline.items.length;
+    if (untrack(() => stick)) void tick().then(() => stick && pin());
   });
 
   $effect(() => {
     if (timeline.loaded && scroller) {
-      void tick().then(() => scroller && (scroller.scrollTop = scroller.scrollHeight));
+      void tick().then(() => {
+        pin();
+        void fill();
+      });
     }
   });
+
+  /** A page of folded reports can be a few lines, with nothing to scroll that would load the next one. */
+  async function fill() {
+    for (let pages = 0; pages < 5 && scroller && timeline.hasMore && scroller.scrollHeight < scroller.clientHeight + 300; pages++) {
+      if (!(await timeline.loadOlder())) return;
+      await tick();
+    }
+  }
 
   /** Older pages loaded at most while looking for `at`, so a far-off moment cannot load everything. */
   const MAX_AT_PAGES = 20;
@@ -120,15 +152,15 @@
     }, 2600);
   }
 
-  let lastTop = 0;
-
   async function onscroll() {
     const el = scroller;
     if (!el) return; // scroll events can still fire while the view is torn down
-    // Content growth never moves scrollTop up, so only an upward scroll (the user) unpins.
+    // Content that shrinks (a fold closes) and a view that grows (the composer empties) move
+    // scrollTop up, too: only an upward scroll with nothing else changed is the user's and unpins.
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 40) stick = true;
-    else if (el.scrollTop < lastTop) stick = false;
+    else if (el.scrollTop < lastTop && extentOf(el) === extent) stick = false;
     lastTop = el.scrollTop;
+    extent = extentOf(el);
     if (el.scrollTop < 300 && timeline.hasMore && !timeline.loading) {
       const before = el.scrollHeight;
       const added = await timeline.loadOlder();
@@ -184,6 +216,8 @@
         {erroractions}
         freshUndo={agent.freshUndo}
         onkeepcontext={keepContext}
+        reading={!stick}
+        onunfold={() => (stick = false)}
         onsubagent={(item, s) => ui.showSubagent(agentKey, `${item.id}/${s.id}`, { agentId: agent.id, projectId: agent.projectId ?? undefined })}
       />
       {#each pending as e (e.id)}

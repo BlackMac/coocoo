@@ -471,7 +471,7 @@ impl Agents {
         let item = {
             let mut tl = agent.timeline.lock();
             let seq = tl.alloc();
-            let item = TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind, text: Some(text), tool: None, partial: false, images: Vec::new() };
+            let item = TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind, text: Some(text), tool: None, partial: false, images: Vec::new(), quiet: None };
             if let Err(err) = tl.upsert(&item) {
                 tracing::warn!(agent = %agent.id, %err, "timeline write failed");
             }
@@ -656,7 +656,7 @@ fn settle_after_crash(agent: &Agent, cut_off: bool) {
     if cut_off {
         let seq = tl.alloc();
         let text = format!("{}. Send a message to resume the session.", state::CUT_OFF);
-        let item = TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind: ItemKind::Error, text: Some(text), tool: None, partial: false, images: Vec::new() };
+        let item = TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind: ItemKind::Error, text: Some(text), tool: None, partial: false, images: Vec::new(), quiet: None };
         if let Err(err) = tl.upsert(&item) {
             tracing::warn!(agent = %agent.id, %err, "timeline write failed");
         }

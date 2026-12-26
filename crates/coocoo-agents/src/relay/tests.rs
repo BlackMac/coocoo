@@ -136,7 +136,7 @@ pub(crate) fn secret_request(agent: &Agent, id: &str) -> UiRequest {
 fn assistant(agent: &Agent, text: &str) {
     let mut tl = agent.timeline.lock();
     let seq = tl.alloc();
-    let item = TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind: ItemKind::Assistant, text: Some(text.into()), tool: None, partial: false, images: Vec::new() };
+    let item = TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind: ItemKind::Assistant, text: Some(text.into()), tool: None, partial: false, images: Vec::new(), quiet: None };
     tl.upsert(&item).unwrap();
 }
 

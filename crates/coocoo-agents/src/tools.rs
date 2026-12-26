@@ -1109,7 +1109,7 @@ impl ToolEnv {
         let text = preview(&required(&args, "summary")?, TASK_BYTES);
         let agents = self.agents.upgrade().ok_or_else(|| err("daemon is shutting down"))?;
         let agent = agents.get(&self.agent_id).map_err(|e| Box::new(e) as HostToolError)?;
-        let since = agent.timeline.lock().last_ts(ItemKind::User);
+        let since = agent.timeline.lock().last(ItemKind::User).map(|i| i.ts);
         let hint = agents.forum_hint(&agent, &text);
         agent.state.lock().summary.task = Some(TaskSummary { text, since });
         agents.changed(&agent);

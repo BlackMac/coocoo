@@ -11,14 +11,14 @@ use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::time::{Duration, Instant};
 
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, ApiError, ApiResult, SessionCut, SlashCommand, TodoPhase, TodoSummary, ToolWait, UiRequest};
+use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, ApiError, ApiResult, Quiet, SessionCut, SlashCommand, TodoPhase, TodoSummary, ToolWait, UiRequest};
 use omp_rpc::{Client, ImageContent, PromptStatus};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::outbox::Outbox;
 use crate::relay::RelayAgain;
-use crate::report::{About, Awaited, Held, Report, Topic, Trail};
+use crate::report::{About, Awaited, Held, Report, Stretch, Topic, Trail};
 use crate::timeline::Timeline;
 use crate::title::TitleFrom;
 
@@ -74,11 +74,13 @@ pub(crate) struct PendingPrompt {
     pub goes_on: bool,
     /// What it is about when it is no message of its own.
     pub topic: Option<Topic>,
+    /// How many reports it brings when all are of finished work, else 0.
+    pub reports: u32,
 }
 
 impl PendingPrompt {
     pub fn new(message: String, images: Option<Vec<ImageContent>>, delivery: Delivery) -> Self {
-        Self { message, images, delivery, watch: None, goes_on: false, topic: None }
+        Self { message, images, delivery, watch: None, goes_on: false, topic: None, reports: 0 }
     }
 }
 
@@ -326,6 +328,11 @@ pub(crate) struct State {
     pub working: Vec<String>,
     /// What it has read since its latest answer; `None`: not known.
     pub about: Option<About>,
+    /// What it does since its latest answer may be quiet ([`State::judge_quiet`]). Memory only: in
+    /// doubt it is for the user.
+    pub stretch: Option<Stretch>,
+    /// Its latest answer was; taken by [`crate::Agents::note_quiet`].
+    pub quiet_answer: Option<Quiet>,
     /// Answers kept back from those they are not about, for their next report.
     pub held: Vec<Held>,
     /// The same id of a message that is being accepted, until it is in the outbox.
@@ -390,6 +397,8 @@ impl State {
             relay_again: Vec::new(),
             working: Vec::new(),
             about: Some(About::default()),
+            stretch: None,
+            quiet_answer: None,
             held: Vec::new(),
             arriving: None,
             answered: None,
@@ -729,6 +738,7 @@ impl State {
     pub fn add_request(&mut self, request: UiRequest) {
         self.requests.retain(|r| r.id != request.id);
         self.requests.push(request);
+        self.stretch = None;
         self.sync();
     }
 

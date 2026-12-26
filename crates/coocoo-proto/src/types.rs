@@ -895,6 +895,21 @@ pub struct TimelineItem {
     /// got them (fetch with `agents.image`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<TimelineImage>,
+    /// On an agent's answer: everything from `quiet.from` up to it needs nothing from the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<Quiet>,
+}
+
+/// Reports of other agents and what the agent did and said about them, none of which is for the
+/// user (clients fold it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Quiet {
+    /// `seq` and `ts` of the message with the reports.
+    pub from: u64,
+    pub since: i64,
+    /// How many reports it brought.
+    pub reports: u32,
 }
 
 /// One image of a user message or tool result, stored under the agent's data directory.
