@@ -946,6 +946,10 @@ async fn agents_title_themselves_unless_somebody_did() {
     let card = f.ui.ok(None, "boards.cardStart", json!({ "projectId": f.hq, "cardId": card["id"] })).await;
     let schedule = f.ui.ok(None, "schedules.add", json!({ "projectId": f.hq, "name": "Nachtlauf", "prompt": "hi", "cron": "@daily" })).await;
     let run = f.ui.ok(None, "schedules.run", json!({ "projectId": f.hq, "scheduleId": schedule["id"] })).await;
+    // As many as a coordinator may run at once are at work: it could start none.
+    for agent in [&user["id"], &empty["id"], &given["id"], &card["agentId"], &run["lastRun"]["agentId"]] {
+        f.ui.idle(None, agent.as_str().unwrap()).await;
+    }
     let spawn = |args: Value| json!([{ "tool": "coocoo_spawn", "args": args }]);
     let there = parsed(&f.ui.result(None, &x, spawn(json!({ "prompt": "hi", "title": "Handed out" }))).await);
     let untitled = parsed(&f.ui.result(None, &x, spawn(json!({ "prompt": "hi there" }))).await);
