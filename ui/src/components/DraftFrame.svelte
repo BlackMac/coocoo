@@ -48,7 +48,7 @@
 {:else}
   <div class="draft">
     {@render page(false)}
-    {#if blocked}<p role="status">Drafts load nothing from the network. Something in this one was blocked.</p>{/if}
+    {#if blocked}<p role="status">Drafts load no content from the network. Something in this one was blocked.</p>{/if}
   </div>
 {/if}
 
