@@ -600,6 +600,8 @@ impl Agents {
             let mut st = agent.state.lock();
             st.take_process(Life::Crashed);
             st.summary.error = Some(message.clone());
+            // Nobody may be there: it was a schedule, or an answer that woke it.
+            st.summary.unread = true;
             st.sync();
         }
         self.run_ended(agent);

@@ -465,6 +465,29 @@ async fn a_client_that_asks_gets_it_once() {
     b.stop().await;
 }
 
+/// omp does not start (not installed, a broken update) for a schedule or an answer in the night.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_cannot_start_is_announced_at_once() {
+    let mut host = Host::new("one", &[("a", "hibernated", false)], json!([])).await;
+    let file = host.dir.join("config/config.toml");
+    let config = std::fs::read_to_string(&file).unwrap().replace("[agents]", "[agents]\nompPath = \"/nonexistent/omp\"");
+    assert!(config.contains("/nonexistent/omp"));
+    std::fs::write(&file, config).unwrap();
+    host.restart().await;
+    let phone = Phone::new().await;
+    phone.on(&host, None, PushPrefs::default());
+    let app = &host.daemon.app;
+    let _ = app.call(&app.detached_caller(), None, "agents.prompt", json!({ "id": "a", "message": "Hi" })).await;
+    for _ in 0..100 {
+        if !phone.got.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(phone.take().first().map(|p| p["title"].clone()), Some(json!("Agent failed")));
+    host.stop().await;
+}
+
 /// Devices of the version before: the new behaviour, and the first message the next morning.
 #[test]
 fn devices_from_before() {
