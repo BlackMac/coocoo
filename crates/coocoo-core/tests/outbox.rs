@@ -231,7 +231,7 @@ async fn sleeper(home: &Home) -> (Arc<Daemon>, Client, String) {
 }
 
 fn outbox(home: &Home, agent: &str) -> bool {
-    home.0.join("agents").join(agent).join("outbox.json").exists()
+    home.0.join("data/agents").join(agent).join("outbox.json").exists()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -322,6 +322,7 @@ async fn a_hibernated_agent_keeps_unread_messages_for_its_next_one() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let asleep = ui.status(&id, "hibernated").await;
     assert_eq!(asleep["queuedFollowUp"], json!(["2", "3"]));
+    assert!(outbox(&home, &id), "kept on disk");
     let removed = ui.ok("agents.removeQueued", json!({ "id": id, "queue": "followUp", "message": "2" })).await;
     assert_eq!(removed["removed"], true);
     ui.send(&id, &["4"]).await;
