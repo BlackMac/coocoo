@@ -34,6 +34,8 @@ pub(crate) struct Discovery {
     pub env_override: Option<OsString>,
     pub path_var: Option<OsString>,
     pub home: Option<PathBuf>,
+    /// Where macOS keeps the apps of all users.
+    pub mac_root: PathBuf,
     /// `(ProgramFiles, ProgramFiles(x86), LocalAppData)` roots on Windows.
     pub windows_roots: Vec<PathBuf>,
 }
@@ -49,6 +51,7 @@ impl Discovery {
             env_override: std::env::var_os("COOCOO_CHROME").filter(|v| !v.is_empty()),
             path_var: std::env::var_os("PATH"),
             home: home_dir(),
+            mac_root: "/Applications".into(),
             windows_roots,
         }
     }
@@ -100,7 +103,7 @@ impl Discovery {
         {
             return Some(found);
         }
-        let mut mac_roots = vec![PathBuf::from("/Applications")];
+        let mut mac_roots = vec![self.mac_root.clone()];
         if let Some(home) = &self.home {
             mac_roots.push(home.join("Applications"));
         }
@@ -361,6 +364,7 @@ mod tests {
             env_override: None,
             path_var: Some(std::env::join_paths([s.0.join("bin1"), s.0.join("bin2")]).unwrap()),
             home: Some(s.0.join("home")),
+            mac_root: s.0.join("Applications"),
             windows_roots: vec![],
         }
     }

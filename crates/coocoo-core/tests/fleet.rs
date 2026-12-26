@@ -357,7 +357,8 @@ async fn board_done_needs_the_commit() {
     assert_eq!((&result["commitSkipped"], &result["card"]["column"]), (&json!("not a git repository"), &json!("done")));
     std::fs::write(plain.join(".git"), "gitdir: /nonexistent/worktrees/gone\n").unwrap();
     let err = finish(&mut client, &id, "broken").await.unwrap_err();
-    assert!(err["message"].as_str().unwrap().contains("/nonexistent/worktrees/gone"), "{err}");
+    // What git says about it differs between its versions.
+    assert!(err["code"] == "conflict" && err["message"].as_str().unwrap().contains("git cannot use the repository of"), "{err}");
 
     daemon.shutdown().await;
 }

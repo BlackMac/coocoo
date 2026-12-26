@@ -757,7 +757,10 @@ fn triage_prompt(inbox: usize) -> String {
 /// in doing/done keep the agent that had them. A migrated file is renamed, not deleted.
 pub(crate) fn migrate_agent_boards(agents_root: &Path, boards_dir: &Path, project_of: impl Fn(&str) -> Option<(String, String)>) {
     let Ok(entries) = std::fs::read_dir(agents_root) else { return };
-    for entry in entries.flatten() {
+    // Not every file system lists in a fixed order; the cards should end up in the same one everywhere.
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let legacy = entry.path().join(LEGACY_FILE);
         if !legacy.is_file() {
             continue;
