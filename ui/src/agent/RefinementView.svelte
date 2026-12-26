@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { foreignImages } from '../lib/foreignImages';
   import { renderMarkdown } from '../lib/markdown';
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
@@ -53,7 +54,7 @@
     <NotebookPen size={12} /><strong>Refinement</strong>
     <span class="faint ellipsis">{r.agentTitle ? `by ${r.agentTitle} · ` : ''}{ago(r.at, now.value)} ago</span>
   </div>
-  <div class="md" class:clamped={clamp && !expanded} class:fade={clamp && !expanded && overflows} bind:this={mdEl}>{@html html}</div>
+  <div class="md" class:clamped={clamp && !expanded} class:fade={clamp && !expanded && overflows} bind:this={mdEl} use:foreignImages={{ html, of: `${card.id}:${r.at}` }}>{@html html}</div>
   {#if clamp && (overflows || expanded)}
     <button class="more" onclick={() => (expanded = !expanded)}>{expanded ? 'Show less' : 'Show all'}</button>
   {/if}
@@ -104,7 +105,7 @@
       {:else if !loaded[k]}
         <span class="faint">Not available</span>
       {:else if isHtml(a)}
-        <iframe srcdoc={loaded[k]} sandbox="allow-scripts allow-forms" title={a.name}></iframe>
+        <iframe srcdoc={loaded[k]} sandbox="allow-scripts" title={a.name}></iframe>
       {:else}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
         <img src={loaded[k]} alt={a.name} onclick={() => (actual = !actual)} />

@@ -3,6 +3,7 @@
   import { fleet } from '../lib/fleet.svelte';
   import { ui } from '../lib/ui.svelte';
   import type { AskAnswer, AskUiPayload, UiRequest, UiResponse } from '../lib/protocol';
+  import { foreignImages } from '../lib/foreignImages';
   import { formData, sanitizeForm } from '../lib/form';
   import { MessageSquareText, Check, KeyRound } from '../lib/icons';
   import SecretRequest from './SecretRequest.svelte';
@@ -126,7 +127,7 @@
       <button class="btn primary sm" disabled={!askReady || busy} onclick={() => submitAsk(p as AskUiPayload)}>Send answers</button>
     </div>
   {:else if p.method === 'form'}
-    <div class="form" bind:this={formHost}></div>
+    <div class="form" bind:this={formHost} use:foreignImages></div>
     <div class="actions">
       <button class="btn primary sm" disabled={busy} onclick={submitForm}>Send answer</button>
     </div>

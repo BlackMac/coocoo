@@ -1,6 +1,8 @@
 // `form` requests: the HTML `<form>` of omp's `ask` tool (or an extension's `ui.formDialog`),
 // rendered from an allowlist and answered with its data (`{ data }` by control name).
 
+import { fetches, heldImage } from './foreignImages';
+
 /** A control's submitted value; a boolean is a `<booldeck>` card's verdict. */
 export type FormValue = string | number | string[] | boolean;
 
@@ -26,10 +28,11 @@ const SVG_ATTRS = new Set([
 ]);
 const INPUT_TYPES = new Set(['text', 'radio', 'checkbox', 'number', 'date', 'email', 'url', 'time', 'datetime-local', 'month', 'week', 'range', 'tel', 'search', 'color']);
 /** SVG values may reference only local ids (`url(#arrow)`), never another document. */
-const SAFE_SVG_VALUE = /^(?!.*url\(\s*(?!['"]?#))[^<>]*$/i;
+const safeSvgValue = (value: string) => !/[<>]/.test(value) && !fetches(value);
 const SAFE_IMG = /^(https?:|data:image\/(png|jpe?g|gif|webp);)/i;
 
-/** The form's first `<form>` (or its whole body wrapped in one), with everything outside the allowlist removed. */
+/** The form's first `<form>` (or its whole body wrapped in one), with everything outside the allowlist removed.
+ *  Shown in an element with `use:foreignImages`, which loads the images from elsewhere after a tap. */
 export function sanitizeForm(html: string): HTMLFormElement {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const source = doc.querySelector('form') ?? doc.body;
@@ -63,12 +66,15 @@ function sanitizeNode(node: Node, inSvg: boolean): Node | null {
     const type = (el.getAttribute('type') ?? 'text').toLowerCase();
     if (!INPUT_TYPES.has(type)) return null;
   }
+  // An image from elsewhere waits for a tap; `el` is still in its own document, where nothing loads.
+  const held = tag === 'img' && heldImage(el);
+  if (held) return held;
   const out = svg ? document.createElementNS('http://www.w3.org/2000/svg', el.localName) : document.createElement(tag);
   for (const attr of Array.from(el.attributes)) {
     const name = attr.name.toLowerCase();
     if (name.startsWith('on')) continue;
     if (svg) {
-      if (SVG_ATTRS.has(name) && SAFE_SVG_VALUE.test(attr.value)) out.setAttribute(attr.name, attr.value);
+      if (SVG_ATTRS.has(name) && safeSvgValue(attr.value)) out.setAttribute(attr.name, attr.value);
     } else if (ATTRS.has(name)) out.setAttribute(name, attr.value);
     else if (name === 'src' && tag === 'img' && SAFE_IMG.test(attr.value.trim())) out.setAttribute('src', attr.value.trim());
   }

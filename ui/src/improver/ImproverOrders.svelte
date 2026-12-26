@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import { fleet } from '../lib/fleet.svelte';
   import { dateTime } from '../lib/format';
+  import { foreignImages } from '../lib/foreignImages';
   import { renderMarkdown } from '../lib/markdown';
   import { ui } from '../lib/ui.svelte';
   import type { ImproverOrder } from '../lib/protocol';
@@ -141,7 +142,10 @@
             {@const name = title(o.post)}
             {#if name}<button class="link" type="button" onclick={() => onpost(o.post!)}>About “{name}”</button>{/if}
           {/if}
-          {#if o.answer}<div class="md">{@html renderMarkdown(o.answer)}</div>{/if}
+          {#if o.answer}
+            {@const html = renderMarkdown(o.answer)}
+            <div class="md" use:foreignImages={{ html, of: o.id }}>{@html html}</div>
+          {/if}
         </li>
       {/each}
     </ul>

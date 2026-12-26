@@ -586,6 +586,57 @@ kbd,
 .md img {
   max-width: 100%;
 }
+/* An image from another address, until it is tapped (lib/foreignImages.ts); also in forms. */
+.md-image {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  max-width: 100%;
+  padding: 6px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r);
+  background: var(--bg-1);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 400;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+  cursor: default;
+}
+.md-image-acts {
+  display: inline-flex;
+  gap: 6px;
+}
+.md-image-alt {
+  color: var(--text);
+  unicode-bidi: isolate;
+}
+.md-image-host,
+.md-image-url {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+}
+.md-image-url:not([hidden]) {
+  display: block;
+  flex-basis: 100%;
+  max-height: 12em;
+  overflow-y: auto;
+  user-select: all;
+}
+.md-image-failed {
+  flex-basis: 100%;
+}
+.md-image-failed a {
+  color: var(--accent-text);
+}
+@media (max-width: 640px) {
+  .md-image .btn {
+    height: 36px;
+    padding: 0 12px;
+  }
+}
 .md-code {
   border: 1px solid var(--border);
   border-radius: var(--r);

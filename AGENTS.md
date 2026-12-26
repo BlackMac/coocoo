@@ -5,7 +5,7 @@
   `coocoo-cli`), Svelte 5 UI in `ui/`, wire protocol documented in `docs/PROTOCOL.md` (keep it and
   `README.md` in step with behaviour changes). `crates/omp-rpc` is vendored: see its `VENDORED.md`.
 - **Checks**: `cargo test -p <crate> -j 4`, `cargo clippy --workspace --exclude coocoo-desktop
-  --all-targets -j 4` (one known warning in `coocoo-core/src/push.rs`), `cd ui && npm run check`, `npm test` (Swarm view: numbers and layout).
+  --all-targets -j 4` (one known warning in `coocoo-core/src/push.rs`), `cd ui && npm run check`, `npm test` (Swarm view, Improver examples, what texts of agents may load).
   `cargo` may need `export PATH="$HOME/.cargo/bin:$PATH"`. The host has 16 GB: keep `-j 4`.
 - **Trying it out**: `cd ui && npm run build`, `cargo build -p coocoo-cli -j 4`, then
   `COOCOO_HOME=$PWD/target/<name>-home target/debug/coocoo token` (creates the config; never print

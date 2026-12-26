@@ -6,6 +6,7 @@
 
 <script lang="ts">
   import { fleet } from '../lib/fleet.svelte';
+  import { foreignImages } from '../lib/foreignImages';
   import { renderMarkdown } from '../lib/markdown';
   import { ThumbsDown, ThumbsUp } from '../lib/icons';
 
@@ -76,9 +77,10 @@
   {/if}
   <p class="text">{post.text}</p>
   {#if post.details}
+    {@const html = renderMarkdown(post.details)}
     <details>
       <summary>Details</summary>
-      <div class="md">{@html renderMarkdown(post.details)}</div>
+      <div class="md" use:foreignImages={{ html, of: post.id }}>{@html html}</div>
     </details>
   {/if}
   {#if !demo}

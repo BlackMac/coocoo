@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { foreignImages } from '../lib/foreignImages';
   import { renderMarkdown } from '../lib/markdown';
   import type { TimelineItem } from '../lib/protocol';
 
@@ -30,7 +31,7 @@
   $effect(() => () => clearTimeout(timer));
 </script>
 
-<div class="assistant md" class:partial={item.partial}>{@html html}</div>
+<div class="assistant md" class:partial={item.partial} use:foreignImages={{ html, of: item.id }}>{@html html}</div>
 
 <style>
   .assistant {

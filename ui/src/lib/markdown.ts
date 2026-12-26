@@ -2,6 +2,7 @@
 
 import DOMPurify from 'dompurify';
 import { Marked, type Tokens } from 'marked';
+import { holdForeign } from './foreignImages';
 
 const escape = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -30,23 +31,30 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
 });
 
 /** HTML in a text is allowed, but nothing that reaches beyond the text's own place: a `<style>` counts
- *  for the whole page, `style="position: fixed"` covers it, and a form sends what is typed anywhere. */
+ *  for the whole page, `style="position: fixed"` covers it, and a form sends what is typed anywhere.
+ *  Nor what fetches by being shown: `holdForeign` sees to `src` and SVG, the other ways are forbidden here.
+ *  `data-*` is the app's own (the address behind a placeholder), a text must not set it. */
 const LIMITS = {
-  ADD_ATTR: ['target'],
-  FORBID_TAGS: ['style', 'form', 'textarea', 'select', 'dialog'],
-  FORBID_ATTR: ['style'],
+  ADD_ATTR: ['target', 'data-copy'],
+  ALLOW_DATA_ATTR: false,
+  FORBID_TAGS: ['style', 'form', 'textarea', 'select', 'dialog', 'picture', 'track', 'image', 'feimage'],
+  FORBID_ATTR: ['style', 'srcset', 'background', 'poster'],
+  // Parsed in a document of its own, where nothing loads yet.
+  RETURN_DOM: true as const,
 };
 
 const cache = new Map<string, string>();
 const CACHE_MAX = 400;
 
-/** Renders markdown; results for finished items are memoized by `cacheKey`. */
+/** Renders markdown, to be shown in an element with `use:foreignImages`; results for finished items are memoized by `cacheKey`. */
 export function renderMarkdown(src: string, cacheKey?: string): string {
   if (cacheKey) {
     const hit = cache.get(cacheKey);
     if (hit !== undefined) return hit;
   }
-  const html = DOMPurify.sanitize(md.parse(src, { async: false }) as string, LIMITS);
+  const body = DOMPurify.sanitize(md.parse(src, { async: false }) as string, LIMITS) as HTMLElement;
+  holdForeign(body);
+  const html = body.innerHTML;
   if (cacheKey) {
     if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value!);
     cache.set(cacheKey, html);
@@ -57,7 +65,7 @@ export function renderMarkdown(src: string, cacheKey?: string): string {
 /** What a Markdown text says, on one line without its marks (previews). */
 export function markdownText(src: string, cacheKey?: string): string {
   const doc = new DOMParser().parseFromString(renderMarkdown(src, cacheKey), 'text/html');
-  for (const head of doc.querySelectorAll('.md-code-head')) head.remove();
+  for (const el of doc.querySelectorAll('.md-code-head, .md-image')) el.remove();
   // Cells and lines that nothing but their element separates.
   for (const el of doc.querySelectorAll('br, td, th')) el.after(' ');
   return (doc.body.textContent ?? '').replace(/\s+/g, ' ').trim();

@@ -182,7 +182,7 @@
       {:else if !src}
         <span class="faint">Not available</span>
       {:else if isHtml(current)}
-        <iframe srcdoc={src} sandbox="allow-scripts allow-forms" title={current.title}></iframe>
+        <iframe srcdoc={src} sandbox="allow-scripts" title={current.title}></iframe>
       {:else}
         <button class="shot" onclick={open} title="Open large"><img {src} alt={current.title} /></button>
       {/if}
@@ -236,7 +236,7 @@
       {:else if !src}
         <span class="faint">Not available</span>
       {:else if isHtml(current)}
-        <iframe srcdoc={src} sandbox="allow-scripts allow-forms" title={current.title}></iframe>
+        <iframe srcdoc={src} sandbox="allow-scripts" title={current.title}></iframe>
       {:else}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
         <img {src} alt={current.title} onclick={() => (actual = !actual)} />

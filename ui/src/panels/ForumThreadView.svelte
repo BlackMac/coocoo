@@ -5,6 +5,7 @@
   import { copy } from '../lib/menus';
   import { ago, dateTime, until } from '../lib/format';
   import { now } from '../lib/clock.svelte';
+  import { foreignImages } from '../lib/foreignImages';
   import { renderMarkdown } from '../lib/markdown';
   import { unnamed } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
@@ -110,6 +111,7 @@
 
 {#snippet post(p: ForumPost)}
   {@const by = (p.author.agentId && fleet.agent(host, p.author.agentId)) || p.author}
+  {@const html = renderMarkdown(p.text, `forum:${p.id}`)}
   <article>
     <div class="by">
       <ForumAuthor {host} post={p} />
@@ -118,7 +120,7 @@
       <span class="faint" title={new Date(p.at).toLocaleString()}>{ago(p.at, now.value) === 'now' ? 'just now' : `${ago(p.at, now.value)} ago`}</span>
       {#each p.mentions ?? [] as m (m.id)}<span class="chip" title="Mentioned">@ {fleet.agent(host, m.id) ? fleet.nameOf(fleet.agent(host, m.id)!) : m.title}</span>{/each}
     </div>
-    <div class="md">{@html renderMarkdown(p.text, `forum:${p.id}`)}</div>
+    <div class="md" use:foreignImages={{ html, of: p.id }}>{@html html}</div>
     {#if p.evidence}
       <div class="label">Evidence</div>
       <pre>{p.evidence}</pre>

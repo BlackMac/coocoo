@@ -7,6 +7,7 @@
   import { ui } from '../lib/ui.svelte';
   import { now } from '../lib/clock.svelte';
   import { ago, compact, cost, duration } from '../lib/format';
+  import { foreignImages } from '../lib/foreignImages';
   import { renderMarkdown } from '../lib/markdown';
   import { parseError } from '../lib/providerError';
   import { Dictation } from '../lib/speech.svelte';
@@ -467,7 +468,8 @@
               <div class="error">{parseError(sel.error).title}</div>
             {/if}
             {#if round.reply?.text}
-              <div class="md reply">{@html renderMarkdown(round.reply.text, round.reply.partial ? undefined : round.reply.id)}</div>
+              {@const html = renderMarkdown(round.reply.text, round.reply.partial ? undefined : round.reply.id)}
+              <div class="md reply" use:foreignImages={{ html, of: `${sel.id}:${round.reply.id}` }}>{@html html}</div>
             {:else if tl && !tl.loaded}
               <div class="faint">Loading…</div>
             {:else if selState !== 'working'}
