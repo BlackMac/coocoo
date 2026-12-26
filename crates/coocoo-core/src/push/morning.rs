@@ -125,6 +125,17 @@ impl PushSubscription {
         self.prefs.finished && self.morning().is_some()
     }
 
+    /// Whether it is pushed something of `kind` at once.
+    pub(super) fn wants(&self, kind: &str) -> bool {
+        !self.itself()
+            && match kind {
+                "needs_you" | "urgent" => self.prefs.needs_you,
+                "finished" => self.prefs.finished && !self.holds_finished(),
+                "failed" => self.prefs.finished,
+                _ => false,
+            }
+    }
+
     fn local(&self, now: i64) -> Zoned {
         let zone = self.prefs.time_zone.as_deref().and_then(|name| TimeZone::get(name).ok()).unwrap_or_else(TimeZone::system);
         Timestamp::from_millisecond(now).unwrap_or_default().to_zoned(zone)

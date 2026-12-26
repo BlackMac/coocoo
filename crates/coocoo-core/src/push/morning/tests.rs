@@ -177,10 +177,12 @@ impl Host {
     }
 
     fn event(&self, name: &str, data: Value) {
-        self.push().on_event_data(&self.daemon.host_id, name, &data, |id| format!("Agent {id}"));
+        let from = Source { host: &self.daemon.host_id, link: None, covers: &|_| false };
+        self.push().on_event_data(from, name, &data, |id| format!("Agent {id}"));
     }
 
     fn finishes(&self, id: &str) {
+        self.event("agent.updated", json!({ "id": id, "status": "running", "unread": false, "pendingRequests": 0 }));
         self.event("agent.updated", json!({ "id": id, "title": format!("Agent {id}"), "status": "idle", "unread": true, "pendingRequests": 0 }));
     }
 
@@ -199,6 +201,7 @@ async fn at_once(phone: &Phone) -> Vec<String> {
 }
 
 fn everything(host: &Host) {
+    host.event("agent.updated", json!({ "id": "e", "status": "running", "unread": false, "pendingRequests": 0 }));
     host.event("agent.request", json!({ "id": "r", "agentId": "a" }));
     host.event("needs.updated", json!({ "need": { "id": "u", "projectName": "P" }, "alert": true }));
     host.event("agent.updated", json!({ "id": "e", "title": "E", "status": "error", "unread": true, "pendingRequests": 0 }));
@@ -364,6 +367,56 @@ async fn one_message_over_two_linked_hosts() {
         a.stop().await;
         b.stop().await;
     }
+}
+
+/// A device registered with one host also hears at once of the hosts that one is linked to, and
+/// of each thing once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_once_from_linked_hosts() {
+    let a = Host::new("aa", &[], json!([])).await;
+    let b = Host::new("bb", &[("w", "hibernated", false)], json!([])).await;
+    a.link_to(&b).await;
+    let phone = Phone::new().await;
+    phone.on(&a, Some("key"), PushPrefs::default());
+    let emit = |host: &Host, name: &str, data: Value| host.daemon.app.emitter.emit(name, &data);
+    let ask = json!({ "id": "r", "agentId": "w" });
+    let turn = |id: &str, status: &str, unread: bool| json!({ "id": id, "title": format!("Agent {id}"), "status": status, "unread": unread, "pendingRequests": 0 });
+
+    emit(&b, "agent.request", ask.clone());
+    // The same question in a chat of the first host, and one in a chat there about a host it is
+    // not linked to.
+    emit(&a, "agent.request", json!({ "id": "c", "agentId": "x", "relay": { "agentId": "w", "requestId": "r", "hostId": "bb" } }));
+    emit(&b, "agent.request", json!({ "id": "d", "agentId": "w", "relay": { "agentId": "x", "requestId": "s", "hostId": "zz" } }));
+    emit(&b, "needs.updated", json!({ "need": { "id": "u", "projectName": "P" }, "alert": true }));
+    // Told once, however often the agent changes until somebody reads it.
+    for status in ["error", "error", "hibernated"] {
+        emit(&b, "agent.updated", turn("e", status, true));
+    }
+    emit(&b, "agent.updated", turn("f", "idle", true));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut got: Vec<[String; 3]> = phone.take().iter().map(|p| ["title", "body", "hash"].map(|k| p[k].as_str().unwrap().to_owned())).collect();
+    got.sort();
+    let expected = [
+        ["Agent failed", "Agent e", "#/a/bb/e"],
+        ["Agent needs you", "Agent w", "#/a/bb/w"],
+        ["Agent needs you", "Agent w", "#/a/bb/w"],
+        ["Urgent: needs you now", "P", "#/"],
+    ];
+    assert_eq!(got, expected);
+    assert!(a.push().subscriptions.lock()[0].held.contains("bb"), "the finished turn waits for the morning");
+
+    // Read, and failed again.
+    emit(&b, "agent.updated", turn("e", "running", false));
+    emit(&b, "agent.updated", turn("e", "error", true));
+    assert_eq!(at_once(&phone).await, ["Agent failed"]);
+
+    // Registered there as well: that host tells it what the device wants from it.
+    phone.on(&b, Some("key"), PushPrefs { finished: false, ..PushPrefs::default() });
+    emit(&b, "agent.request", ask);
+    emit(&b, "agent.updated", turn("g", "error", true));
+    assert_eq!(at_once(&phone).await, ["Agent failed", "Agent needs you"]);
+    a.stop().await;
+    b.stop().await;
 }
 
 /// Another device, or the same one that cannot be recognized, gets the message of each host.

@@ -1,8 +1,8 @@
 //! Web Push (`push.*`): VAPID-authorized push notifications to subscribed devices.
 //!
-//! A device registers on the daemon it talks to; each daemon pushes only its own agents'
-//! events (local-origin bus events), so a phone connected to two daemons gets every event
-//! exactly once and no daemon depends on another for delivery.
+//! A device registers on the daemon it talks to, and a subscription takes messages of that daemon
+//! alone (they are signed with its key). So a daemon also pushes the events of the hosts it is
+//! linked to, unless the device is registered there, too ([`pushed_by`]).
 //!
 //! At once go only events somebody's work waits for; finished turns are held back for the
 //! device's morning message ([`morning`]), unless it has none.
@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use web_push::{SubscriptionInfo, VapidSignatureBuilder, WebPushMessageBuilder};
 
 use crate::app::App;
+use crate::peer::PeerLink;
 
 mod morning;
 
@@ -55,6 +56,11 @@ const MAX_BODY: usize = 200;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Visible clients report every 30 s (`push.ack`); one that is silent for longer is gone.
 const PRESENT_FOR: Duration = Duration::from_secs(90);
+/// A linked host that has not said by then what a push needs to know is not waited for.
+const LINK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Who sends (VAPID `sub`). Apple refuses every message (403 `BadJwtToken`) when it is an
+/// address under `localhost`.
+const SENDER: &str = "https://coocoo.dev";
 
 /// One registered device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +162,15 @@ struct DeviceInfo {
     last_seen: i64,
 }
 
+/// The host an event is about.
+struct Source<'a> {
+    host: &'a str,
+    /// `None`: this one.
+    link: Option<&'a Arc<PeerLink>>,
+    /// Whether this daemon pushes the events of a host.
+    covers: &'a dyn Fn(&str) -> bool,
+}
+
 /// What happened, as the payload tells the service worker.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -181,6 +196,9 @@ pub(crate) struct Push {
     /// When a client last said that it is visible; pushes skip it (the tab already shows it).
     present: Mutex<HashMap<String, Instant>>,
     waits: Mutex<HashMap<String, morning::Wait>>,
+    /// Ended turns nobody has read yet (agent's route → kind): told once, not with every
+    /// `agent.updated`.
+    ended: Mutex<HashMap<String, &'static str>>,
     client: PushClient,
 }
 
@@ -205,21 +223,19 @@ impl Push {
             subscriptions: Mutex::new(subscriptions),
             present: Mutex::default(),
             waits: Mutex::default(),
+            ended: Mutex::default(),
             client: Client::builder(TokioExecutor::new()).build(https),
         })
     }
 
-    /// The background tasks: watch the bus for this daemon's agents, prune dead subscriptions,
-    /// send the morning messages.
+    /// The background tasks: watch the bus, prune dead subscriptions, send the morning messages.
     pub fn start(self: &Arc<Self>, app: &Arc<App>) {
         // Tests say what time it is.
         if !cfg!(test) {
             self.start_mornings(app);
         }
-        let (me, mut shutdown) = (self.clone(), app.shutdown.subscribe());
-        let agents = app.agents.clone();
+        let (me, app, mut shutdown) = (self.clone(), app.clone(), app.shutdown.subscribe());
         let mut bus = app.emitter.subscribe();
-        let host_id = app.host_id.clone();
         tokio::spawn(async move {
             let mut sweep = tokio::time::interval(SWEEP_EVERY);
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -231,7 +247,7 @@ impl Push {
                     _ = sweep.tick() => me.sweep(),
                     event = bus.recv() => {
                         match event {
-                            Ok(event) => me.on_event(&agents, &host_id, &event),
+                            Ok(event) => me.on_event(&app, &event),
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                             Err(_) => break,
                         }
@@ -241,56 +257,85 @@ impl Push {
         });
     }
 
-    /// One bus event. Only local-origin agent events: this daemon pushes its own agents.
-    fn on_event(self: &Arc<Self>, agents: &Arc<coocoo_agents::Agents>, host_id: &str, event: &BusEvent) {
-        if !event.local {
+    /// One bus event, of this daemon or relayed from a linked one.
+    fn on_event(self: &Arc<Self>, app: &Arc<App>, event: &BusEvent) {
+        if !matches!(event.name.as_str(), "agent.request" | "agent.updated" | "agent.removed" | "needs.updated") {
             return;
         }
         let data = match serde_json::from_str::<Value>(&event.json) {
-            Ok(v) => v.get("data").cloned().unwrap_or(Value::Null),
+            Ok(mut v) => v["data"].take(),
             Err(_) => return,
         };
-        let title_of = |id: &str| agents.summary(id).map(|s| s.title).unwrap_or_default();
-        self.on_event_data(host_id, event.name.as_str(), &data, title_of);
+        let covers = |app: &App, host: &str| host == app.host_id || app.peer(host).is_some_and(|l| l.info().online);
+        if event.local {
+            let title_of = |id: &str| app.agents.summary(id).map(|s| s.title).unwrap_or_default();
+            let from = Source { host: &app.host_id, link: None, covers: &|host| covers(app, host) };
+            return self.on_event_data(from, &event.name, &data, title_of);
+        }
+        let Some(link) = app.peer(&event.host) else { return };
+        if event.name != "agent.request" {
+            let from = Source { host: &event.host, link: Some(&link), covers: &|host| covers(app, host) };
+            return self.on_event_data(from, &event.name, &data, |_| String::new());
+        }
+        if self.subscriptions.lock().iter().all(PushSubscription::itself) {
+            return;
+        }
+        // Only that host knows the title of the agent that asks.
+        let (me, app, host) = (self.clone(), app.clone(), event.host.clone());
+        tokio::spawn(async move {
+            let detail = tokio::time::timeout(LINK_TIMEOUT, link.request("agents.get", json!({ "id": data["agentId"] }))).await;
+            let detail = detail.ok().and_then(Result::ok).and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok()).unwrap_or_default();
+            let title = detail["summary"]["title"].as_str().unwrap_or_default();
+            let from = Source { host: &host, link: Some(&link), covers: &|host| covers(&app, host) };
+            me.on_event_data(from, "agent.request", &data, |_| title.to_owned());
+        });
     }
 
     /// The event with the agent-title lookup already resolved (tests inject their own).
-    fn on_event_data(
-        self: &Arc<Self>,
-        host_id: &str,
-        name: &str,
-        data: &Value,
-        title_of: impl Fn(&str) -> String,
-    ) {
+    fn on_event_data(self: &Arc<Self>, from: Source, name: &str, data: &Value, title_of: impl Fn(&str) -> String) {
+        let host_id = from.host;
         match name {
             "agent.request" => {
                 let agent_id = data.get("agentId").and_then(Value::as_str).unwrap_or_default().to_owned();
-                // A copy passed on to another chat of this host: its original was pushed already.
-                let copy = data.get("relay").is_some_and(|r| r.is_object() && r.get("hostId").is_none_or(Value::is_null));
+                // A copy passed on to another chat (`hostId`: of another host than the one that
+                // asked): its original was pushed already.
+                let copy = data.get("relay").is_some_and(|r| r.is_object() && r["hostId"].as_str().is_none_or(from.covers));
                 if agent_id.is_empty() || copy {
                     return;
                 }
                 let title = title_of(&agent_id);
-                self.notify(host_id, "needs_you", &agent_id, agent_hash(host_id, &agent_id), &title);
+                self.notify(&from, "needs_you", &agent_id, agent_hash(host_id, &agent_id), &title);
             }
             // Only the project's name: what the entry says stays off the lock screen.
             "needs.updated" if data["alert"] == true => {
                 let text = |key: &str| data["need"][key].as_str().unwrap_or_default();
-                self.notify(host_id, "urgent", text("id"), "#/".to_owned(), text("projectName"));
+                self.notify(&from, "urgent", text("id"), "#/".to_owned(), text("projectName"));
+            }
+            "agent.removed" => {
+                self.ended.lock().remove(&agent_hash(host_id, data["id"].as_str().unwrap_or_default()));
             }
             "agent.updated" => {
                 let agent_id = data.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let unread = data.get("unread").and_then(Value::as_bool).unwrap_or(false);
                 let status = data.get("status").and_then(Value::as_str).unwrap_or_default();
                 let pending = data.get("pendingRequests").and_then(Value::as_u64).unwrap_or(0);
-                // The tab-notification's trigger: a turn ended (unread flips on) without an
-                // open request. `error` already flipped unread when the turn failed.
-                if agent_id.is_empty() || !unread || pending > 0 {
+                if agent_id.is_empty() {
+                    return;
+                }
+                let hash = agent_hash(host_id, &agent_id);
+                // A turn ended (unread flips on) without an open request. `error` already flipped
+                // unread when the turn failed.
+                if !unread || pending > 0 || matches!(status, "running" | "starting" | "stopped") {
+                    self.ended.lock().remove(&hash);
                     return;
                 }
                 let kind = if status == "error" { "failed" } else { "finished" };
+                let before = self.ended.lock().insert(hash.clone(), kind);
+                if before.is_some_and(|b| b == kind || kind == "finished") {
+                    return;
+                }
                 let title = data.get("title").and_then(Value::as_str).unwrap_or_default().to_owned();
-                self.notify(host_id, kind, &agent_id, agent_hash(host_id, &agent_id), &title);
+                self.notify(&from, kind, &agent_id, hash, &title);
             }
             _ => {}
         }
@@ -298,13 +343,13 @@ impl Push {
 
     /// Fan one notification about `id` (an agent, an entry of “Needs you”) out to every
     /// subscribed, non-present device that wants it now. It opens `hash`.
-    fn notify(self: &Arc<Self>, host_id: &str, kind: &str, id: &str, hash: String, title: &str) {
+    fn notify(self: &Arc<Self>, from: &Source, kind: &'static str, id: &str, hash: String, title: &str) {
         let subs = {
             let mut subs = self.subscriptions.lock();
             let mut held = false;
             if kind == "finished" {
                 for sub in subs.iter_mut().filter(|s| !s.itself() && s.holds_finished()) {
-                    held |= sub.held.insert(host_id.to_owned());
+                    held |= sub.held.insert(from.host.to_owned());
                 }
             }
             if held {
@@ -313,13 +358,7 @@ impl Push {
             subs.clone()
         };
         for sub in subs {
-            let wants = match kind {
-                "needs_you" | "urgent" => sub.prefs.needs_you,
-                "finished" => sub.prefs.finished && !sub.holds_finished(),
-                "failed" => sub.prefs.finished,
-                _ => false,
-            };
-            if !wants || sub.itself() || self.is_present(&sub.client_id) {
+            if !sub.wants(kind) || self.is_present(&sub.client_id) {
                 continue;
             }
             let (title_text, body) = notification_text(kind, sub.prefs.agent_names.then(|| title.trim()).unwrap_or(""));
@@ -330,10 +369,15 @@ impl Push {
                 tag: format!("{kind}:{id}"),
                 always: false,
             };
-            let me = self.clone();
+            let (me, link) = (self.clone(), from.link.cloned());
             tokio::spawn(async move {
+                if let (Some(link), Some(key)) = (link, &sub.device_key)
+                    && pushed_by(&link, key, kind).await
+                {
+                    return;
+                }
                 if let Err(err) = me.send(&sub, &payload).await {
-                    tracing::debug!(client = %sub.client_id, "push to a device failed: {err}");
+                    tracing::warn!(client = %sub.client_id, "push to a device failed: {err}");
                 }
             });
         }
@@ -359,7 +403,7 @@ impl Push {
         let mut sig = VapidSignatureBuilder::from_base64_no_sub(&self.vapid_private)
             .map_err(|e| e.to_string())?
             .add_sub_info(&info);
-        sig.add_claim("sub", "mailto:coocoo@localhost");
+        sig.add_claim("sub", SENDER);
         let signature = sig.build().map_err(|e| e.to_string())?;
         let mut builder = WebPushMessageBuilder::new(&info);
         builder.set_vapid_signature(signature);
@@ -395,7 +439,7 @@ impl Push {
                 Err("subscription expired".into())
             }
             200..=299 => Ok(()),
-            _ => Err(format!("push service answered {status}: {collected:?}")),
+            _ => Err(format!("push service answered {status}: {}", truncate(&String::from_utf8_lossy(&collected), MAX_BODY))),
         }
     }
 
@@ -519,10 +563,27 @@ impl Push {
             }
             "push.open" => self.open(app, params(p)?),
             "push.covered" => self.covered(app, params(p)?),
+            "push.pushes" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct P {
+                    device_key: String,
+                    kind: String,
+                }
+                let p: P = params(p)?;
+                ok(self.subscriptions.lock().iter().any(|s| s.device_key.as_ref() == Some(&p.device_key) && s.wants(&p.kind)))
+            }
             "push.poll" => self.poll(app, params(p)?, now_ms()).await,
             _ => Err(ApiError::unknown_method(method)),
         }
     }
+}
+
+/// Whether the linked host itself pushes `kind` to the device. In doubt it does not: rather two
+/// messages than none.
+async fn pushed_by(link: &PeerLink, device_key: &str, kind: &str) -> bool {
+    let ask = link.request("push.pushes", json!({ "deviceKey": device_key, "kind": kind }));
+    matches!(tokio::time::timeout(LINK_TIMEOUT, ask).await, Ok(Ok(raw)) if raw.get() == "true")
 }
 
 fn device_key(key: String) -> Option<String> {
@@ -661,13 +722,14 @@ mod tests {
 
         // The event the agents subsystem emits when an agent asks the user something.
         let data = json!({ "id": "r1", "agentId": "agent1", "method": "ask", "payload": {}, "createdAt": 1 });
-        push.on_event_data("e2ehost", "agent.request", &data, |id| format!("Title of {id}"));
+        let from = || Source { host: "e2ehost", link: None, covers: &|_| false };
+        push.on_event_data(from(), "agent.request", &data, |id| format!("Title of {id}"));
         // Passed on to another chat of the host: not a second time (the server answers once).
         let mut copy = data.clone();
         copy["relay"] = json!({ "agentId": "agent1", "agentTitle": "A", "requestId": "r1" });
-        push.on_event_data("e2ehost", "agent.request", &copy, |_| panic!("no second push"));
+        push.on_event_data(from(), "agent.request", &copy, |_| panic!("no second push"));
         // An entry of “Needs you” that is not urgent: no push at once.
-        push.on_event_data("e2ehost", "needs.updated", &json!({ "need": { "id": "n1", "projectName": "P" } }), |_| String::new());
+        push.on_event_data(from(), "needs.updated", &json!({ "need": { "id": "n1", "projectName": "P" } }), |_| String::new());
 
         let (method, body, vapid) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("push service was called").unwrap();
         server.abort();

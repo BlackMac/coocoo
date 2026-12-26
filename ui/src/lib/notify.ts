@@ -227,18 +227,16 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof w
   });
 }
 
-/** Shows a notification about `host` while the page is hidden, unless the daemon pushes it: that
- *  one pushes only what happens on its own host. */
-export function notify(title: string, body: string, hash: string, tag: string, host: string): void {
-  if (document.visibilityState === 'visible' || !notificationsEnabled()) return;
-  if (pushSubscription && host === fleet.homeId) return;
+/** Shows a notification while the page is hidden, unless the daemon pushes it. */
+export function notify(title: string, body: string, hash: string, tag: string): void {
+  if (document.visibilityState === 'visible' || !notificationsEnabled() || pushSubscription) return;
   show(title, body, hash, tag);
 }
 
 /** `notify` for a finished turn, which waits for the morning message if there is one. */
 export function notifyFinished(title: string, body: string, hash: string, tag: string, host: string): void {
-  if (!hold) return notify(title, body, hash, tag, host);
-  if (document.visibilityState === 'visible') return;
+  if (!hold) return notify(title, body, hash, tag);
+  if (document.visibilityState === 'visible' || pushSubscription) return;
   held.add(host);
   void poll();
 }
