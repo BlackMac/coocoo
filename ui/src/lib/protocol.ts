@@ -1738,6 +1738,7 @@ export interface Methods {
     Ok,
   ];
   'push.unsubscribe': [{ endpoint: string }, Ok];
+  'push.test': [{ endpoint: string }, Ok];
   'push.setPrefs': [{ clientId: string; prefs: Partial<PushPrefs> }, Ok];
   'push.poll': [{ clientId: string; device?: Device; prefs?: PushPrefs; deviceKey?: string; held?: string[] }, { hold: boolean; message: MorningMessage | null }];
   'push.devices': [Empty | undefined, PushDeviceInfo[]];

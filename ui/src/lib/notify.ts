@@ -186,6 +186,14 @@ async function disablePush(): Promise<void> {
   pushSubscription = null;
 }
 
+/** One message to this device, on the way all others take. */
+export async function sendTestPush(): Promise<void> {
+  const sub = pushSubscription ?? (await (await navigator.serviceWorker.getRegistration('/'))?.pushManager.getSubscription());
+  if (!sub) throw new Error('this device is not registered: switch notifications off and on again');
+  // The daemon waits 30 s for the push service.
+  await fleet.client!.call('push.test', { endpoint: sub.endpoint }, { timeout: 40_000 });
+}
+
 function sendPresence(): void {
   fleet.send('push.ack', { clientId: clientId(), visible: document.visibilityState === 'visible' });
 }

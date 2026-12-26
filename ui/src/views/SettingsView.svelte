@@ -2,7 +2,7 @@
   import { fleet } from '../lib/fleet.svelte';
   import { copyText } from '../lib/clipboard';
   import { bytes } from '../lib/format';
-  import { notificationsEnabled, notificationsSupported, pushAvailable, pushPrefs, pushRequiresInstall, setNotifications, setPushPrefs } from '../lib/notify';
+  import { notificationsEnabled, notificationsSupported, pushAvailable, pushPrefs, pushRequiresInstall, sendTestPush, setNotifications, setPushPrefs } from '../lib/notify';
   import { clientId } from '../lib/track';
   import type { HostInfo, InsightsSettings, NetworkInfo, PushDeviceInfo, PushPrefs } from '../lib/protocol';
   import { ui, type ThemePref } from '../lib/ui.svelte';
@@ -93,6 +93,19 @@
   async function toggleNotify(on: boolean) {
     notify = await setNotifications(on);
     if (on && !notify) ui.toast('error', 'Notifications are blocked', 'Allow them for this site in the browser settings.');
+  }
+
+  let testing = $state(false);
+  async function testPush() {
+    testing = true;
+    try {
+      await sendTestPush();
+      ui.toast('success', 'Test message sent', 'It should appear in a few seconds. If not, allow notifications for Coocoo in the settings of this device and check its focus mode.');
+    } catch (err) {
+      ui.error('The test message did not go out', err);
+    } finally {
+      testing = false;
+    }
   }
 
   // ─── Usage log: kept per host, so each online host is configured on its own ──────────────
@@ -455,6 +468,9 @@
               </div>
             {:else if pushAvailable()}
               <div class="ok-line"><span class="ok-dot"></span>This device receives push notifications — also while Coocoo is closed.</div>
+              {#if pushed.some((d) => d.clientId === myClientId)}
+                <div><button class="btn sm" disabled={testing} onclick={testPush}>{testing ? 'Sending…' : 'Send test message'}</button></div>
+              {/if}
               <div class="row">
                 <span class="lbl">Agent names in the notification</span>
                 <label class="switch"><input type="checkbox" checked={prefs.agentNames} onchange={(e) => changePrefs({ agentNames: e.currentTarget.checked })} /></label>

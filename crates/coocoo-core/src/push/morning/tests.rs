@@ -192,12 +192,54 @@ impl Host {
     }
 }
 
-/// Titles of what arrives at once, sorted.
-async fn at_once(phone: &Phone) -> Vec<String> {
+/// What arrives at once, `n` messages and no more: title, text and route, sorted.
+async fn arrive(phone: &Phone, n: usize) -> Vec<[String; 3]> {
+    for _ in 0..500 {
+        if phone.got.lock().len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let mut titles: Vec<String> = phone.take().iter().map(|p| p["title"].as_str().unwrap().to_owned()).collect();
-    titles.sort();
-    titles
+    let mut got: Vec<[String; 3]> = phone.take().iter().map(|p| ["title", "body", "hash"].map(|k| p[k].as_str().unwrap().to_owned())).collect();
+    got.sort();
+    got
+}
+
+/// The way to a host, which can be cut.
+struct Way {
+    url: String,
+    to: Arc<Mutex<Option<std::net::SocketAddr>>>,
+    cut: tokio::sync::watch::Sender<()>,
+}
+
+impl Way {
+    async fn to(host: &Host) -> Way {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let to = Arc::new(Mutex::new(Some(host.daemon.local_addr())));
+        let cut = tokio::sync::watch::Sender::new(());
+        let (target, cuts) = (to.clone(), cut.clone());
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let mut cut = cuts.subscribe();
+                let Some(addr) = *target.lock() else { continue };
+                tokio::spawn(async move {
+                    let mut far = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        _ = cut.changed() => {}
+                    }
+                });
+            }
+        });
+        Way { url, to, cut }
+    }
+}
+
+/// Titles of what arrives at once, `n` messages and no more, sorted.
+async fn at_once(phone: &Phone, n: usize) -> Vec<String> {
+    arrive(phone, n).await.into_iter().map(|[title, ..]| title).collect()
 }
 
 fn everything(host: &Host) {
@@ -225,7 +267,7 @@ async fn urgent_things_at_once_the_rest_in_the_morning() {
     let phone = Phone::new().await;
     phone.on(&host, None, PushPrefs::default());
     everything(&host);
-    assert_eq!(at_once(&phone).await, ["Agent failed", "Agent needs you", "Urgent: needs you now"]);
+    assert_eq!(at_once(&phone, 3).await, ["Agent failed", "Agent needs you", "Urgent: needs you now"]);
 
     host.at(EIGHT - 60_000).await;
     assert!(phone.take().is_empty(), "not before its time");
@@ -275,7 +317,7 @@ async fn without_a_morning_message_everything_comes_at_once() {
         let phone = Phone::new().await;
         phone.on(&host, None, prefs);
         everything(&host);
-        assert_eq!(at_once(&phone).await, ["Agent failed", "Agent needs you", "Ready for review", "Urgent: needs you now"]);
+        assert_eq!(at_once(&phone, 4).await, ["Agent failed", "Agent needs you", "Ready for review", "Urgent: needs you now"]);
         host.at(EIGHT).await;
         assert!(phone.take().is_empty());
         host.push().subscriptions.lock().clear();
@@ -286,7 +328,7 @@ async fn without_a_morning_message_everything_comes_at_once() {
     host.finishes("f");
     let p = json!({ "clientId": "phone", "prefs": { "atOnce": true } });
     host.push().dispatch(&host.daemon.app, "push.setPrefs", p).await.unwrap();
-    assert!(at_once(&phone).await.is_empty());
+    assert!(at_once(&phone, 0).await.is_empty());
     host.at(EIGHT).await;
     assert_eq!(phone.one(), "1 finished turn\n“Agent f”");
     host.at(EIGHT + DAY).await;
@@ -393,30 +435,124 @@ async fn at_once_from_linked_hosts() {
         emit(&b, "agent.updated", turn("e", status, true));
     }
     emit(&b, "agent.updated", turn("f", "idle", true));
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let mut got: Vec<[String; 3]> = phone.take().iter().map(|p| ["title", "body", "hash"].map(|k| p[k].as_str().unwrap().to_owned())).collect();
-    got.sort();
     let expected = [
         ["Agent failed", "Agent e", "#/a/bb/e"],
         ["Agent needs you", "Agent w", "#/a/bb/w"],
         ["Agent needs you", "Agent w", "#/a/bb/w"],
         ["Urgent: needs you now", "P", "#/"],
     ];
-    assert_eq!(got, expected);
+    assert_eq!(arrive(&phone, 4).await, expected);
     assert!(a.push().subscriptions.lock()[0].held.contains("bb"), "the finished turn waits for the morning");
 
     // Read, and failed again.
     emit(&b, "agent.updated", turn("e", "running", false));
     emit(&b, "agent.updated", turn("e", "error", true));
-    assert_eq!(at_once(&phone).await, ["Agent failed"]);
+    assert_eq!(at_once(&phone, 1).await, ["Agent failed"]);
 
     // Registered there as well: that host tells it what the device wants from it.
     phone.on(&b, Some("key"), PushPrefs { finished: false, ..PushPrefs::default() });
     emit(&b, "agent.request", ask);
     emit(&b, "agent.updated", turn("g", "error", true));
-    assert_eq!(at_once(&phone).await, ["Agent failed", "Agent needs you"]);
+    assert_eq!(at_once(&phone, 2).await, ["Agent failed", "Agent needs you"]);
     a.stop().await;
     b.stop().await;
+}
+
+/// A phone that is registered with one host only; that one and another are linked to each other,
+/// a third has an older Coocoo. Everything once: at once, and in the morning over all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_registration_for_all_hosts() {
+    let a = Host::new("aa", &[("f", "hibernated", true)], json!([])).await;
+    let b = Host::new("bb", &[("g", "hibernated", true), ("e", "error", true)], json!([])).await;
+    let way = Way::to(&b).await;
+    a.link(way.url.clone(), &b.daemon.token).await;
+    b.link_to(&a).await;
+    let (old, tell) = older_host().await;
+    a.link(old, "t").await;
+    let phone = Phone::new().await;
+    phone.on(&a, Some("key"), PushPrefs::default());
+    let failed = json!({ "id": "e", "title": "Agent e", "status": "error", "unread": true, "pendingRequests": 0 });
+    let finished = json!({ "id": "g", "title": "Agent g", "status": "idle", "unread": true, "pendingRequests": 0 });
+    let from_b = |name: &str, data: &Value| b.daemon.app.emitter.emit(name, data);
+
+    a.daemon.app.emitter.emit("needs.updated", &json!({ "need": { "id": "u", "projectName": "P" }, "alert": true }));
+    from_b("agent.updated", &failed);
+    from_b("agent.updated", &finished);
+    tell.send(json!({ "event": "agent.request", "host": "old", "data": { "id": "r", "agentId": "y" } }).to_string()).unwrap();
+    let expected = [["Agent failed", "Agent e", "#/a/bb/e"], ["Agent needs you", "Old two", "#/a/old/y"], ["Urgent: needs you now", "P", "#/"]];
+    assert_eq!(arrive(&phone, 3).await, expected);
+
+    let all = "2 agents wait for you, 3 finished turns\n“Agent e”, “Old two”\nOnly the agents of old (older Coocoo)";
+    b.at(EIGHT).await;
+    assert!(phone.take().is_empty(), "the phone is not registered there");
+    a.at(EIGHT).await;
+    assert_eq!(phone.one(), all);
+    for now in [EIGHT + 60_000, EIGHT + GRACE_MS, EIGHT + HOUR] {
+        a.at(now).await;
+        b.at(now).await;
+    }
+    assert!(phone.take().is_empty());
+
+    // The other host is away when the message is due, and back a minute later.
+    let link = a.daemon.app.peer("bb").unwrap();
+    let online = async |wanted: bool| {
+        for _ in 0..1500 {
+            if link.info().online == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("online is not {wanted}");
+    };
+    let addr = way.to.lock().take();
+    way.cut.send(()).unwrap();
+    online(false).await;
+    a.at(EIGHT + DAY).await;
+    assert!(phone.take().is_empty(), "it waits for the host");
+    *way.to.lock() = addr;
+    online(true).await;
+    a.at(EIGHT + DAY + 60_000).await;
+    assert_eq!(phone.one(), all);
+    // What was told before is not told again; what is new is.
+    from_b("agent.updated", &failed);
+    from_b("needs.updated", &json!({ "need": { "id": "v", "projectName": "Q" }, "alert": true }));
+    assert_eq!(arrive(&phone, 1).await, [["Urgent: needs you now", "Q", "#/"]]);
+    for now in [EIGHT + DAY + GRACE_MS, EIGHT + DAY + HOUR] {
+        a.at(now).await;
+        b.at(now).await;
+    }
+    assert!(phone.take().is_empty());
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The test message goes to the device that asks alone, also while it is looking, and says why it
+/// did not go out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_message() {
+    let host = Host::new("one", &[], json!([])).await;
+    let (phone, other) = (Phone::new().await, Phone::new().await);
+    phone.on(&host, None, PushPrefs { needs_you: false, finished: false, ..PushPrefs::default() });
+    other.on(&host, None, PushPrefs::default());
+    let test = async || {
+        let p = json!({ "endpoint": phone.url });
+        host.push().dispatch(&host.daemon.app, "push.test", p).await.map_err(|e| (e.code, e.message))
+    };
+    host.push().dispatch(&host.daemon.app, "push.ack", json!({ "clientId": "phone", "visible": true })).await.unwrap();
+    test().await.unwrap();
+    let got = phone.take();
+    assert_eq!((got.len(), &got[0]["title"], &got[0]["always"]), (1, &json!("Test message"), &json!(true)));
+
+    *phone.status.lock() = 403;
+    let (code, message) = test().await.unwrap_err();
+    assert_eq!(code, "unavailable");
+    assert!(message.starts_with("the push service refused the message: 403"), "{message}");
+    // The push service forgot the device, and then the host does.
+    *phone.status.lock() = 410;
+    assert!(test().await.unwrap_err().1.contains("off and on again"));
+    assert_eq!(test().await.unwrap_err().0, "not_found");
+    assert!(phone.take().is_empty() && other.take().is_empty());
+    host.stop().await;
 }
 
 /// Another device, or the same one that cannot be recognized, gets the message of each host.
@@ -441,15 +577,30 @@ async fn in_doubt_two_messages() {
     b.stop().await;
 }
 
-/// A daemon of a version before `push.open`, with one agent that finished and one that waits.
-async fn older_host() -> String {
+/// A daemon of a version before `push.open`, with one agent that finished and one that waits. It
+/// sends the events it is given.
+async fn older_host() -> (String, tokio::sync::broadcast::Sender<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let tell = tokio::sync::broadcast::Sender::new(8);
+    let events = tell.clone();
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
+            let mut events = events.subscribe();
             tokio::spawn(async move {
                 let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                loop {
+                    let text = tokio::select! {
+                        Ok(event) = events.recv() => {
+                            ws.send(Message::text(event)).await.unwrap();
+                            continue;
+                        }
+                        message = ws.next() => match message {
+                            Some(Ok(Message::Text(text))) => text,
+                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                            _ => return,
+                        },
+                    };
                     let request: Value = serde_json::from_str(&text).unwrap();
                     let answer = match request["method"].as_str().unwrap() {
                         "system.hello" => json!({ "result": { "protocol": 1, "host": { "id": "old", "name": "old", "kind": "local", "online": true, "version": "0.26.0" }, "hosts": [] } }),
@@ -458,6 +609,7 @@ async fn older_host() -> String {
                             { "id": "x", "title": "Old one", "status": "idle", "unread": true, "pendingRequests": 0, "lastActivityAt": 1 },
                             { "id": "y", "title": "Old two", "status": "waiting", "unread": false, "pendingRequests": 1, "lastActivityAt": 1 },
                         ] }),
+                        "agents.get" => json!({ "result": { "summary": { "id": "y", "title": "Old two" } } }),
                         method => json!({ "error": { "code": "unknown_method", "message": method } }),
                     };
                     let mut answer = answer;
@@ -467,7 +619,7 @@ async fn older_host() -> String {
             });
         }
     });
-    url
+    (url, tell)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -475,7 +627,7 @@ async fn hosts_that_are_away_or_older_are_named() {
     let a = Host::new("aa", &[("f", "hibernated", true)], json!([])).await;
     let b = Host::new("bb", &[("g", "hibernated", true)], json!([])).await;
     a.link_to(&b).await;
-    a.link(older_host().await, "t").await;
+    a.link(older_host().await.0, "t").await;
     a.loses(&b).await;
     let (phone, private) = (Phone::new().await, Phone::new().await);
     phone.on(&a, None, PushPrefs::default());

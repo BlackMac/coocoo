@@ -61,6 +61,7 @@ const LINK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Who sends (VAPID `sub`). Apple refuses every message (403 `BadJwtToken`) when it is an
 /// address under `localhost`.
 const SENDER: &str = "https://coocoo.dev";
+const EXPIRED: &str = "the push service no longer knows this device: switch notifications off and on again on it";
 
 /// One registered device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +394,22 @@ impl Push {
         }
     }
 
+    /// `push.test`: one message to one device, whatever it wants and whether it is looking.
+    async fn test(&self, endpoint: &str) -> ApiResult<Value> {
+        let sub = self.subscriptions.lock().iter().find(|s| !s.itself() && s.endpoint == endpoint).cloned();
+        let sub = sub.ok_or_else(|| ApiError::new("not_found", "this device is not registered: switch notifications off and on again"))?;
+        let payload = Payload {
+            title: "Test message".to_owned(),
+            body: "Notifications of Coocoo reach this device.".to_owned(),
+            hash: "#/settings".to_owned(),
+            tag: "test".to_owned(),
+            always: true,
+        };
+        self.send(&sub, &payload).await.map_err(ApiError::unavailable)?;
+        Ok(json!({}))
+    }
+
+    /// The error says what went wrong in words for the user.
     async fn send(&self, sub: &PushSubscription, payload: &Payload) -> Result<(), String> {
         tokio::time::timeout(SEND_TIMEOUT, self.post(sub, payload)).await.map_err(|_| "the push service did not answer".to_owned())?
     }
@@ -423,7 +440,7 @@ impl Push {
             req = req.header(name.as_str(), value.as_bytes());
         }
         let req = req.body(http_body_util::Full::new(hyper::body::Bytes::from(body))).map_err(|e| e.to_string())?;
-        let response = self.client.request(req).await.map_err(|e| e.to_string())?;
+        let response = self.client.request(req).await.map_err(|e| format!("the push service cannot be reached: {e}"))?;
         let status = response.status();
         let body = response.into_body();
         let collected = BodyExt::collect(body)
@@ -436,10 +453,10 @@ impl Push {
                 let mut subs = self.subscriptions.lock();
                 subs.retain(|s| s.endpoint != sub.endpoint);
                 self.save(&subs);
-                Err("subscription expired".into())
+                Err(EXPIRED.to_owned())
             }
             200..=299 => Ok(()),
-            _ => Err(format!("push service answered {status}: {}", truncate(&String::from_utf8_lossy(&collected), MAX_BODY))),
+            _ => Err(format!("the push service refused the message: {status} {}", truncate(&String::from_utf8_lossy(&collected), MAX_BODY)).trim_end().to_owned()),
         }
     }
 
@@ -512,6 +529,14 @@ impl Push {
                 subs.retain(|s| s.endpoint != p.endpoint);
                 self.save(&subs);
                 ok(json!({}))
+            }
+            "push.test" => {
+                #[derive(Deserialize)]
+                struct P {
+                    endpoint: String,
+                }
+                let p: P = params(p)?;
+                self.test(&p.endpoint).await
             }
             "push.setPrefs" => {
                 #[derive(Deserialize)]
