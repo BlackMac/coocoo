@@ -26,9 +26,11 @@ mod handoff;
 mod image;
 mod improver;
 pub mod intros;
+mod kept;
 mod long_message;
 mod mailbox;
 mod mapper;
+mod needs;
 mod outbox;
 mod own_name;
 mod process;
@@ -141,6 +143,8 @@ pub struct Agents {
     schedules_file: PathBuf,
     /// The host's Forum ([`forum`]).
     forum: parking_lot::Mutex<forum::Forum>,
+    /// What agents need from the user ([`needs`]).
+    needs: parking_lot::Mutex<needs::Needs>,
     /// Wakes the scheduler when the schedules, the coordinators or the Forum change.
     schedule_wake: Arc<tokio::sync::Notify>,
     /// Every project's coordinator (`coordinators.*`), persisted in `coordinators_file`.
@@ -230,6 +234,7 @@ impl Agents {
             schedules: parking_lot::Mutex::new(schedules),
             schedules_file,
             forum: parking_lot::Mutex::new(forum::Forum::load(&paths.data_dir)),
+            needs: parking_lot::Mutex::new(needs::Needs::load(&paths.data_dir)),
             schedule_wake: Arc::new(tokio::sync::Notify::new()),
             coordinators: parking_lot::Mutex::new(coordinators),
             coordinators_file,
@@ -297,7 +302,7 @@ impl Agents {
         self.agents.read().get(id).map(|agent| agent.summary())
     }
 
-    /// `agents.*`, `boards.*`, `schedules.*`, `forum.*`, `coordinators.*`, `fleet.*`, `improver.*` and `secrets.*`.
+    /// `agents.*`, `boards.*`, `schedules.*`, `forum.*`, `needs.*`, `coordinators.*`, `fleet.*`, `improver.*` and `secrets.*`.
     pub async fn dispatch(self: &Arc<Self>, method: &str, params: Value) -> ApiResult<Value> {
         self.runtime.get_or_init(Handle::current);
         self.handle_method(method, params).await
@@ -312,9 +317,9 @@ impl Agents {
             .collect()
     }
 
-    /// Persist state and stop every omp process (sessions stay resumable). After
-    /// [`Agents::drain`], agents still in a turn or dialog are marked to be told on the next
-    /// start that the restart cut them off.
+    /// Persist state and stop every omp process (sessions stay resumable). Open dialogs are kept
+    /// ([`kept`]). After [`Agents::drain`], agents still in a turn are marked to be told on the
+    /// next start that the restart cut them off; so are, in any case, those whose dialog goes.
     pub async fn shutdown(&self) {
         let draining = self.draining.load(Ordering::Acquire);
         let agents: Vec<Arc<Agent>> = self.agents.read().values().cloned().collect();
@@ -325,10 +330,14 @@ impl Agents {
                 if !matches!(st.life, Life::Live | Life::Starting) {
                     continue;
                 }
-                if draining && (st.busy() || !st.requests.is_empty()) {
+                let (busy, asked) = (st.busy(), !st.requests.is_empty());
+                let (proc, requests) = st.take_process(Life::Hibernated);
+                let gone = st.keep_dialogs(requests);
+                // One that only waits for the user goes on with the answer.
+                if !gone.is_empty() || (draining && busy && !asked) {
                     st.restart = Some(RestartMark::Interrupted);
                 }
-                st.take_process(Life::Hibernated)
+                (proc, gone)
             };
             for request in &requests {
                 self.request_closed(&agent, request, relay::End::Shutdown);
@@ -622,11 +631,14 @@ fn load_agents(root: &Path) -> HashMap<String, Arc<Agent>> {
         let before = meta.summary.status;
         let mut state = State::from_meta(meta);
         state.outbox = outbox::load(&dir);
-        let rewrite = state.summary.status != before;
+        state.drop_answered();
+        // An agent that waits may have been stopped in order or not; its `ask` call is over.
+        let rewrite = state.summary.status != before || before == coocoo_proto::AgentStatus::Waiting;
+        let cut_off = state.life == Life::Crashed && state::cut_off(before);
         let agent = Arc::new(Agent::new(dir, state));
         if rewrite {
             // The previous daemon died with this agent's process: nothing finished its items.
-            settle_after_crash(&agent, state::cut_off(before));
+            settle_after_crash(&agent, cut_off);
             write_meta(&agent);
         }
         agents.insert(agent.id.clone(), agent);

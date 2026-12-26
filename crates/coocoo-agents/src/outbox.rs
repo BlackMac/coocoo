@@ -67,6 +67,10 @@ pub(crate) struct Outgoing {
     /// It counts in `State::outstanding`.
     #[serde(skip)]
     pub reserved: bool,
+    /// Whoever left it has not noted yet that it is here ([`Agents::leave_message`]): not sent
+    /// before that. The next daemon sends it in any case.
+    #[serde(skip)]
+    parked: bool,
     /// The running process has it.
     #[serde(skip)]
     flight: Option<Flight>,
@@ -127,9 +131,45 @@ impl Outbox {
     pub fn push(&mut self, prompt: PendingPrompt, first: bool) -> String {
         let id = new_id();
         let PendingPrompt { message, images, delivery, watch, goes_on, topic } = prompt;
-        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, topic, reserved: true, flight: None };
+        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, topic, reserved: true, parked: false, flight: None };
         self.0.insert(if first { 0 } else { self.0.len() }, entry);
         id
+    }
+
+    /// Add a message under the fixed `id`, held back until [`Outbox::release`]. `false`: it is here
+    /// already.
+    pub fn leave(&mut self, id: &str, message: String) -> bool {
+        if self.has(id) {
+            return false;
+        }
+        let entry = Outgoing {
+            id: id.to_owned(),
+            message,
+            images: None,
+            delivery: Delivery::FollowUp,
+            tries: 0,
+            sent: None,
+            stopped: false,
+            watch: None,
+            goes_on: false,
+            topic: None,
+            reserved: false,
+            parked: true,
+            flight: None,
+        };
+        self.0.push(entry);
+        true
+    }
+
+    /// The message `id` may go out now; its text, unless it was not held back.
+    pub fn release(&mut self, id: &str) -> Option<String> {
+        let entry = self.get(id).filter(|e| e.parked)?;
+        entry.parked = false;
+        Some(entry.message.clone())
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.0.iter().any(|e| e.id == id)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -179,12 +219,12 @@ impl Outbox {
         if self.held() {
             return None;
         }
-        self.0.iter_mut().find(|e| e.flight.is_none())
+        self.0.iter_mut().find(|e| e.flight.is_none() && !e.parked)
     }
 
     /// Messages no process has, which must not wait for the next one the agent gets.
     pub fn due(&self) -> bool {
-        self.0.iter().any(|e| e.flight.is_none() && !e.stopped)
+        self.0.iter().any(|e| e.flight.is_none() && !e.stopped && !e.parked)
     }
 
     /// `id` goes to omp as `text` in the command `request`; `opening`: the agent is in no turn.
@@ -390,22 +430,25 @@ pub(crate) fn load(dir: &Path) -> Outbox {
 
 /// Write `outbox.json` from the current state (blocking).
 pub(crate) fn save(agent: &Agent) {
+    if let Err(err) = try_save(agent) {
+        tracing::warn!(agent = %agent.id, %err, "failed to persist the outbox");
+    }
+}
+
+pub(crate) fn try_save(agent: &Agent) -> std::io::Result<()> {
     let _guard = agent.outbox_write.lock();
     let entries = {
         let st = agent.state.lock();
         if st.deleted {
-            return;
+            return Ok(());
         }
         st.outbox.0.clone()
     };
     let path = agent.dir.join(FILE);
-    let done = if entries.is_empty() {
+    if entries.is_empty() {
         std::fs::remove_file(&path).or_else(|err| if err.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(err) })
     } else {
         write_json_atomic(&path, &entries)
-    };
-    if let Err(err) = done {
-        tracing::warn!(agent = %agent.id, %err, "failed to persist the outbox");
     }
 }
 

@@ -1170,6 +1170,52 @@ impl ToolEnv {
         Ok(HostToolOutput::Text(crate::forum::written_text(action, &result)))
     }
 
+    /// `coocoo_needs_you`: the user's list of what waits for them.
+    fn needs_you(&self, args: Map<String, Value>) -> ToolResult {
+        const FIELDS: &[&str] = &["title", "reason", "options", "recommended", "link", "due", "pr", "cardId", "urgent", "tellWhenDone"];
+        let action = required(&args, "action")?;
+        let (method, keys, own): (_, &[&str], &[&str]) = match action.as_str() {
+            "list" => ("needs.list", &[], &[]),
+            "add" => ("needs.add", FIELDS, &["kind", "projectId", "host"]),
+            "update" => ("needs.update", FIELDS, &["id"]),
+            "close" => ("needs.close", &[], &["id", "note"]),
+            other => return Err(err(format!("unknown action `{other}` (list, add, update, close)"))),
+        };
+        let mut params = json!({});
+        for (key, value) in args.iter().filter(|(key, value)| !value.is_null() && *key != "action") {
+            if !keys.contains(&key.as_str()) && !own.contains(&key.as_str()) {
+                return Err(err(format!("nothing stored: `{key}` does not go with action `{action}`")));
+            }
+            // Some models fill every field: an empty one says nothing about a new entry.
+            if action == "add" && (value == "" || value.as_array().is_some_and(Vec::is_empty)) {
+                continue;
+            }
+            params[key] = value.clone();
+        }
+        let own_project = params.get("projectId").is_none();
+        let done = if method == "needs.list" {
+            String::new()
+        } else {
+            let need = self.call(None, method, params)?;
+            let (id, title) = (need["id"].as_str().unwrap_or("?"), need["title"].as_str().unwrap_or_default());
+            match action.as_str() {
+                "add" => {
+                    let fleet = self.agents.upgrade().is_some_and(|agents| agents.is_fleet_coordinator(&self.agent_id));
+                    format!(
+                        "Added to the user's list as need {id}: “{title}”. It stays there until it is settled{}; do not repeat it in your answer beyond a mention.{}\n\n",
+                        if need["kind"] == "decision" { ", and the answer comes to you as a message" } else { "" },
+                        if fleet && own_project { " It is filed under your own project: if it is about another one, close it and add it again with `projectId` and `host`." } else { "" }
+                    )
+                }
+                "update" => format!("Changed need {id}: “{title}”.\n\n"),
+                _ if need["closed"].is_null() => format!("Noted that need {id} is solved: “{title}”. As it is urgent, it stays until the user has seen that.\n\n"),
+                _ => format!("Closed need {id}: “{title}”.\n\n"),
+            }
+        };
+        let open = self.call(None, "needs.list", json!({}))?;
+        Ok(HostToolOutput::Text(crate::needs::tool_text(&done, &open)))
+    }
+
     /// `coocoo_secret_request`: the user types the value into a dialog; the agent only learns
     /// where it went.
     fn secret_request(&self, args: Map<String, Value>, ctx: &HostToolContext) -> ToolResult {
@@ -2450,6 +2496,41 @@ Without a column the card goes to the bottom of todo: use that only for work the
             |env, args, _| env.insights(args),
         ),
     ];
+    if improver.is_none() {
+        tools.push(tool(
+            "coocoo_needs_you",
+            "Needs you",
+            NEEDS_DOC,
+            with(
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "add", "update", "close"] },
+                        "id": { "type": "string", "description": "update, close: the entry." },
+                        "kind": { "type": "string", "enum": ["decision", "todo"], "description": "add: `decision` has `options`; `todo` is something only the user can do." },
+                        "title": { "type": "string", "description": "The question or task itself, in the user's language, at most 120 characters. Understandable without your chat." },
+                        "reason": { "type": "string", "description": "One sentence: why, and for a decision why you recommend what you do. At most 240 characters." },
+                        "options": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 4, "description": "decision: the answers to choose from, a few words each. The user can also write their own." },
+                        "recommended": { "type": "string", "description": "decision: the option you would take, word for word." },
+                        "link": { "type": "string", "description": "http(s) address where the user does or reads it." },
+                        "due": { "type": "string", "description": "YYYY-MM-DD, only if there really is a date. The entry comes to the front on that day." },
+                        "pr": { "type": "string", "description": "Address of a GitHub pull request the user is to merge: the entry closes with it." },
+                        "cardId": { "type": "string", "description": "Card of your project's board: the entry closes when it is done." },
+                        "urgent": { "type": "string", "description": "Only for what does harm if the user sees it hours later: why. It interrupts them at once." },
+                        "tellWhenDone": { "type": "boolean", "description": "todo: you go on once it is done, so you get a message then. Else nobody tells you." },
+                        "note": { "type": "string", "description": "close: how it was settled." }
+                    },
+                    "required": ["action"],
+                    "additionalProperties": false
+                }),
+                json!({
+                    "projectId": { "type": "string", "description": "add: the project it is about, when not yours." },
+                    "host": { "type": "string", "description": "add: that project's host, when not this one." }
+                }),
+            ),
+            |env, args, _| env.needs_you(args),
+        ));
+    }
     if forum {
         tools.extend([
             tool(
@@ -2826,6 +2907,10 @@ When you need a secret (API key, token, password, private key), never ask for it
 Never print, echo, log or re-encode (base64, hex, substrings) a secret's value, also not from env vars or .env files. \
 A later task in this chat may start in a fresh session that does not see this conversation: when you learn something about the project that later work needs (how to build, test and deploy it, conventions, what the user prefers), add it in a few words to `AGENTS.md` in the project root, which every session reads, and keep that file short.")
 }
+
+const NEEDS_DOC: &str = "The user's list “Needs you”: decisions and tasks of all projects in one place. Add what still needs the user when you end your turn: a decision (offer answers and recommend one) or a to-do only they can do. It stays until it is settled, survives restarts, and the answer comes back to you as a message. \
+Not for: what you need before you can go on (`ask`), open dialogs (listed by themselves), secrets, and mere information, progress or finished work (that belongs in your answer). \
+Change your entry when something is new, close it when it is settled some other way; look at the list first, one matter is one entry.";
 
 const SECRET_REQUEST_DOC: &str = "Ask the user for a secret (API key, token, password, private key) without seeing it: the user types it into a Coocoo dialog, and Coocoo stores it for your project and gives it to every agent of the project as the env var $NAME (optionally also written into a file in your directory, kept out of git). \
 You never get the value: omp shows a placeholder wherever it appears in output, and commands you write with that placeholder or $NAME run with the real value. Never ask for secrets in the chat or with `ask`, and never print, echo or re-encode (base64, hex, substrings) the value. \

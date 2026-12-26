@@ -830,6 +830,9 @@ fn request_timeout(method: &str) -> Duration {
         "git.outgoing",
         "git.prCreate",
         "git.prStatus",
+        "git.prState",
+        // Asks GitHub for every pull request of an open entry.
+        "needs.check",
         "git.prMerge",
         "git.diff",
         "git.worktreeCreate",

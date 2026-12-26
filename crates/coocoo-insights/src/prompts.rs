@@ -134,13 +134,14 @@ fn utf16(text: &str) -> u64 {
 }
 
 /// `text` without the notes Coocoo puts in front of a message: the handoff of a fresh session
-/// (outermost), mentions in the Forum and a coordinator's new name.
+/// (outermost), mentions in the Forum, a coordinator's new name and a question still open.
 pub fn without_notes(text: &str) -> &str {
-    const NOTES: [(&str, &str); 3] = [
+    const NOTES: [(&str, &str); 4] = [
         ("[Coocoo handoff: ", "[End of the handoff; the user's message follows.]"),
         ("[Coocoo Forum: ", "[End of the Forum notice; the message to you follows.]"),
         // Not what a coordinator is told in a turn, which goes on behind it on the same line.
         (RENAMED, "”.]\n\n"),
+        ("[Coocoo: the user has not answered yet what you asked before Coocoo restarted (", "do not ask it again.]\n\n"),
     ];
     NOTES.iter().fold(text, |text, (open, close)| match text.find(close) {
         Some(at) if text.starts_with(open) => text[at + close.len()..].trim_start(),
@@ -160,12 +161,14 @@ fn is_automatic(text: &str) -> bool {
         ("[Order from the user in the Improver's feed", "]"),
         ("[Report from agent “", "]"),
     ];
-    const OPENINGS: [&str; 11] = [
+    const OPENINGS: [&str; 13] = [
         "[Coocoo daily round]",
         "[Coocoo Forum: ",
         RENAMED,
         "Coocoo is restarting (its daemon is being redeployed)",
         "Coocoo has restarted and is back. ",
+        "[Coocoo: the user's answer to what you asked before Coocoo restarted]",
+        "[From the user's list “Needs you”: ",
         "Coocoo restarted your session: the secret",
         "Another Coocoo agent now works in your working copy (",
         "Work on this card from the project's Kanban board (card id",

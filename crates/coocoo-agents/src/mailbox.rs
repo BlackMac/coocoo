@@ -321,9 +321,15 @@ impl Agents {
         });
     }
 
-    /// After a start: the dialogs behind requests passed on elsewhere died with the daemon.
+    /// After a start: some dialogs behind requests passed on elsewhere died with the daemon.
     pub(crate) fn remote_relays_after_restart(&self) {
-        let relays = std::mem::take(&mut self.mail.lock().relays);
+        let open = self.dialogs_open();
+        let relays: Vec<RemoteRelay> = {
+            let mut mail = self.mail.lock();
+            let (kept, gone) = std::mem::take(&mut mail.relays).into_iter().partition(|r| open.contains(&(r.agent_id.clone(), r.request_id.clone())));
+            mail.relays = kept;
+            gone
+        };
         if relays.is_empty() {
             return;
         }

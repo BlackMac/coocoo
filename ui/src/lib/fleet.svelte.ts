@@ -19,6 +19,7 @@ import type {
   ImageInput,
   Method,
   ModelInfo,
+  Need,
   ParamsOf,
   Project,
   ProviderUsage,
@@ -33,8 +34,9 @@ import type {
   WaitTarget,
 } from './protocol';
 import { href } from './router.svelte';
-import { seconds } from './clock.svelte';
+import { now, seconds } from './clock.svelte';
 import { agentState, delegation, namedRole, type Delegation } from './status';
+import { dayStart, isUrgent, type NeedsItem } from './needs';
 import { waitLine } from './wait';
 import { parseError } from './providerError';
 import { clientId, device } from './track';
@@ -174,14 +176,6 @@ export class Timeline {
   }
 }
 
-export interface AttentionItem {
-  kind: 'request' | 'error' | 'review';
-  agentKey: string;
-  agent: AgentSummary;
-  request?: UiRequest;
-  ts: number;
-}
-
 export class Fleet {
   client: Client | null = null;
   native = $state(false);
@@ -221,6 +215,11 @@ export class Fleet {
   improverRoles = $derived(latest(namedRoles(this.improvers)));
   /** Counts what changed in the Improver's feed, on any host: the view loads it again. */
   improverChanges = $state(0);
+  /** Entries of “Needs you” per `host:id`, open and closed today, kept current by `needs.updated`. */
+  needs = $state<Record<string, Need>>({});
+  /** Per host whose Coocoo knows them: until when dialogs and stopped agents are put off. */
+  needsLater = $state<Record<string, Record<string, number>>>({});
+  #loaded = $state<Record<string, boolean>>({});
   /** Counts changes of each host's Forum (`forum.*` events): views showing it load again. */
   forumChanges = $state<Record<string, number>>({});
   /** Secrets (names and files, never values) per `host:projectId`, kept current by `project.secrets`. */
@@ -276,26 +275,48 @@ export class Fleet {
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt),
   );
 
-  attention = $derived.by(() => {
-    const out: AttentionItem[] = [];
-    for (const a of this.agentList) {
-      const k = key(a.hostId, a.id);
-      const reqs = this.requests[k] ?? [];
-      for (const r of reqs) {
-        // A copy passed on to a coordinator's chat: listed once, with the agent that asks.
-        if (r.relay && this.requests[key(r.relay.hostId ?? a.hostId, r.relay.agentId)]?.some((o) => o.id === r.relay?.requestId)) continue;
-        out.push({ kind: 'request', agentKey: k, agent: a, request: r, ts: r.createdAt });
-      }
-      if (reqs.length) continue;
-      const st = agentState(a);
-      if (st === 'error') out.push({ kind: 'error', agentKey: k, agent: a, ts: a.lastActivityAt });
-      else if (st === 'review') out.push({ kind: 'review', agentKey: k, agent: a, ts: a.lastActivityAt });
+  /** Everything that waits for the user on the shown hosts; `needs.ts` puts it in order. */
+  needsItems = $derived.by(() => {
+    const out: NeedsItem[] = [];
+    // The copies of a dialog passed on to other chats, by the original's id: listed once.
+    const copies = new Map<string, NeedsItem['note'] & object>();
+    for (const [k, list] of Object.entries(this.requests)) {
+      for (const r of list) if (r.relay) copies.set(r.relay.requestId, { text: r.relay.note ?? '', from: this.agents[k] });
     }
-    const rank = { request: 0, error: 1, review: 2 };
-    return out.sort((x, y) => rank[x.kind] - rank[y.kind] || (x.kind === 'review' ? y.ts - x.ts : x.ts - y.ts));
+    for (const a of this.agentList) {
+      const reqs = this.requests[key(a.hostId, a.id)] ?? [];
+      const later = this.needsLater[a.hostId] ?? {};
+      const offline = !this.hosts[a.hostId]?.online;
+      for (const r of reqs) {
+        if (r.relay && this.requests[key(r.relay.hostId ?? a.hostId, r.relay.agentId)]?.some((o) => o.id === r.relay?.requestId)) continue;
+        const note = r.relay ? { text: r.relay.note ?? '', from: a } : copies.get(r.id);
+        out.push({ key: `r:${r.id}`, kind: 'question', host: a.hostId, ts: r.createdAt, request: r, agent: a, note, until: later[`request:${r.id}`], offline });
+      }
+      if (!reqs.length && agentState(a) === 'error') {
+        out.push({ key: `a:${a.hostId}:${a.id}`, kind: 'stopped', host: a.hostId, ts: a.lastActivityAt, agent: a, until: later[`agent:${a.id}`], offline });
+      }
+    }
+    for (const [k, need] of Object.entries(this.needs)) {
+      const host = splitKey(k)[0];
+      if (need.closed || (this.hostFilter && host !== this.hostFilter)) continue;
+      out.push({ key: `n:${k}`, kind: need.kind, host, ts: need.createdAt, need, agent: this.agents[key(host, need.author.id)], until: need.snoozedUntil, offline: !this.hosts[host]?.online });
+    }
+    return out;
   });
 
-  needsCount = $derived(this.attention.filter((i) => i.kind !== 'review').length);
+  /** Entries closed today, the latest first. */
+  needsDone = $derived.by(() => {
+    const today = dayStart(now.value);
+    return Object.values(this.needs)
+      .filter((n) => n.closed && n.closed.at >= today && (!this.hostFilter || n.hostId === this.hostFilter))
+      .sort((a, b) => b.closed!.at - a.closed!.at);
+  });
+
+  /** Agents that finished a turn nobody has read yet. */
+  finished = $derived(this.agentList.filter((a) => agentState(a) === 'review'));
+
+  needsCount = $derived(this.needsItems.length);
+  needsUrgent = $derived(this.needsItems.some(isUrgent));
 
   #timelines = new Map<string, Timeline>();
   #statsWatchers = 0;
@@ -337,6 +358,50 @@ export class Fleet {
     const list = this.requests[key(host, request.agentId)];
     const i = list?.findIndex((r) => r.id === request.id) ?? -1;
     if (list && i >= 0) list.splice(i, 1);
+  }
+
+  // ─── Needs you ──────────────────────────────────────────────────────────────────────────────
+
+  /** Whether the host's daemon keeps entries and what was put off (older ones do not). */
+  needsSupported(host: string): boolean {
+    return !!this.needsLater[host];
+  }
+
+  /** Whether the host has answered what it knows since it was last seen. */
+  hostLoaded(host: string): boolean {
+    return !!this.#loaded[host];
+  }
+
+  #putNeed(host: string, need: Need) {
+    this.needs[key(host, need.id)] = need;
+  }
+
+  async answerNeed(need: Need, answer: string): Promise<void> {
+    this.#putNeed(need.hostId, await this.call('needs.answer', { id: need.id, answer }, need.hostId));
+  }
+
+  async closeNeed(need: Need): Promise<void> {
+    this.#putNeed(need.hostId, await this.call('needs.close', { id: need.id }, need.hostId));
+  }
+
+  async reopenNeed(need: Need): Promise<void> {
+    this.#putNeed(need.hostId, await this.call('needs.reopen', { id: need.id }, need.hostId));
+  }
+
+  /** `calm`: not urgent any more; else it is still relevant. */
+  async touchNeed(need: Need, calm = false): Promise<void> {
+    this.#putNeed(need.hostId, await this.call('needs.update', { id: need.id, ...(calm ? { urgent: '' } : {}) }, need.hostId));
+  }
+
+  /** Puts `item` off until then, or (without) back. */
+  async snooze(item: NeedsItem, until?: number): Promise<void> {
+    const id = item.need ? { id: item.need.id } : item.request ? { requestId: item.request.id } : { agentId: item.agent?.id };
+    await this.call('needs.snooze', { ...id, until }, item.host);
+  }
+
+  /** Somebody looks at the list: every host looks for merged pull requests. */
+  checkNeeds() {
+    for (const host of Object.keys(this.needsLater)) if (this.hosts[host]?.online) this.send('needs.check', {}, host);
   }
 
   // ─── Lookups ────────────────────────────────────────────────────────────────────────────────
@@ -885,7 +950,7 @@ export class Fleet {
 
   async #loadHost(host: string) {
     if (this.models[host]) this.refreshModels(host).catch(() => {});
-    const [projects, agents, profiles, terminals, coordinators, fleetState, improver] = await Promise.all([
+    const [projects, agents, profiles, terminals, coordinators, fleetState, improver, needs] = await Promise.all([
       this.call('projects.list', undefined, host).catch(() => null),
       this.call('agents.list', undefined, host).catch(() => null),
       this.call('browser.profiles', undefined, host).catch(() => null),
@@ -894,7 +959,12 @@ export class Fleet {
       this.call('coordinators.list', {}, host).catch(() => null),
       this.call('fleet.get', undefined, host).catch(() => null),
       this.call('improver.get', undefined, host).catch(() => null),
+      this.call('needs.list', { closedSince: dayStart(Date.now()) }, host).catch(() => null),
     ]);
+    if (needs) this.needsLater[host] = needs.later;
+    else delete this.needsLater[host];
+    this.#replace(this.needs, host, needs?.needs ?? [], (n) => n.id);
+    this.#loaded[host] = !!agents;
     if (fleetState) this.fleets[host] = fleetState;
     else delete this.fleets[host];
     if (improver) this.improvers[host] = improver;
@@ -933,8 +1003,8 @@ export class Fleet {
 
   /** Drops data of hosts that are gone from the fleet. */
   #pruneHosts() {
-    for (const known of [this.fleets, this.improvers]) for (const host of Object.keys(known)) if (!this.hosts[host]) delete known[host];
-    for (const store of [this.projects, this.agents, this.profiles, this.requests, this.details, this.terminals, this.outbox, this.coordinators] as Record<string, unknown>[]) {
+    for (const known of [this.fleets, this.improvers, this.needsLater]) for (const host of Object.keys(known)) if (!this.hosts[host]) delete known[host];
+    for (const store of [this.projects, this.agents, this.profiles, this.requests, this.details, this.terminals, this.outbox, this.coordinators, this.needs] as Record<string, unknown>[]) {
       for (const k of Object.keys(store)) if (!this.hosts[splitKey(k)[0]]) delete store[k];
     }
   }
@@ -1035,6 +1105,8 @@ export class Fleet {
       if (!list) this.requests[k] = [r];
       else if (!list.some((x) => x.id === r.id)) list.push(r);
       const a = this.agents[k];
+      // A copy of a dialog of this host was announced with the original.
+      if (r.relay && !r.relay.hostId) return;
       notify('Agent needs you', a ? this.nameOf(a) : 'An agent is waiting for input', href({ name: 'agent', host, id: r.agentId }), `req:${r.id}`);
     });
     c.on('agent.requestResolved', ({ agentId, requestId }, host) => {
@@ -1065,6 +1137,12 @@ export class Fleet {
       this.improverChanges++;
     });
     for (const event of ['improver.post', 'improver.order'] as const) c.on(event, () => this.improverChanges++);
+    c.on('needs.updated', ({ need, alert, later }, host) => {
+      if (later) this.needsLater[host] = later;
+      if (!need) return;
+      this.#putNeed(host, need);
+      if (alert) notify('Urgent: needs you now', need.projectName ?? '', '#/', `urgent:${need.id}`);
+    });
     for (const event of ['forum.thread', 'forum.removed', 'forum.settings'] as const) {
       c.on(event, (_, host) => {
         this.forumChanges[host] = (this.forumChanges[host] ?? 0) + 1;

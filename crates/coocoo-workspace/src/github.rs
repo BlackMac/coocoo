@@ -189,6 +189,36 @@ impl Cache {
     }
 }
 
+/// The state of the pull request at `url`, of any repository `gh` can read. Beside [`Cache`]: a pull
+/// request that is gone says nothing about `gh` or a project's repository.
+pub(crate) async fn pr_state(url: &str) -> ApiResult<PrState> {
+    if !url.starts_with("https://github.com/") {
+        return Err(ApiError::invalid("not the address of a GitHub pull request"));
+    }
+    let cwd = std::env::temp_dir();
+    let out = run(&cwd, &["pr", "view", url, "--json", "state"], None).await?;
+    if !out.ok {
+        return Err(match probe(&cwd).await {
+            GhState::Ready => ApiError::conflict(format!("gh pr view failed: {}", out.error_text())),
+            _ => ApiError::unavailable("gh is not logged in to github.com"),
+        });
+    }
+    #[derive(Deserialize)]
+    struct Raw {
+        state: String,
+    }
+    let raw: Raw = serde_json::from_slice(&out.stdout).map_err(|e| ApiError::internal(format!("gh pr view: {e}")))?;
+    Ok(state_of(&raw.state))
+}
+
+fn state_of(state: &str) -> PrState {
+    match state.to_ascii_uppercase().as_str() {
+        "OPEN" => PrState::Open,
+        "MERGED" => PrState::Merged,
+        _ => PrState::Closed,
+    }
+}
+
 // ─── parsers ─────────────────────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -318,11 +348,7 @@ pub(crate) fn parse_pr_list(raw: &[u8], now: i64) -> Result<Option<PullRequestIn
         }
     }
     let Some(pr) = chosen.or(first) else { return Ok(None) };
-    let state = match pr.state.to_ascii_uppercase().as_str() {
-        "OPEN" => PrState::Open,
-        "MERGED" => PrState::Merged,
-        _ => PrState::Closed,
-    };
+    let state = state_of(&pr.state);
     let review = match pr.review_decision.as_deref().unwrap_or("") {
         "APPROVED" => Some(PrReview::Approved),
         "CHANGES_REQUESTED" => Some(PrReview::ChangesRequested),

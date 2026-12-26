@@ -8,11 +8,12 @@
   import ThinkingItem from './ThinkingItem.svelte';
   import ToolItem from './ToolItem.svelte';
   import RefinementItem from './RefinementItem.svelte';
+  import NeedItem from './NeedItem.svelte';
   import ErrorItem from './ErrorItem.svelte';
 
   // Timeline items as rendered in a transcript (an agent's, or a subagent's). Renders no wrapper
   // element, so the parent's layout applies to each block. `host`/`projectId`: the agent's project,
-  // whose board shows card refinements (`kanban_refine`) below the call. `host`/`agentId`: the
+  // whose board shows card refinements (`kanban_refine`) below the call; so are entries of “Needs you”. `host`/`agentId`: the
   // agent whose user message images are shown and whose tool result images open in its Images
   // tab. `highlight`: an item id whose block is wrapped in a briefly flashing `.at` element (a
   // moment jumped to via `?at=`). `erroractions`: offered on the last block when it is a rate
@@ -42,6 +43,7 @@
   /** `contextCut` items whose handoff note is unfolded. */
   let notes = $state<Record<string, boolean>>({});
   const isRefinement = (it: TimelineItem) => it.tool?.name === 'kanban_refine' && it.tool.status === 'ok';
+  const isNeed = (it: TimelineItem) => it.tool?.name === 'coocoo_needs_you' && it.tool.status === 'ok';
   const onimage = $derived(host && agentId ? (name: string) => ui.showImages(key(host, agentId), name, { agentId, projectId }) : undefined);
 
   /** Groups consecutive tool calls so they render as one compact block, and consecutive errors
@@ -76,6 +78,9 @@
     <div class="tools">
       {#each b.items as it (it.id)}<ToolItem item={it} {host} {onsubagent} {onimage} />{/each}
     </div>
+    {#if host}
+      {#each b.items.filter(isNeed) as it (it.id)}<NeedItem item={it} {host} />{/each}
+    {/if}
     {#if host && projectId}
       {#each b.items.filter(isRefinement) as it (it.id)}<RefinementItem item={it} {host} {projectId} />{/each}
     {/if}

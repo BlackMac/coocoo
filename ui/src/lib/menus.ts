@@ -32,16 +32,31 @@ async function lifecycle(a: AgentSummary, method: 'agents.hibernate' | 'agents.a
   }
 }
 
+/** What becomes of what the agent still has in “Needs you”; empty when nothing is open. */
+function needsNote(a: AgentSummary): string {
+  const open = Object.values(fleet.needs).filter((n) => n.hostId === a.hostId && n.author.id === a.id && !n.closed);
+  if (!open.length) return '';
+  const led = a.role !== 'coordinator' && fleet.coordinator(a.hostId, a.projectId)?.enabled;
+  const decisions = open.some((n) => n.kind === 'decision') ? (led ? ' Answers to its decisions go to the coordinator.' : ' Its decisions are closed, as nobody would take the answer.') : '';
+  return ` It has ${open.length} open ${open.length === 1 ? 'entry' : 'entries'} in Needs you; to-dos stay.${decisions}`;
+}
+
+function archiveAgent(a: AgentSummary) {
+  const note = needsNote(a);
+  if (!note) return void lifecycle(a, 'agents.archive', 'Archive');
+  ui.dialog = { kind: 'confirm', title: 'Archive agent', message: `Archive “${fleet.nameOf(a)}”?${note}`, action: 'Archive', run: () => lifecycle(a, 'agents.archive', 'Archive') };
+}
+
 /** Asks, then deletes the agent; leaves its page when it is the open one. */
 export function deleteAgent(a: AgentSummary, removeWorktree: boolean, deleteBranch = false) {
   ui.dialog = {
     kind: 'confirm',
     title: deleteBranch ? 'Clean up worktree' : 'Delete agent',
-    message: deleteBranch
+    message: (deleteBranch
       ? `Delete “${fleet.nameOf(a)}”, its session, the worktree ${a.worktree?.path} and the branch ${a.worktree?.branch}? Everything on it is merged.`
       : removeWorktree
         ? `Delete “${fleet.nameOf(a)}”, its session and the worktree ${a.worktree?.path}? Uncommitted work in the worktree is lost.`
-        : `Delete “${fleet.nameOf(a)}” and its session? The working directory is kept.`,
+        : `Delete “${fleet.nameOf(a)}” and its session? The working directory is kept.`) + needsNote(a),
     action: 'Delete',
     danger: true,
     run: async () => {
@@ -75,7 +90,7 @@ export function agentMenu(a: AgentSummary, rename?: () => void): MenuItem[] {
     ...(rename ? [{ label: 'Rename', icon: Pencil, run: rename }] : []),
     ...openItems(a.hostId, a.cwd),
     { label: 'Hibernate', icon: Moon, disabled: ['hibernated', 'stopped'].includes(a.status), run: () => lifecycle(a, 'agents.hibernate', 'Hibernate') },
-    { label: 'Archive', icon: Archive, disabled: a.status === 'stopped', run: () => lifecycle(a, 'agents.archive', 'Archive') },
+    { label: 'Archive', icon: Archive, disabled: a.status === 'stopped', run: () => archiveAgent(a) },
     { label: 'Delete', icon: Trash2, danger: true, run: () => deleteAgent(a, false) },
     ...(a.worktree ? [{ label: 'Delete with worktree', icon: Trash2, danger: true, run: () => deleteAgent(a, true) }] : []),
   ];

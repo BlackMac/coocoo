@@ -235,7 +235,7 @@
     <a class="row" class:active={route.name === 'overview'} href="#/">
       <LayoutDashboard size={15} />
       <span>Overview</span>
-      {#if fleet.needsCount}<span class="badge">{fleet.needsCount}</span>{/if}
+      {#if fleet.needsCount}<span class="badge" class:urgent={fleet.needsUrgent}>{fleet.needsCount}</span>{/if}
     </a>
     <a class="row" class:active={route.name === 'swarm'} href="#/swarm">
       <Waypoints size={15} />
@@ -345,6 +345,10 @@
 </aside>
 
 <style>
+  .badge.urgent {
+    background: var(--red-soft);
+    color: var(--red);
+  }
   .sidebar {
     display: flex;
     flex-direction: column;

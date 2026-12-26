@@ -940,6 +940,41 @@ export interface ForumThread {
 /** A thread in a list; `excerpt` is where the query was found. */
 export type ForumHit = ForumThread & { excerpt?: string };
 
+/** Something an agent of a host needs from the user beyond its open dialogs. Plain text throughout. */
+export interface Need {
+  id: string;
+  hostId: string;
+  /** `decision`: one of `options` or the user's own words, sent to the agent. `todo`: ticked off. */
+  kind: 'decision' | 'todo';
+  /** The project it is about; `projectHost`: its host, when that is another one. */
+  projectId?: string;
+  projectHost?: string;
+  projectName?: string;
+  title: string;
+  reason: string;
+  options?: string[];
+  /** Index into `options`. */
+  recommended?: number;
+  link?: string;
+  /** `YYYY-MM-DD`. */
+  due?: string;
+  /** A GitHub pull request, or a card of the project's board: settled, it closes the entry. */
+  pr?: string;
+  cardId?: string;
+  /** Why it cannot wait; absent: it can. */
+  urgent?: string;
+  /** The user made it an ordinary one. */
+  calmed?: boolean;
+  /** Its agent reports an urgent entry as solved; it stays until the user closes it. */
+  solved?: { at: number; note?: string };
+  author: AgentRef;
+  snoozedUntil?: number;
+  createdAt: number;
+  updatedAt: number;
+  /** Absent while it is open. */
+  closed?: { at: number; why: 'answered' | 'done' | 'agent' | 'merged' | 'prClosed' | 'cardDone' | 'cardGone' | 'agentGone'; answer?: string; note?: string };
+}
+
 /** What changing a project's folder did (`projects.setPath`). */
 export interface FolderChange {
   project: Project;
@@ -1895,6 +1930,20 @@ export interface Methods {
   'improver.react': [{ postId: string; reaction: 'more' | 'less' | null }, ImproverPost];
   'improver.orderAdd': [{ text: string; postId?: string }, ImproverOrder];
   'improver.orders': [{ offset?: number; limit?: number }, { orders: ImproverOrder[]; more: number }];
+  /** Open entries and those closed since `closedSince`. `later`: until when dialogs (`request:<id>`)
+   *  and stopped agents (`agent:<id>`) are put off. */
+  'needs.list': [{ closedSince?: number }, { needs: Need[]; later: Record<string, number> }];
+  /** The first answer counts; it goes to the agent, or its project's coordinator. */
+  'needs.answer': [{ id: string; answer: string }, Need];
+  /** Ticks a to-do off, or puts a decision away without an answer. */
+  'needs.close': [{ id: string }, Need];
+  'needs.reopen': [{ id: string }, Need];
+  /** By the user: `urgent: ''` makes it an ordinary one; without a field it is still relevant. */
+  'needs.update': [{ id: string; urgent?: '' }, Need];
+  /** One of the ids; without `until` it is back at once. */
+  'needs.snooze': [{ id?: string; requestId?: string; agentId?: string; until?: number }, Ok];
+  /** Looks the pull requests of open entries up now (at most once a minute). */
+  'needs.check': [Empty, Ok];
   /** Threads, latest first (with `query`: best match first). `scope`: `all` (default for the user),
    *  `host` or a project id, whose host-wide threads `hostWide: false` leaves out. `state` is
    *  `open` by default, with a `query` `all`. `partial`: no thread has every word. */
@@ -1972,6 +2021,8 @@ export interface Events {
   'improver.updated': ImproverState;
   'improver.post': ImproverPost;
   'improver.order': ImproverOrder;
+  /** `alert`: it just became urgent. `later`: all of it, when it changed. */
+  'needs.updated': { need?: Need; alert?: boolean; later?: Record<string, number> };
   /** Without its replies. */
   'forum.thread': ForumThread;
   'forum.removed': { id: string };

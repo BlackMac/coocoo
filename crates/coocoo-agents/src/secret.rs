@@ -101,9 +101,9 @@ pub(crate) enum Answer {
 }
 
 #[derive(Clone)]
-struct FileSpec {
-    rel: String,
-    format: SecretFormat,
+pub(crate) struct FileSpec {
+    pub rel: String,
+    pub format: SecretFormat,
 }
 
 /// What saving a secret did.
@@ -649,12 +649,12 @@ struct ProvideParams {
 }
 
 /// One save: the value (`None`: keep the stored one) and an extra file to write it into.
-struct SetSpec {
-    project_id: String,
-    name: String,
-    value: Option<String>,
-    file: Option<(PathBuf, FileSpec)>,
-    by: Option<AgentRef>,
+pub(crate) struct SetSpec {
+    pub project_id: String,
+    pub name: String,
+    pub value: Option<String>,
+    pub file: Option<(PathBuf, FileSpec)>,
+    pub by: Option<AgentRef>,
 }
 
 /// What an agent asks for with `coocoo_secret_request`.
@@ -768,7 +768,7 @@ impl Agents {
 
     /// Create or replace a secret (blocking: files, git). Replacing rewrites every file it was
     /// written into; `spec.file` is written in addition.
-    fn save_secret(&self, spec: SetSpec) -> ApiResult<Saved> {
+    pub(crate) fn save_secret(&self, spec: SetSpec) -> ApiResult<Saved> {
         let _io = self.secret_io.lock();
         let mut entries = self.with_secrets(&spec.project_id, |s| s.entries.clone())?;
         let now = now_ms();
@@ -1001,6 +1001,9 @@ End your turn now with a one-line note; Coocoo restarts your session and tells y
     /// user gave it.
     pub(crate) async fn provide_for(self: &Arc<Self>, agent: &Arc<Agent>, request_id: &str, value: String, by: By) -> ApiResult<Value> {
         check_value(&value)?;
+        if self.is_kept(agent, request_id) {
+            return self.provide_kept(agent, request_id, value, by).await;
+        }
         let summary = agent.summary();
         let project_id = summary.project_id.clone().ok_or_else(|| ApiError::conflict("the agent left its project"))?;
         // Claimed while saving, so an answer in the other chat cannot save a second value.
@@ -1053,6 +1056,11 @@ End your turn now with a one-line note; Coocoo restarts your session and tells y
     /// The user declined an open secret request (`agents.respond` with `cancelled`), in the
     /// asking agent's chat or (`by`) in a copy passed on.
     pub(crate) fn decline_secret(&self, agent: &Arc<Agent>, request_id: &str, by: By) -> ApiResult<Value> {
+        if self.is_kept(agent, request_id) {
+            let declined = serde_json::Map::from_iter([("cancelled".to_owned(), Value::Bool(true))]);
+            self.answer_kept(agent, request_id, &declined, by)?;
+            return Ok(json!({}));
+        }
         let waiter = self.secret_waiters.lock().remove(request_id);
         if waiter.is_none() && agent.state.lock().requests.iter().any(|r| r.id == request_id) {
             // `secrets.provide` is saving a value for it right now: that answer came first.

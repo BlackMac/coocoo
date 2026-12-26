@@ -374,7 +374,7 @@ fn when(ms: i64, now: i64) -> String {
     format!("{} (in {left})", clock(ms))
 }
 
-fn clock(ms: i64) -> String {
+pub(crate) fn clock(ms: i64) -> String {
     match crate::cron::zone(&crate::cron::host_zone()) {
         Ok(zone) => crate::cron::format_time(ms, &zone),
         Err(_) => ms.to_string(),

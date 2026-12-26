@@ -465,6 +465,8 @@ impl Agents {
                 format!("{role}\n- Name: {}", self.name_prompt(agent))
             }),
             fleet.then(|| crate::fleet::ROLE_APPENDIX.to_owned()),
+            // Coordinators read it in their role.
+            (!coordinator).then(|| crate::needs::SYSTEM_APPENDIX.to_owned()),
             self.forum_on(summary.project_id.as_deref()).then(|| crate::forum::SYSTEM_APPENDIX.to_owned()),
             // As of this start: a resumed agent gets the current list, so notices queued while it
             // slept are covered.
@@ -635,12 +637,16 @@ impl Agents {
                 return Err(err);
             }
         };
-        let (note, mentions, renamed) = if slash.is_none() && !repeated {
+        let (note, mentions, renamed, open) = if slash.is_none() && !repeated {
             let mut st = agent.state.lock();
             let renamed = std::mem::take(&mut st.renamed).then(|| st.summary.title.clone());
-            (st.handoff.take(), std::mem::take(&mut st.mentions), renamed)
+            (st.handoff.take(), std::mem::take(&mut st.mentions), renamed, st.still_open())
         } else {
-            (None, Vec::new(), None)
+            (None, Vec::new(), None, None)
+        };
+        let message = match &open {
+            Some(open) => crate::kept::wrap(open, &message),
+            None => message,
         };
         let message = match &renamed {
             Some(title) => crate::own_name::wrap(title, &message),

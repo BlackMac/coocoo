@@ -304,9 +304,15 @@ impl App {
             "improver" if method == "improver.example" => ok(self.improver_example()),
             "fleet" if method == "fleet.projectAdd" => self.fleet_project_add(params).await,
             "fleet" if method == "fleet.projectSet" => self.fleet_project_set(params).await,
+            "git" if method == "git.prMerge" => {
+                let merged = self.workspace.dispatch(method, params).await;
+                let agents = self.agents.clone();
+                tokio::spawn(async move { agents.check_needs(true).await });
+                merged
+            }
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
-            "agents" | "boards" | "schedules" | "forum" | "secrets" | "coordinators" | "fleet" | "improver" => self.agents.dispatch(method, params).await,
+            "agents" | "boards" | "schedules" | "forum" | "needs" | "secrets" | "coordinators" | "fleet" | "improver" => self.agents.dispatch(method, params).await,
             "browser" => self.browser.dispatch(method, params, &caller.sink).await,
             "push" => self.push.dispatch(method, params).await,
             "intro" => self.intro_method(method, params).await,

@@ -91,7 +91,7 @@ const SHAPES: [(&str, &str, &str); 6] = [
     ("other", "Other", "Everything else."),
 ];
 
-const FEATURES: [(&str, &str); 21] = [
+const FEATURES: [(&str, &str); 22] = [
     ("board", "Kanban board"),
     ("changes", "Changes panel"),
     ("browser", "Browser panel"),
@@ -111,6 +111,7 @@ const FEATURES: [(&str, &str); 21] = [
     ("analyze", "Analyze patterns"),
     ("schedules", "Scheduled runs"),
     ("forum", "Forum"),
+    ("needs", "Needs you"),
     ("secrets", "Agent secrets"),
     ("freshContext", "Fresh context for a new task"),
 ];
@@ -1086,6 +1087,7 @@ fn features_of(e: &InsightEvent, mut hit: impl FnMut(&'static str)) {
         kind if kind.starts_with("boards.") => hit("board"),
         kind if kind.starts_with("schedules.") => hit("schedules"),
         kind if kind.starts_with("forum.") => hit("forum"),
+        kind if kind.starts_with("needs.") => hit("needs"),
         kind if kind.starts_with("secrets.") => hit("secrets"),
         kind if kind.starts_with("browser.") => hit("browser"),
         _ => {}

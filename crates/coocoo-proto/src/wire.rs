@@ -102,6 +102,8 @@ pub mod events {
     pub const FORUM_REMOVED: &str = "forum.removed";
     /// `{ "projectId": String, "enabled": bool }` — the Forum was switched on or off for a project.
     pub const FORUM_SETTINGS: &str = "forum.settings";
+    /// `NeedsEvent` — an entry of “Needs you” was added, changed or closed, or something was put off.
+    pub const NEEDS_UPDATED: &str = "needs.updated";
     /// `FleetState` — which Fleet Coordinator this host follows, or (on its own host) how far it
     /// reaches, changed.
     pub const FLEET_UPDATED: &str = "fleet.updated";

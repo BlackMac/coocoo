@@ -309,7 +309,7 @@ impl Agents {
                 let IdParams { id } = params(p)?;
                 let agent = self.get(&id)?;
                 let st = agent.state.lock();
-                Ok(json!({ "status": st.summary.status, "text": st.last_output, "requests": st.requests }))
+                Ok(json!({ "status": st.summary.status, "text": st.last_output, "requests": st.dialogs().collect::<Vec<_>>() }))
             }
             "agents.markRead" => {
                 let IdParams { id } = params(p)?;
@@ -382,6 +382,7 @@ impl Agents {
                 self.stop_process(&agent, Life::Stopped, Some("Archived".to_owned())).await?;
                 self.coordinator_agent_gone(&agent).await;
                 self.forum_holder_gone(&agent.id);
+                self.needs_agent_gone(&agent.id);
                 self.reports_target_gone(&agent.id);
                 self.relays_owner_gone(&agent);
                 ok(agent.summary())
@@ -390,6 +391,7 @@ impl Agents {
             m if m.starts_with("boards.") => self.board_method(m, p).await,
             m if m.starts_with("schedules.") => self.schedule_method(m, p).await,
             m if m.starts_with("coordinators.") => self.coordinator_method(m, p).await,
+            m if m.starts_with("needs.") => self.needs_method(m, p).await,
             m if m.starts_with("forum.") => self.forum_method(m, p).await,
             m if m.starts_with("improver.") => self.improver_method(m, p).await,
             m if m.starts_with("fleet.") => self.fleet_method(m, p).await,
@@ -880,7 +882,7 @@ impl Agents {
                 return self.answer_there(&shown, &p.request_id, &host, "fleet.respond", answer).await;
             }
             Some(relay) => match self.get(&relay.agent_id) {
-                Ok(agent) if agent.state.lock().requests.iter().any(|r| r.id == relay.request_id) => {
+                Ok(agent) if agent.state.lock().dialogs().any(|r| r.id == relay.request_id) => {
                     (agent, relay.request_id, By::Relay(shown.id.clone()))
                 }
                 _ => {
@@ -918,7 +920,7 @@ impl Agents {
         let cancelled = body.get("cancelled") == Some(&Value::Bool(true));
         // A secret request is Coocoo's own, not omp's: it is declined here or answered with
         // `secrets.provide` (so the value never passes through this method).
-        let secret = agent.state.lock().requests.iter().any(|r| r.id == request_id && r.method == "secret");
+        let secret = agent.state.lock().dialogs().any(|r| r.id == request_id && r.method == "secret");
         if secret {
             if !cancelled {
                 return Err(ApiError::invalid("answer a secret request with secrets.provide"));
@@ -933,6 +935,9 @@ impl Agents {
     /// on behalf of `by`; returns the answer as readable text. The request is taken first, so of
     /// two answers (its own chat, a copy passed on, a managing agent) only the first goes out.
     pub(crate) fn answer_dialog(&self, agent: &Arc<Agent>, request_id: &str, mut body: serde_json::Map<String, Value>, by: By) -> ApiResult<String> {
+        if self.is_kept(agent, request_id) {
+            return self.answer_kept(agent, request_id, &body, by);
+        }
         let cancelled = body.get("cancelled") == Some(&Value::Bool(true));
         body.insert("id".to_owned(), Value::String(request_id.to_owned()));
         let response = ExtensionUiResponse::from_value(Value::Object(body.clone())).map_err(|e| ApiError::invalid(e.to_string()))?;
@@ -1168,6 +1173,7 @@ impl Agents {
         let agent = self.get(&p.id)?;
         self.coordinator_agent_gone(&agent).await;
         self.relays_owner_gone(&agent);
+        self.drop_kept(&agent);
         // Hibernate first: if removing the worktree fails, the agent stays intact and resumable.
         self.stop_process(&agent, Life::Hibernated, None).await?;
         let (project_id, worktree) = {
@@ -1194,6 +1200,7 @@ impl Agents {
             };
             self.agents.write().remove(&agent.id);
             self.forum_holder_gone(&agent.id);
+            self.needs_agent_gone(&agent.id);
             self.reports_target_gone(&agent.id);
             let doomed = agent.clone();
             tokio::task::spawn_blocking(move || {

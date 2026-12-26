@@ -127,6 +127,11 @@ struct FastForwardParams {
 }
 
 #[derive(Deserialize)]
+struct PrStateParams {
+    url: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrCreateParams {
     project_id: String,
@@ -276,6 +281,10 @@ impl Workspace {
             "git.prStatus" => {
                 let p: FastForwardParams = params(p)?;
                 ok(self.pr_status(&p.project_id, &p.path).await?)
+            }
+            "git.prState" => {
+                let p: PrStateParams = params(p)?;
+                ok(json!({ "state": crate::github::pr_state(&p.url).await? }))
             }
             "git.prCreate" => {
                 let p: PrCreateParams = params(p)?;

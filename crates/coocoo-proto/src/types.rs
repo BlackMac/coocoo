@@ -1771,3 +1771,130 @@ pub struct ForumThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<ForumClosed>,
 }
+
+/// What an entry of “Needs you” wants from the user (`needs.*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NeedKind {
+    /// One of [`Need::options`], or the user's own words. The answer goes back to the agent.
+    Decision,
+    /// Something only the user can do, to be ticked off.
+    Todo,
+}
+
+/// Why an entry is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NeedEnd {
+    /// The user answered ([`NeedClosed::answer`]).
+    Answered,
+    /// The user ticked it off, or put a decision away without an answer.
+    Done,
+    /// The agent that added it, or its project's coordinator, closed it.
+    Agent,
+    /// Its pull request was merged.
+    Merged,
+    /// Its pull request was closed without a merge.
+    PrClosed,
+    /// Its card is done.
+    CardDone,
+    /// Its card was deleted.
+    CardGone,
+    /// The agent that asked was archived or deleted, and nobody is there to take the answer.
+    AgentGone,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedClosed {
+    pub at: i64,
+    pub why: NeedEnd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// What the agent that closed it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// An agent reports an urgent entry as solved: it stays until the user has seen that.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedSolved {
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Something an agent of this host needs from the user, beyond its open dialogs. All texts are
+/// plain text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Need {
+    pub id: String,
+    pub host_id: String,
+    pub kind: NeedKind,
+    /// The project it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// That project's host, when it is a linked one (entries of the Fleet Coordinator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    pub title: String,
+    pub reason: String,
+    /// The answers offered for a decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// Which of them the agent recommends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<usize>,
+    /// `http(s)` address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// `YYYY-MM-DD`: up to when it matters, or when it can be done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    /// Address of a GitHub pull request: merged or closed, it closes the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
+    /// A card of the project's board: done or deleted, it closes the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_id: Option<String>,
+    /// Why it cannot wait; only then it is urgent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urgent: Option<String>,
+    /// The user made an urgent entry an ordinary one: no agent makes it urgent again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub calmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solved: Option<NeedSolved>,
+    /// The agent goes on once a to-do is done, so it is told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tell: bool,
+    /// Who added it, set by the daemon.
+    pub author: AgentRef,
+    /// The user put it off until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// `None` while it is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<NeedClosed>,
+}
+
+/// Payload of `needs.updated`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedsEvent {
+    /// The entry that was added, changed or closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<Need>,
+    /// It just became urgent: tell the user now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alert: bool,
+    /// All dialogs and stopped agents put off (`needs.snooze`), when that changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<std::collections::BTreeMap<String, i64>>,
+}

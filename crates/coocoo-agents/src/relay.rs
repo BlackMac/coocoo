@@ -18,9 +18,10 @@
 //!   ([`crate::fleet`]), their own and copies they passed on, which stand for the original. A copy
 //!   of another host's request carries that host (`relay.hostId`); its answer is forwarded there,
 //!   and what became of the original comes back through [`crate::mailbox`].
-//! - **Restarts**: dialogs die with the daemon, so copies cannot outlive it. The next start
-//!   closes them with a note and marks the asking agent ([`RelayAgain`]): the request it opens
-//!   in its resumed turn is passed on to the same chat again.
+//! - **Restarts**: a copy outlives the daemon with its original ([`crate::kept`]). Where that one
+//!   died with it (a permission), the next start closes the copy with a note and marks the asking
+//!   agent ([`RelayAgain`]): the request it opens in its resumed turn is passed on to the same
+//!   chat again.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -92,12 +93,17 @@ fn payload_str<'a>(request: &'a UiRequest, key: &str) -> Option<&'a str> {
     request.payload.get(key).and_then(Value::as_str)
 }
 
-/// `request`'s answer `body` (omp reply without `type`/`id`) as readable text.
+/// `request`'s answer `body` (omp reply without `type`/`id`) as readable text, cut to a length
+/// for notes and reports.
 pub(crate) fn answer_text(request: &UiRequest, body: &Map<String, Value>) -> String {
+    truncate(&answer_in_full(request, body), ANSWER_BYTES)
+}
+
+pub(crate) fn answer_in_full(request: &UiRequest, body: &Map<String, Value>) -> String {
     if body.get("cancelled") == Some(&Value::Bool(true)) {
         return "dismissed".to_owned();
     }
-    let text = if let Some(confirmed) = body.get("confirmed").and_then(Value::as_bool) {
+    if let Some(confirmed) = body.get("confirmed").and_then(Value::as_bool) {
         let (yes, no) = (payload_str(request, "yesLabel").unwrap_or("Yes"), payload_str(request, "noLabel").unwrap_or("No"));
         (if confirmed { yes } else { no }).to_owned()
     } else if let Some(value) = body.get("value").and_then(Value::as_str) {
@@ -133,8 +139,7 @@ pub(crate) fn answer_text(request: &UiRequest, body: &Map<String, Value>) -> Str
         fields.join("; ")
     } else {
         Value::Object(body.clone()).to_string()
-    };
-    truncate(&text, ANSWER_BYTES)
+    }
 }
 
 /// `text` without the bulk of long data URIs (images of a form).
@@ -197,7 +202,7 @@ pub(crate) fn request_view(request: &UiRequest, manager: bool) -> Value {
     }
     if let Value::Object(payload) = &request.payload {
         for (key, value) in payload {
-            if matches!(key.as_str(), "type" | "id" | "method" | "timeout" | "projectId" | "toolCallId" | "parentToolCallId") {
+            if matches!(key.as_str(), "type" | "id" | "method" | "timeout" | "projectId" | "toolCallId" | "parentToolCallId" | crate::kept::OWN) {
                 continue;
             }
             let mut value = value.clone();
@@ -418,7 +423,7 @@ impl Agents {
 
     /// Open requests of agent `id` (its own dialogs, not copies it passed on).
     pub(crate) fn open_requests(&self, id: &str) -> Vec<UiRequest> {
-        self.get(id).map(|a| a.state.lock().requests.clone()).unwrap_or_default()
+        self.get(id).map(|a| a.state.lock().dialogs().cloned().collect()).unwrap_or_default()
     }
 
     /// Copies agent `id` passed on, as `(copy id, where from)`.
@@ -431,7 +436,7 @@ impl Agents {
     /// The open request `request_id` of `agent` (titled `title`) that a managing agent may act
     /// on: not one of Coocoo's own confirmations.
     pub(crate) fn open_request(&self, agent: &Agent, title: &str, request_id: &str) -> ApiResult<UiRequest> {
-        let request = agent.state.lock().requests.iter().find(|r| r.id == request_id).cloned();
+        let request = agent.state.lock().dialogs().find(|r| r.id == request_id).cloned();
         let request = request.ok_or_else(|| {
             ApiError::not_found(format_args!("open request {request_id} of “{title}” (it was answered or withdrawn; coocoo_output shows what is open)"))
         })?;
@@ -505,7 +510,7 @@ impl Agents {
             return Ok(format!("“{title}”'s request {request_id} already waits in your chat."));
         };
         // It may have been answered in between: then the copy must not linger.
-        if !agent.state.lock().requests.iter().any(|r| r.id == request_id) {
+        if !agent.state.lock().dialogs().any(|r| r.id == request_id) {
             self.drop_relay(&owner, &copy.id);
             return Err(ApiError::conflict(format!("“{title}”'s request {request_id} was answered or withdrawn meanwhile")));
         }
@@ -517,7 +522,7 @@ impl Agents {
     pub(crate) fn passed_on(&self, caller: &str, title: &str, secret: bool) -> String {
         let outcome = if secret { "whether the user saved the secret or declined (never the value)" } else { "the user's answer" };
         let round = if self.on_round(caller) {
-            " Nobody is watching now (daily round): it waits until the user comes; mention it in your report."
+            " Nobody is watching now (daily round): it waits until the user comes."
         } else {
             ""
         };
@@ -589,16 +594,18 @@ impl Agents {
         }
     }
 
-    /// After a start: no dialog outlived the daemon, so every copy is closed with a note, and
+    /// After a start: a copy whose original did not outlive the daemon is closed with a note, and
     /// the asking agent's next request is passed on again.
     pub(crate) fn relays_after_restart(&self) {
         self.remote_relays_after_restart();
         let all: Vec<Arc<Agent>> = self.agents.read().values().cloned().collect();
+        let open = self.dialogs_open();
         for owner in &all {
             let copies = {
                 let mut st = owner.state.lock();
                 // The dialogs of a linked host may well have outlived this daemon.
-                let (kept, copies) = std::mem::take(&mut st.relays).into_iter().partition(|r| r.relay.as_ref().is_some_and(|r| r.host_id.is_some()));
+                let alive = |r: &RequestRelay| r.host_id.is_some() || open.contains(&(r.agent_id.clone(), r.request_id.clone()));
+                let (kept, copies) = std::mem::take(&mut st.relays).into_iter().partition(|r| r.relay.as_ref().is_some_and(alive));
                 st.relays = kept;
                 st.sync();
                 let copies: Vec<UiRequest> = copies;
@@ -625,6 +632,11 @@ impl Agents {
             }
             self.changed(owner);
         }
+    }
+
+    /// Every open dialog of this host's agents, as `(agent id, request id)`.
+    pub(crate) fn dialogs_open(&self) -> std::collections::HashSet<(String, String)> {
+        self.agents.read().values().flat_map(|a| a.state.lock().dialogs().map(|r| (a.id.clone(), r.id.clone())).collect::<Vec<_>>()).collect()
     }
 
     /// A notice in `agent`'s chat, written off the caller's thread.

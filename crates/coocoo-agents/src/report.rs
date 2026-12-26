@@ -656,6 +656,11 @@ impl Agents {
         }
     }
 
+    /// Somebody is owed a report by `target`, here or on a linked host.
+    pub(crate) fn owed(&self, target: &str) -> bool {
+        !self.owners_of(target).is_empty() || !self.watches_of(target).is_empty()
+    }
+
     /// Agents owed a report by `target`.
     fn owners_of(&self, target: &str) -> Vec<Arc<Agent>> {
         self.agents.read().values().filter(|a| a.state.lock().awaiting.iter().any(|w| w.agent_id == target)).cloned().collect()
@@ -832,7 +837,7 @@ impl Agents {
             .filter(|r| match (r.outcome, &r.request_id) {
                 // Dropped by `remote_request_resolved` when it closes.
                 (Outcome::Waiting, _) if r.host.is_some() => true,
-                (Outcome::Waiting, Some(id)) => self.get(&r.agent_id).is_ok_and(|a| a.state.lock().requests.iter().any(|q| q.id == *id)),
+                (Outcome::Waiting, Some(id)) => self.get(&r.agent_id).is_ok_and(|a| a.state.lock().dialogs().any(|q| q.id == *id)),
                 (Outcome::Waiting, None) => self.summary(&r.agent_id).is_some_and(|s| s.status == AgentStatus::Waiting),
                 _ => true,
             })

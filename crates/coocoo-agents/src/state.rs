@@ -209,6 +209,9 @@ pub(crate) struct Meta {
     /// Other agents' requests this one passed on to the user ([`crate::relay`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<UiRequest>,
+    /// The agent's own dialogs that outlive the daemon ([`crate::kept`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogs: Vec<UiRequest>,
     /// One entry per agent that passed the cut-off request on (a single object in files written
     /// before several could).
     #[serde(default, deserialize_with = "one_or_many", skip_serializing_if = "Vec::is_empty")]
@@ -271,6 +274,9 @@ pub(crate) struct State {
     /// Its process was told that the Improver may give it orders ([`crate::improver`]).
     pub knows_orders: bool,
     pub requests: Vec<UiRequest>,
+    /// Dialogs of a process that ended with the daemon, still open for the user: the answer
+    /// comes as a message ([`crate::kept`]).
+    pub kept: Vec<UiRequest>,
     pub context_window: Option<u64>,
     pub commands: Option<Vec<SlashCommand>>,
     pub life: Life,
@@ -355,6 +361,7 @@ impl State {
             renamed: false,
             knows_orders: false,
             requests: Vec::new(),
+            kept: Vec::new(),
             context_window: None,
             commands: None,
             life,
@@ -395,9 +402,11 @@ impl State {
 
     /// Restore from `meta.json`: anything that had a process comes back hibernated, except an
     /// agent whose turn or dialog a daemon crash cut off ([`cut_off`]): it comes back as
-    /// crashed, so it does not look finished.
+    /// crashed, so it does not look finished. One that only waited for the user goes on waiting:
+    /// its dialogs are kept.
     pub fn from_meta(meta: Meta) -> Self {
-        let cut = cut_off(meta.summary.status);
+        let waited = meta.summary.status == AgentStatus::Waiting && !meta.dialogs.is_empty();
+        let cut = cut_off(meta.summary.status) && !waited;
         let life = match meta.summary.status {
             AgentStatus::Stopped => Life::Stopped,
             AgentStatus::Error => Life::Crashed,
@@ -420,6 +429,9 @@ impl State {
         state.about = meta.about;
         state.held = meta.held;
         state.relays = meta.relays;
+        if state.life != Life::Stopped {
+            state.kept = meta.dialogs;
+        }
         state.relay_again = meta.relay_again;
         state.mentions = meta.mentions;
         state.forum_seen = meta.forum_seen;
@@ -457,6 +469,7 @@ impl State {
             about: self.about.clone(),
             held: self.held.clone(),
             relays: self.relays.clone(),
+            dialogs: self.dialogs().filter(|r| crate::kept::keepable(r)).cloned().collect(),
             relay_again: self.relay_again.clone(),
             mentions: self.mentions.clone(),
             forum_seen: self.forum_seen,
@@ -470,6 +483,11 @@ impl State {
     /// are these plus the current session's.
     pub fn past_totals(&self) -> (f64, u64) {
         self.past_sessions.iter().fold((0.0, 0), |(cost, tokens), s| (cost + s.cost_usd, tokens + s.tokens))
+    }
+
+    /// The agent's own open dialogs: of its process, and those kept over a restart.
+    pub fn dialogs(&self) -> impl Iterator<Item = &UiRequest> {
+        self.kept.iter().chain(&self.requests)
     }
 
     /// Between turns: no prompt on its way, no dialog open, no subagent running.
@@ -558,7 +576,7 @@ impl State {
             queued_steering,
             queued_follow_up,
             queued_live_steered: self.queued_live_steered,
-            requests: self.requests.iter().chain(&self.relays).cloned().collect(),
+            requests: self.dialogs().chain(&self.relays).cloned().collect(),
             context_window: self.context_window,
         }
     }
@@ -587,12 +605,14 @@ impl State {
     fn derive(&self) -> AgentStatus {
         match self.life {
             Life::Stopped => AgentStatus::Stopped,
+            Life::Hibernated if !self.kept.is_empty() => AgentStatus::Waiting,
             Life::Hibernated => AgentStatus::Hibernated,
             Life::Crashed => AgentStatus::Error,
             Life::Starting => AgentStatus::Starting,
             Life::Live if !self.requests.is_empty() => AgentStatus::Waiting,
             Life::Live if self.busy() => AgentStatus::Running,
             Life::Live if self.summary.error.is_some() => AgentStatus::Error,
+            Life::Live if !self.kept.is_empty() => AgentStatus::Waiting,
             Life::Live => AgentStatus::Idle,
         }
     }
@@ -600,7 +620,7 @@ impl State {
     /// Recompute derived summary fields.
     pub fn sync(&mut self) {
         self.summary.status = self.derive();
-        self.summary.pending_requests = (self.requests.len() + self.relays.len()) as u32;
+        self.summary.pending_requests = (self.dialogs().count() + self.relays.len()) as u32;
         self.summary.subagents = self.subagents.len() as u32;
         self.summary.todos = todo_summary(&self.todos);
         self.summary.wait = self.waits.values().map(|w| w.since).min().map(|since| ToolWait {
@@ -719,6 +739,14 @@ impl State {
         Some(request)
     }
 
+    /// [`State::resolve_request`] for a dialog kept over a restart.
+    pub fn resolve_kept(&mut self, id: &str) -> Option<UiRequest> {
+        let at = self.kept.iter().position(|r| r.id == id)?;
+        let request = self.kept.remove(at);
+        self.sync();
+        Some(request)
+    }
+
     /// Process gone (hibernate, archive, crash, shutdown): drop everything tied to it.
     /// Returns the process (to tear down off the async runtime) and the dropped dialogs.
     pub fn take_process(&mut self, life: Life) -> (Option<Proc>, Vec<UiRequest>) {
@@ -737,7 +765,10 @@ impl State {
         self.queued_steering.clear();
         self.queued_follow_up.clear();
         self.queued_live_steered = 0;
-        let requests = std::mem::take(&mut self.requests);
+        let mut requests = std::mem::take(&mut self.requests);
+        if life == Life::Stopped {
+            requests.append(&mut self.kept);
+        }
         let proc = self.proc.take();
         self.sync();
         (proc, requests)
@@ -877,6 +908,7 @@ pub(crate) mod tests {
             about: None,
             held: Vec::new(),
             relays: Vec::new(),
+            dialogs: Vec::new(),
             relay_again: Vec::new(),
             mentions: Vec::new(),
             forum_seen: 0,

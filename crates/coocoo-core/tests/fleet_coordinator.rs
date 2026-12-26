@@ -2027,10 +2027,37 @@ async fn questions_without_a_coordinator_reach_it() {
 
 /// A passed-on request that a restart of the asking host cuts off comes back to both chats.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_passed_on_request_survives_a_restart_of_its_host() {
-    let mut f = Fleet::new("again").await;
+async fn a_passed_on_question_is_answered_once_over_a_restart_of_its_host() {
+    let mut f = Fleet::new("kept").await;
     let b = f.b_id.clone();
     f.ui.run(Some(&b), &f.c, json!([{ "ask": { "title": "Deploy where?", "options": ["staging", "prod"] } }])).await;
+    let r = f.ui.request_in(Some(&b), &f.c).await;
+    f.ui.result(None, &f.x, json!([{ "tool": "coocoo_request_relay", "args": { "host": b, "agentId": f.c, "requestId": r["id"] } }])).await;
+    let copy = f.ui.request_in(None, &f.x).await;
+    let addr = f.b.local_addr().to_string();
+    f.b.drain().await;
+    f.b.shutdown().await;
+    f.b = f.home_b.start(&addr).await;
+    f.ui.online(&b).await;
+    // The agent waits as before, without a turn, and the copy on the other host is still the one.
+    let waiting = f.ui.ok(Some(&b), "agents.get", json!({ "id": f.c })).await;
+    assert_eq!((&waiting["summary"]["status"], &waiting["requests"][0]["id"]), (&json!("waiting"), &r["id"]), "{waiting}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(f.ui.request_in(None, &f.x).await["id"], copy["id"]);
+    f.ui.ok(None, "agents.respond", json!({ "id": f.x, "requestId": copy["id"], "response": { "value": "prod" } })).await;
+    f.ui.idle(Some(&b), &f.c).await;
+    assert!(f.ui.call(Some(&b), "agents.respond", json!({ "id": f.c, "requestId": r["id"], "response": { "value": "staging" } })).await.is_err());
+    let answers: Vec<String> = f.ui.chat(Some(&b), &f.c, "user").await.into_iter().filter(|t| t.contains("Deploy where?") && t.contains("The user answered")).collect();
+    assert!(answers.len() == 1 && answers[0].contains("prod"), "{answers:?}");
+    f.ui.until(None, "agents.get", json!({ "id": f.x }), |a| a["requests"].as_array().unwrap().is_empty()).await;
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passed_on_permission_is_asked_for_again_after_a_restart_of_its_host() {
+    let mut f = Fleet::new("again").await;
+    let b = f.b_id.clone();
+    f.ui.run(Some(&b), &f.c, json!([{ "ask": { "title": "Deploy where?", "options": ["staging", "prod"], "approval": true } }])).await;
     let r = f.ui.request_in(Some(&b), &f.c).await;
     f.ui.result(None, &f.x, json!([{ "tool": "coocoo_request_relay", "args": { "host": b, "agentId": f.c, "requestId": r["id"] } }])).await;
     let first = f.ui.request_in(None, &f.x).await;
@@ -2045,7 +2072,7 @@ async fn a_passed_on_request_survives_a_restart_of_its_host() {
     f.b.drain().await;
     f.b.shutdown().await;
     f.b = f.home_b.start(&addr).await;
-    // Cut off there, it asks again, and that question is passed on again by itself.
+    // It makes no sense without its call: cut off there, the agent asks again, and that question is passed on again by itself.
     let id = first["id"].clone();
     let again = f.ui.until(None, "agents.get", json!({ "id": f.x }), |a| a["requests"][0].is_object() && a["requests"][0]["id"] != id).await;
     let again = &again["requests"][0];

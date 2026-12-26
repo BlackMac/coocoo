@@ -13,12 +13,12 @@ use crate::state::{Proc, State};
 
 const DUMMY: &str = "dummy-SECRET-value-4711";
 
-fn temp() -> std::path::PathBuf {
+pub(crate) fn temp() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("coocoo-relay-{}", new_id()))
 }
 
 /// A daemon's agents with coordinator `c` of project `p`, in a turn so its reports stay queued.
-fn fleet(root: &std::path::Path) -> Arc<Agents> {
+pub(crate) fn fleet(root: &std::path::Path) -> Arc<Agents> {
     let agents = Agents::new(Emitter::new("h", 4096), &Paths::under(root.to_path_buf()), AgentsConfig::default());
     agents.coordinators.lock().push(Coordinator {
         more_times: Vec::new(),
@@ -46,7 +46,7 @@ fn fleet(root: &std::path::Path) -> Arc<Agents> {
     agents
 }
 
-fn add(agents: &Agents, id: &str, project: &str, life: Life, edit: impl FnOnce(&mut State)) -> Arc<Agent> {
+pub(crate) fn add(agents: &Agents, id: &str, project: &str, life: Life, edit: impl FnOnce(&mut State)) -> Arc<Agent> {
     let mut summary: AgentSummary = crate::state::tests::summary(AgentStatus::Idle);
     (summary.id, summary.title, summary.project_id) = (id.into(), format!("Agent {id}"), Some(project.into()));
     let mut state = State::new(summary, life);
@@ -91,7 +91,7 @@ pub(crate) fn live(agent: &Agent) -> Omp {
     Omp { frames, _out: server_write }
 }
 
-fn ask(agent: &Agent, id: &str) -> UiRequest {
+pub(crate) fn ask(agent: &Agent, id: &str) -> UiRequest {
     let request = UiRequest {
         id: id.into(),
         agent_id: agent.id.clone(),
@@ -110,7 +110,7 @@ fn ask(agent: &Agent, id: &str) -> UiRequest {
     request
 }
 
-fn select(agent: &Agent, id: &str, extra: Value) -> UiRequest {
+pub(crate) fn select(agent: &Agent, id: &str, extra: Value) -> UiRequest {
     let mut payload = json!({ "type": "extension_ui_request", "method": "select", "id": id, "title": "Deploy where?", "options": ["staging", "prod"] });
     if let (Value::Object(p), Value::Object(e)) = (&mut payload, extra) {
         p.extend(e);
@@ -120,7 +120,7 @@ fn select(agent: &Agent, id: &str, extra: Value) -> UiRequest {
     request
 }
 
-fn secret_request(agent: &Agent, id: &str) -> UiRequest {
+pub(crate) fn secret_request(agent: &Agent, id: &str) -> UiRequest {
     let request = UiRequest {
         id: id.into(),
         agent_id: agent.id.clone(),
@@ -140,7 +140,7 @@ fn assistant(agent: &Agent, text: &str) {
     tl.upsert(&item).unwrap();
 }
 
-fn timeline(agent: &Agent) -> String {
+pub(crate) fn timeline(agent: &Agent) -> String {
     std::fs::read_to_string(agent.dir.join("timeline.jsonl")).unwrap_or_default()
 }
 
@@ -160,7 +160,7 @@ async fn noticed(agent: &Agent, text: &str) {
     panic!("no “{text}” in {}", timeline(agent));
 }
 
-fn reports(agent: &Agent) -> Vec<Report> {
+pub(crate) fn reports(agent: &Agent) -> Vec<Report> {
     agent.state.lock().reports.clone()
 }
 
@@ -483,7 +483,8 @@ async fn a_relay_open_at_a_restart_is_offered_again() {
         let agents = fleet(&root);
         let c = agents.get("c").unwrap();
         let w = add(&agents, "w", "p", Life::Live, |st| st.outstanding = 1);
-        select(&w, "q1", json!({}));
+        // A permission: it makes no sense without the call it is for.
+        select(&w, "q1", json!({ "approval": true }));
         agents.relay_for_user("c", Manages::Project, "w", "q1", Some("Staging first.".into())).unwrap();
         settle().await;
         // The daemon dies: the copy is in meta.json, the dialog in no process any more.

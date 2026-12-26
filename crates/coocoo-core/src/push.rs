@@ -200,11 +200,18 @@ impl Push {
         match name {
             "agent.request" => {
                 let agent_id = data.get("agentId").and_then(Value::as_str).unwrap_or_default().to_owned();
-                if agent_id.is_empty() {
+                // A copy passed on to another chat of this host: its original was pushed already.
+                let copy = data.get("relay").is_some_and(|r| r.is_object() && r.get("hostId").is_none_or(Value::is_null));
+                if agent_id.is_empty() || copy {
                     return;
                 }
                 let title = title_of(&agent_id);
-                self.notify(host_id, "needs_you", &agent_id, &title);
+                self.notify("needs_you", &agent_id, agent_hash(host_id, &agent_id), &title);
+            }
+            // Only the project's name: what the entry says stays off the lock screen.
+            "needs.updated" if data["alert"] == true => {
+                let text = |key: &str| data["need"][key].as_str().unwrap_or_default();
+                self.notify("urgent", text("id"), "#/".to_owned(), text("projectName"));
             }
             "agent.updated" => {
                 let agent_id = data.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -218,15 +225,15 @@ impl Push {
                 }
                 let kind = if status == "error" { "failed" } else { "finished" };
                 let title = data.get("title").and_then(Value::as_str).unwrap_or_default().to_owned();
-                self.notify(host_id, kind, &agent_id, &title);
+                self.notify(kind, &agent_id, agent_hash(host_id, &agent_id), &title);
             }
             _ => {}
         }
     }
 
-    /// Fan one notification out to every subscribed, non-present device that wants it.
-    fn notify(self: &Arc<Self>, host_id: &str, kind: &str, agent_id: &str, title: &str) {
-
+    /// Fan one notification about `id` (an agent, an entry of “Needs you”) out to every
+    /// subscribed, non-present device that wants it. It opens `hash`.
+    fn notify(self: &Arc<Self>, kind: &str, id: &str, hash: String, title: &str) {
         let subs = self.subscriptions.lock().clone();
         if subs.is_empty() {
             return;
@@ -234,7 +241,7 @@ impl Push {
         let present = self.present.lock().clone();
         for sub in subs {
             let wants = match kind {
-                "needs_you" => sub.prefs.needs_you,
+                "needs_you" | "urgent" => sub.prefs.needs_you,
                 "finished" | "failed" => sub.prefs.finished,
                 _ => false,
             };
@@ -245,8 +252,8 @@ impl Push {
             let payload = Payload {
                 title: title_text,
                 body: truncate(&body, MAX_BODY),
-                hash: format!("#/a/{}/{}", host_id, agent_id),
-                tag: format!("{kind}:{agent_id}"),
+                hash: hash.clone(),
+                tag: format!("{kind}:{id}"),
             };
             let me = self.clone();
             tokio::spawn(async move {
@@ -422,10 +429,15 @@ impl Push {
     }
 }
 
+fn agent_hash(host_id: &str, agent_id: &str) -> String {
+    format!("#/a/{host_id}/{agent_id}")
+}
+
 /// Notification title/body per trigger; `agent` empty means privacy mode (no names).
 fn notification_text(kind: &str, agent: &str) -> (&'static str, String) {
     match kind {
         "needs_you" => ("Agent needs you", agent.to_owned()),
+        "urgent" => ("Urgent: needs you now", agent.to_owned()),
         "finished" => ("Ready for review", agent.to_owned()),
         "failed" => ("Agent failed", agent.to_owned()),
         _ => ("Coocoo", String::new()),
@@ -467,6 +479,7 @@ mod tests {
     fn notification_text_kinds() {
         assert_eq!(notification_text("needs_you", "Fix login"), ("Agent needs you", "Fix login".to_owned()));
         assert_eq!(notification_text("finished", "Fix login"), ("Ready for review", "Fix login".to_owned()));
+        assert_eq!(notification_text("urgent", "Greenhouse").1, "Greenhouse");
         assert_eq!(notification_text("failed", ""), ("Agent failed", String::new()));
         // Privacy mode: the name never reaches the payload.
         assert_eq!(notification_text("needs_you", "").1, "");
@@ -558,6 +571,12 @@ mod tests {
         // The event the agents subsystem emits when an agent asks the user something.
         let data = json!({ "id": "r1", "agentId": "agent1", "method": "ask", "payload": {}, "createdAt": 1 });
         push.on_event_data("e2ehost", "agent.request", &data, |id| format!("Title of {id}"));
+        // Passed on to another chat of the host: not a second time (the server answers once).
+        let mut copy = data.clone();
+        copy["relay"] = json!({ "agentId": "agent1", "agentTitle": "A", "requestId": "r1" });
+        push.on_event_data("e2ehost", "agent.request", &copy, |_| panic!("no second push"));
+        // An entry of “Needs you” that is not urgent: no push at once.
+        push.on_event_data("e2ehost", "needs.updated", &json!({ "need": { "id": "n1", "projectName": "P" } }), |_| String::new());
 
         let (method, body, vapid) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("push service was called").unwrap();
         server.abort();

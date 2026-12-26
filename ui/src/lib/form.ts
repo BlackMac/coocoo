@@ -213,10 +213,32 @@ export function formData(form: HTMLFormElement): Record<string, FormValue> {
   return data;
 }
 
+const HEADS = 'legend, p, h1, h2, h3, h4, label';
+
+/** The element whose text is the form's summary, unless it is a control's label. */
+export function formHead(form: HTMLElement): HTMLElement | undefined {
+  const first = form.querySelector<HTMLElement>(HEADS);
+  return first && first.localName !== 'label' ? first : undefined;
+}
+
+/** What a form that is one choice (a single radio group and nothing else) would send now; `undefined`
+ *  for any other form. */
+export function formChoice(form: HTMLFormElement): string | undefined {
+  const controls = (Array.from(form.elements) as HTMLElement[]).filter((el) => el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement);
+  const radios = controls.filter((el): el is HTMLInputElement => el instanceof HTMLInputElement && el.type === 'radio');
+  const others = controls.filter((el) => !radios.includes(el as HTMLInputElement) && el.dataset.otherText === undefined);
+  if (!radios.length || others.length || new Set(radios.map((r) => r.name)).size > 1) return undefined;
+  const on = radios.find((r) => r.checked);
+  if (!on) return '';
+  const label = on.closest('label');
+  const text = on.dataset.other !== undefined ? label?.querySelector<HTMLInputElement>('input[data-other-text]')?.value : (label?.textContent ?? on.value);
+  return (text ?? '').replace(/\s+/g, ' ').trim();
+}
+
 /** One line for lists: the form's first legend or paragraph. */
 export function formSummary(html: string): string {
   const doc = new DOMParser().parseFromString(html, 'text/html');
-  const first = doc.querySelector('legend, p, h1, h2, h3, h4, label');
+  const first = doc.querySelector(HEADS);
   const text = (first?.textContent ?? doc.body.textContent ?? '').replace(/\s+/g, ' ').trim();
   return text || 'Form';
 }

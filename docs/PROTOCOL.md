@@ -65,7 +65,7 @@ Params marked `?` are optional. Return types refer to `types.rs`.
 | `push.devices` | – | `{ clientId, device, prefs, createdAt, lastSeen }[]` — registered devices (endpoints and keys never leave the daemon) |
 | `push.ack` | `{ clientId, visible: bool }` | `{}` — presence: while a client of `clientId` is visible, this daemon pushes nothing to its subscriptions (the tab already shows it) |
 
-Push delivery: each daemon pushes only its own agents' events (`agent.request` → "Agent needs you"; `agent.updated` with `unread` and no open request → "Ready for review"/"Agent failed"), so a device subscribed to several daemons gets every event exactly once. Payloads carry only the notification title, the agent title (per `agentNames`) and the deep link — never transcript text. A push service answering `404`/`410` prunes the subscription; devices unseen for 90 days are swept every 6 h. The client needs HTTPS and a service worker (`/sw.js`); iOS additionally requires the Home Screen install (the settings view explains this case).
+Push delivery: each daemon pushes only its own agents' events (`agent.request` → "Agent needs you"; `agent.updated` with `unread` and no open request → "Ready for review"/"Agent failed"; `needs.updated` with `alert` → "Urgent: needs you now" with the project's name, for devices with `needsYou`), so a device subscribed to several daemons gets every event exactly once. A dialog passed on to another chat of the same host is pushed once, with the original. Payloads carry only the notification title, the agent title (per `agentNames`) and the deep link — never transcript text. A push service answering `404`/`410` prunes the subscription; devices unseen for 90 days are swept every 6 h. The client needs HTTPS and a service worker (`/sw.js`); iOS additionally requires the Home Screen install (the settings view explains this case).
 
 ### projects / git / fs — `coocoo-workspace`
 | Method | Params | Result |
@@ -142,6 +142,7 @@ upstream, ≤ 8 in parallel) and `git.prStatus` — never on watcher or turn ref
 | `git.outgoing` | `{ projectId, path }` | `CommitInfo[]` (newest first, ≤ 200) — what `git.push` would send: `@{upstream}..HEAD`, else the commits no branch of the remote has |
 | `git.prCreate` | `{ projectId, path, title, body?, draft?: bool, base? }` | `PullRequestInfo` — pushes first when the branch has no upstream (or it is gone) or unpushed commits, then `gh pr create --base <base> --head <branch>` (body via stdin); `base` defaults to the main worktree's branch. `unavailable` without a usable `gh`, `conflict` when the remote is not on GitHub, the push fails or `gh` refuses (e.g. a PR exists already) |
 | `git.prStatus` | `{ projectId, path }` | `PullRequestInfo \| null` — looks the branch's pull request up now (`gh pr list --head <branch> --state all`) and emits `project.updated` with it |
+| `git.prState` | `{ url }` | `{ state: "open" \| "closed" \| "merged" }` — of any GitHub pull request `gh` can read; `unavailable` without `gh` or its login |
 | `git.prMerge` | `{ projectId, path, method: "squash" \| "merge" \| "rebase", deleteBranch?: bool }` | `{ ok: bool, output: String }` — `gh pr merge <n> --<method>` for the branch's open pull request (never `--admin`, `--auto` or `-d`, which would switch branches in the worktree); then optionally `git push <remote> --delete <branch>`, then `git.fetch`. A merged PR makes the worktree removable in the UI even when a squash merge left it "ahead" |
 | `git.worktreeCreate` | `{ projectId, branch?, base? }` | `WorktreeRef` — new branch (default `coocoo/<id>`) from `base` (default current branch) under `<data_dir>/worktrees/<project-name>-<project-id>/<branch-slug>` |
 | `git.worktreeRemove` | `{ projectId, path, deleteBranch?: bool }` | `{}` |
@@ -280,6 +281,17 @@ session, whoever sent it (the user, an agent, a report, a schedule, a card).
   chat; `agents.prompt` returns the error instead.
 - **Slash commands** are followed only until omp acknowledges them: they leave no message in the
   session that could be checked.
+
+**Dialogs outlive the daemon.** A dialog waits in a tool call of the agent's process, which ends when
+the daemon stops, is updated or crashes. It stays open all the same: `meta.json` keeps it (`dialogs`),
+and after the start the agent is `waiting` again, with the same request ids and without a process, so
+copies passed on stay valid too. The answer, from `agents.respond` or `secrets.provide` as before, then
+goes to the agent as a message with the question and the answer, which starts it; it is in the outbox
+under the request's id before the dialog is taken out, so it arrives once. Until then other messages
+reach the agent as usual, with a note that its question is still open (not shown in the chat). Not kept
+are permissions (tool and plan approvals) and Coocoo's own confirmations: those agents are told that
+the restart cut them off, and ask again. A version up to 0.26 ignores `dialogs` and shows the agent as
+cut off.
 
 **Fresh context.** A session re-reads its whole context on every request, and after a pause
 writes it into the provider's prompt cache again, although a new task rarely needs the earlier
@@ -466,6 +478,55 @@ every thread names its host, so threads of several hosts can stand side by side.
   taken/renewed/refused), `forum.close`, `forum.release`, `forum.expire`, `forum.delete`,
   `forum.settings` and agents' `forum.read` (`meta.hits`), without any text.
 
+### needs — `coocoo-agents` (“Needs you”: what waits for the user)
+A client shows everything that waits for the user on all hosts in one list. Open dialogs
+(`AgentDetail.requests`), copies passed on and agents that stopped with an error are in it by
+themselves, from the methods above; what is nowhere else is an entry here, a `Need`, in
+`<data_dir>/needs.json` on the host of the agent that added it: `{ id, hostId, kind: "decision" |
+"todo", projectId?, projectHost?, projectName?, title, reason, options?, recommended?, link?, due?
+(YYYY-MM-DD), pr?, cardId?, urgent? (why), calmed?, solved?: { at, note? }, tell?, author: { id, title },
+snoozedUntil?, createdAt, updatedAt, closed?: { at, why, answer?, note? } }`. All texts are plain text:
+a client shows them without Markdown or images, and a link with where it leads.
+
+| Method | Who | Params | Result |
+|---|---|---|---|
+| `needs.list` | user, agents | `{ closedSince? }` | `{ needs: Need[], later }` — the open entries and those closed since then; `later` maps `request:<id>` and `agent:<id>` to until when the user put that dialog or stopped agent off. An agent gets the open ones of its project (the Fleet Coordinator: of the host) |
+| `needs.add` | agents | `{ kind, title (≤ 120 characters), reason (≤ 240), options? (decision: 2–4 of ≤ 80), recommended? (decision: one of them), link?, due?, pr?, cardId?, urgent?, tellWhenDone?, projectId?, host? }` | `Need`; `projectId`/`host` (another project, also of a linked host) only from the Fleet Coordinator |
+| `needs.update` | user, agents | `{ id, … }` | `Need` — an agent changes any of these fields (an empty text removes one); the user sends `urgent: ""` (not urgent, for good) or nothing (still relevant) |
+| `needs.close` | user, agents | `{ id, note? }` | `Need` — of an urgent entry an agent only reports that it is solved |
+| `needs.answer` | user | `{ id, answer (≤ 4000) }` | `Need`; `conflict` with the first answer once there is one |
+| `needs.reopen` | user | `{ id }` | `Need` — no longer tied to its pull request or card; a new answer says that it replaces the earlier one |
+| `needs.snooze` | user | `{ id? \| requestId? \| agentId?, until? }` | `{}` — without `until` it is back; `conflict` for an urgent entry |
+| `needs.check` | user | `{}` | `{}` — looks the pull requests of open entries up, at most once a minute |
+
+- **Who.** An agent changes its own entries, a coordinator all of its project on its host. An agent has
+  at most one open entry, a coordinator five per project (the Fleet Coordinator five for each project it
+  adds entries for), either of them five urgent ones besides; a refusal names what is open. An agent
+  that works for another one adds none that is not urgent: its report goes there. Refused as well are
+  a second open entry about the same `pr`, `cardId` or title, and one that names an open dialog (its
+  request id or agent id): that goes to the user with `coocoo_request_relay`. Agents use the tool
+  `coocoo_needs_you` (`action`: list, add, update, close), whose result always lists what is open.
+  Secrets of the agent's process and of both projects are masked before anything is stored.
+- **The answer** is a message to the agent that begins with `[From the user's list “Needs you”: `, with
+  the entry and the answer word for word. It is stored with the entry first, then put into the agent's
+  outbox under a fixed id, then noted as handed over; the next start goes on where a daemon that died
+  stopped, so it arrives once. A busy agent reads it after its turn, a hibernated one is woken. If the
+  agent is archived or deleted the project's coordinator gets it; without one the decision closes
+  (`agentGone`), while to-dos stay. An answer is only a message: permissions, secrets and
+  confirmations keep their own dialogs.
+- **Closing by itself** (`closed.why`): `merged` or `prClosed` with the GitHub pull request, looked up
+  with the host's `gh` (`git.prState { url }` → `{ state }`) every 15 minutes while an entry waits for
+  one, on `needs.check` and after `git.prMerge`; `cardDone` or `cardGone` with the card of the project's
+  board. The agent hears of `prClosed`, and of a to-do that is done only if it set `tellWhenDone`.
+- **Order**, the same in every client and without a model: urgent entries apart; then what is due today
+  or earlier, dialogs and stopped agents, the rest, the oldest first within each. Three are shown at
+  once; entries with a later `due` and the others follow. “Later” puts something off until eight the next morning.
+- Entries nobody touched for three days are listed in the coordinator's round prompt; without a
+  coordinator clients ask after 14 days whether one still matters. Closed ones are kept 14 days.
+- Hosts up to 0.26 answer `unknown_method`: a client shows their dialogs and stopped agents and says so.
+- Usage log: `needs.add/answer/close/reopen/snooze/calm` (`meta.kind`, `urgent`, `why`, and for an answer
+  `recommended`: whether it was the recommended one), without any text.
+
 ### coordinators — `coocoo-agents` (one coordinating agent per project)
 Stored per host in `<data_dir>/coordinators.json`. A project's `Coordinator` (`projectId`,
 `projectPath` (its directory; empty in records written before it was kept), `agentId`, `enabled`, `time` (`HH:MM`), `moreTimes?` (further rounds a day, only the Improver's), `timezone`, `maxAgents`, `lastRound?`, `nextRoundAt?`,
@@ -627,8 +688,9 @@ and does not fail `projects.add`.
     copy (`agent.requestResolved`) with a notice in that chat and a report
     (`the request you passed on to the user is closed`) with the answer; for a secret only that it
     was saved or declined. Withdrawn originals (omp cancel, aborted tool call) and ones gone with
-    the process close their copies the same way. Copies cannot outlive the daemon: the next start
-    closes them with a notice and marks the asking agent (`relayAgain` in its `meta.json`); the
+    the process close their copies the same way. A copy outlives a restart with its original
+    (“Dialogs outlive the daemon” under `agents`). Where that one does not (a permission), the next start
+    closes the copy with a notice and marks the asking agent (`relayAgain` in its `meta.json`); the
     request it opens in its next turn is passed on to the same chat again. Archiving or deleting
     the managing agent drops its copies.
   - `coocoo_output`, `coocoo_wait` (`agents.output` carries `requests`) and `coocoo_agents` (for
@@ -656,10 +718,10 @@ and does not fail `projects.add`.
   coordinator (`payload`: `title`, `message` with the facts, `yesLabel`, `noLabel`, `danger`),
   answered with `agents.respond` (`{ confirmed }` or `{ cancelled: true }`); it never reaches omp,
   and the tool acts only on `confirmed: true`. Reasons to ask: the agent is `starting`, `running`
-  or `waiting`, is pinned, is the target of a schedule, or works on a card in Doing; for a deletion
+  or `waiting`, is pinned, is the target of a schedule, works on a card in Doing, or has an open entry in “Needs you”; for a deletion
   also uncommitted files in its worktree or commits its base branch lacks (looked up afresh with
   `projects.refresh`; a branch merged by squash or rebase, `changesInBase`, lacks nothing). During
-  a round nobody watches, so the tool refuses instead of asking and the coordinator reports it.
+  a round nobody watches, so the tool refuses instead of asking and the coordinator adds it to “Needs you”.
 - **A persona's assistant.** The agent in the directory of a project with a persona
   (`Project.persona`; no worktree, started by no other agent) gets `coocoo_agent_archive`,
   `coocoo_agent_delete` and `coocoo_models` too, without the role, the round or the instructions:
@@ -1139,7 +1201,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   user/switch/fallback/respawn), `retry.start`/`retry.end`, `compaction`, `agent.crash`,
   `agent.hibernate`, `agent.resume`, `context.fresh`, `context.keep`, `command.refused`,
   `fleet.role`, `improver.role`, `prompt.daemon` (a prompt Coocoo itself sent: reports, schedules, rounds, cards,
-  restarts, notices; `meta.chars`), `forum.*` (see `forum`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
+  restarts, notices; `meta.chars`), `forum.*` (see `forum`), `needs.*` (see `needs`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
 - **Client events** (`insights.track`): `ui.route`, `ui.tab`, `ui.panel`, `ui.palette.open|run`,
   `ui.shortcut`, `ui.dialog.open|submit|cancel`, `ui.slash`, `ui.model.open|pick`, `ui.context`,
   `ui.leave`, `ui.return`, `ui.example`.
@@ -1218,6 +1280,7 @@ are shown in, with `Connection-Allowlist: ()`, which blocks all connections in b
 | `fleet.mail` | `{ hostId }` — something waits here for agents of that linked host | all (for its daemon) |
 | `improver.updated` | `ImproverState` — the Improver of this host was switched, changed, or its reach did | all |
 | `improver.finding` / `improver.post` / `improver.order` | `Finding` / `ImproverPost` / `ImproverOrder` — new or changed | all |
+| `needs.updated` | `{ need?, alert?, later? }` — an entry of “Needs you” was added, changed or closed (`alert`: it just became urgent), or the whole `later` map changed | all |
 | `forum.thread` | `ForumThread` without its replies — opened, answered, renewed or closed | all |
 | `forum.removed` | `{ id }` — the user deleted the thread | all |
 | `forum.settings` | `{ projectId, enabled }` | all |
@@ -1293,7 +1356,8 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   `coocoo_task_summary` (`title?` in an agent's first call names the agent, see “Titles” under `agents`; `summary` sets `AgentSummary.task` = `{ text, since? }`: one or two sentences on the agent's current task, single line, ≤ 400 bytes, and the time of the newest user message, so the UI pins it above the transcript and jumps to that message),
   `kanban_list`, `kanban_add` (suggestions go to the inbox, work the user asked for to todo; also problems with the task or environment in unattended runs; `topic` for recurring cards, see `boards.cardAdd`), `kanban_edit` (title and/or body of a card), `kanban_move`, `kanban_delete` (inbox cards only), `kanban_done`, `kanban_refine` (attach a refinement with mocks, see `boards.refinementSave`) for the board of the agent's project, `kanban_importers`, `kanban_importer_save` (create/change a script or feed importer; runs it once and reports the result), `kanban_importer_delete` for its inbox importers (agents cannot create or change `command` importers),
   `coocoo_schedules`, `coocoo_schedule_save` (create/change a scheduled run of the agent's project: `cron` or `at` as an ISO 8601 date-time, read in `timezone` without an offset; `agentId: "self"` targets the agent itself) and `coocoo_schedule_delete`,
-  `coocoo_forum` (search, list and read the host's Forum) and `coocoo_forum_post` (`action`: post, reply, claim, release, close), unless the Forum is off for the project (see `forum`), and
+  `coocoo_forum` (search, list and read the host's Forum) and `coocoo_forum_post` (`action`: post, reply, claim, release, close), unless the Forum is off for the project (see `forum`),
+  `coocoo_needs_you` (the user's list “Needs you”, see `needs`; not for the Improver), and
   `coocoo_secret_request` (ask the user for a secret without seeing it, see `secrets`);
 - passes `--append-system-prompt` telling the agent it runs in Coocoo, to call `coocoo_task_summary` first whenever it starts a new task (the first time with a `title`, except coordinators), to get secrets only through `coocoo_secret_request` and never print or re-encode them, and to note what later work needs to know about the project (build, test, deploy, conventions, the user's preferences) briefly in `AGENTS.md` in the project root, which omp loads into every session, since a later task may start in a fresh session (“Fresh context”); while the Forum is on for the project, when to use it (see `forum`); when other agents (not archived) work in the same working copy (the same directory, or within one project's checkout one inside the other; worktrees are separate), it also lists them (title, id, status, task; at most 10) with the rules for shared work (don't revert, stash, reset or reformat their changes, commit only your own, don't switch the branch, coordinate with `coocoo_send`). Agents already in that working copy are told when a new one is created (except the one that started it, its `parentId`: its `coocoo_spawn` result says so): as an `aside` while in a turn, else at the start of their next turn (never woken for it); a process that starts gets the current list instead;
 - enables `set_ask_dialog` and surfaces omp `extension_ui_request`s as `UiRequest`s. omp ≥ 19's `ask` tool sends `method: "form"` with the agent's HTML `<form>` (`payload.html`); clients render it from an allowlist (no scripts, styles or event handlers; an `<img src>` from another address only after a tap), add the "Other" answer omp promises for radio and checkbox groups, and answer with `{ data }` by control name (string, number for `type=number`, string array for checkbox groups and multi-selects; unchecked radios and lone checkboxes omitted) or `{ cancelled: true }`. A `<booldeck>` of yes/no `<card name>`s (omp ≥ 19.4) is rendered as one block per card with its two answers (the deck's or card's `yes`/`no` labels) and answered with a boolean per card name, skipped cards omitted. A `select` that is a tool approval carries `approval: true` (omp ≥ 19.5.1);

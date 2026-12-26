@@ -728,7 +728,8 @@ fn refine_prompt(card: &Card, boards_dir: &Path) -> String {
          helps, make UI mocks as images or self-contained HTML files outside the project (e.g. in /tmp). Finally \
          call `kanban_refine` with this card id, the refinement as Markdown (goal, behaviour, approach, open \
          questions and risks) and the mock files as attachments; it is shown in the chat and on the card, which \
-         then waits in Todo until the user starts it. Keep your closing answer short: the refinement speaks for \
+         then waits in Todo until the user starts it. If it needs a decision from the user first and nobody answered \
+         with `ask`, add that with `coocoo_needs_you` (`cardId`: this card). Keep your closing answer short: the refinement speaks for \
          itself.",
     );
     text
@@ -1097,6 +1098,7 @@ impl Agents {
                     self.record(|| event.project(Some(project_id)));
                 }
             }
+            self.needs_board_changed(project_id, board);
             self.emitter.emit(events::PROJECT_BOARD, &BoardEvent { project_id: project_id.to_owned(), board: board.clone() });
         }
         Ok(result)
