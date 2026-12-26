@@ -1093,7 +1093,9 @@ End your turn now with a one-line note; Coocoo restarts your session and tells y
         let agent = agent.clone();
         self.handle().spawn(async move {
             if me.draining.load(std::sync::atomic::Ordering::Acquire) {
-                // The restart reloads the secrets anyway.
+                // The restart reloads the secrets anyway, and tells it to go on.
+                agent.state.lock().goes_on_after_restart();
+                me.changed(&agent);
                 return;
             }
             {
@@ -1113,6 +1115,7 @@ End your turn now with a one-line note; Coocoo restarts your session and tells y
                 Ok(_) => {}
                 Err(err) => {
                     tracing::warn!(agent = %agent.id, %err, "restart for a new secret failed");
+                    me.continues_not(&agent);
                     return;
                 }
             }
@@ -1124,10 +1127,29 @@ Continue where you left off. Use the value only through the variable or the file
                 if names.len() > 1 { "are" } else { "is" },
                 if names.len() > 1 { "s" } else { "" },
             );
-            if let Err(err) = me.prompt_text(&agent.id, message).await {
+            if let Err(err) = me.prompt_resumed(&agent.id, message).await {
                 tracing::warn!(agent = %agent.id, %err, "cannot tell the agent that its secret is loaded");
+                if me.draining.load(std::sync::atomic::Ordering::Acquire) {
+                    agent.state.lock().goes_on_after_restart();
+                    me.changed(&agent);
+                } else {
+                    me.continues_not(&agent);
+                }
             }
         });
+    }
+
+    /// `agent` could not be told to go on: what it said last was its answer after all.
+    fn continues_not(&self, agent: &Arc<Agent>) {
+        {
+            let mut st = agent.state.lock();
+            if !std::mem::take(&mut st.continues) {
+                return;
+            }
+            st.sync();
+        }
+        self.changed(agent);
+        self.report_turn_end(agent, None);
     }
 }
 

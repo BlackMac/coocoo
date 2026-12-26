@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod goes_on;
 mod notices;
 mod quiet;
 

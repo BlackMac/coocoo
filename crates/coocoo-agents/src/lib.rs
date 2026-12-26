@@ -327,9 +327,11 @@ impl Agents {
         for agent in agents {
             let (proc, requests) = {
                 let mut st = agent.state.lock();
-                if !matches!(st.life, Life::Live | Life::Starting) {
+                let resting = !matches!(st.life, Life::Live | Life::Starting);
+                if resting && !st.continues {
                     continue;
                 }
+                st.goes_on_after_restart();
                 let (busy, asked) = (st.busy(), !st.requests.is_empty());
                 let (proc, requests) = st.take_process(Life::Hibernated);
                 let gone = st.keep_dialogs(requests);

@@ -41,6 +41,9 @@
 //!   so nothing ping-pongs.
 //! - Which reports and answers to them need nothing from the user is noted in the chat
 //!   ([`State::judge_quiet`], `TimelineItem.quiet`): clients fold them. It changes nothing here.
+//! - A turn that Coocoo has the agent go on with is one turn: while it restarts the session for a
+//!   new secret ([`State::continues`]) nothing is reported, and the agent does not look finished.
+//!   Nor is a turn over while omp waits for jobs of the agent, whose results wake it.
 //! - During a restart's drain nothing is reported or delivered: paused agents report when they
 //!   finish after the restart; [`Agents::reports_after_restart`] settles what ended unseen.
 
@@ -347,7 +350,7 @@ impl Ended {
 impl State {
     /// The reports to deliver now: only between turns, without an open dialog.
     fn take_due_reports(&mut self) -> Vec<Report> {
-        let between_turns = !self.busy() && self.requests.is_empty() && matches!(self.life, Life::Live | Life::Hibernated | Life::Crashed);
+        let between_turns = !self.busy() && !self.continues && self.requests.is_empty() && matches!(self.life, Life::Live | Life::Hibernated | Life::Crashed);
         if self.deleted || !between_turns {
             return Vec::new();
         }
@@ -420,8 +423,14 @@ impl State {
     }
 
     /// The turn just ended (`stop`: how, since the last answer): what is due for it. `None` when
-    /// the agent is not between turns.
+    /// the agent is not between turns, also as Coocoo is about to have it go on.
     pub(crate) fn turn_ended(&mut self, agent_id: &str, stop: Option<PromptStatus>) -> Option<Ended> {
+        if self.is_live() && !self.secret_restart.is_empty() {
+            self.continues = true;
+            (self.answered, self.stretch) = (None, None);
+            self.sync();
+            return None;
+        }
         let outcome = self.outcome(stop);
         self.judge_quiet(outcome == Some(Outcome::Finished));
         let outcome = outcome?;
@@ -445,6 +454,8 @@ impl State {
         };
         self.judge_quiet(outcome == Outcome::Finished);
         let report = self.report(agent_id, outcome, error);
+        // The answer to a dialog from before a restart, or the restart for a secret, is to come.
+        let background = background || !self.kept.is_empty() || !self.secret_restart.is_empty();
         let ended = self.ended(report, false, background);
         self.silent = true;
         (!ended.read.is_empty()).then_some(ended)

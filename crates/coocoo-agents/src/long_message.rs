@@ -54,6 +54,15 @@ fn excerpt(message: &str, path: &Path) -> String {
     )
 }
 
+/// Save `message`, which `agent` did not get and the chat does not show whole (blocking); where.
+pub(crate) fn keep(agent: &Agent, message: &str) -> std::io::Result<std::path::PathBuf> {
+    let dir = agent.dir.join("messages");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.txt", coocoo_proto::util::new_id()));
+    std::fs::write(&path, message)?;
+    Ok(path)
+}
+
 impl Agents {
     /// `message`, or for an over-long one the excerpt pointing to the file it was saved to.
     pub(crate) async fn shorten_long_message(&self, agent: &Arc<Agent>, message: String) -> ApiResult<String> {

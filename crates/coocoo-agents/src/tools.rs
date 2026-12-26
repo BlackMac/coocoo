@@ -41,7 +41,7 @@ const MAX_EVENTS: u64 = 2000;
 /// Longest task summary kept, in bytes (≈ two sentences).
 const TASK_BYTES: usize = 400;
 /// Ends a message whose sender gets a report: spares the receiver a reply by `coocoo_send`.
-pub(crate) const REPORTED_NOTE: &str = "\n\n(Coocoo passes your final answer of this turn back to the sender by itself: no need to reply with coocoo_send.)";
+pub(crate) const REPORTED_NOTE: &str = "\n\n(Coocoo passes your final answer of this turn back to the sender by itself: no need to reply with coocoo_send. What you learn after it, e.g. from a service you started or on a schedule of your own, does not get there by itself: send that.)";
 
 /// Ends a message of `coocoo_send` with `notice`. Written by the sender's host, so an older one
 /// that receives it needs to know nothing about notices.

@@ -21,6 +21,25 @@ fn delegated(home: &Home, n: u32, secs: f64) -> String {
     format!("Task\nRUN {}", json!([{ "tool": "coocoo_spawn", "args": { "prompt": work(n, secs), "title": "worker", "cwd": dir } }]))
 }
 
+/// While the daemon is down: its restart cut off the workers of [`delegated`], which do their steps
+/// again when they are told.
+fn cut_off(home: &Home) {
+    for agent in std::fs::read_dir(home.0.join("data/agents")).unwrap().flatten() {
+        change_meta(home, agent.file_name().to_str().unwrap(), &|meta| {
+            if meta["summary"]["title"] == "worker" {
+                meta["restart"] = json!("interrupted");
+            }
+        });
+    }
+}
+
+fn change_meta(home: &Home, agent: &str, change: &dyn Fn(&mut Value)) {
+    let path = home.0.join("data/agents").join(agent).join("meta.json");
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    change(&mut meta);
+    std::fs::write(&path, meta.to_string()).unwrap();
+}
+
 /// Until the agent has given the answer `NEWS-<n>`.
 async fn answered(ui: &mut Client, host: Option<&str>, agent: &str, n: u32) {
     let deadline = tokio::time::Instant::now() + STEP;
@@ -34,7 +53,9 @@ async fn answered(ui: &mut Client, host: Option<&str>, agent: &str, n: u32) {
 /// Everything `agent` got, once nothing is owed to it.
 async fn all_reports(ui: &mut Client, agent: &str) -> Vec<String> {
     ui.until(None, "agents.get", json!({ "id": agent }), |a| a["summary"].get("awaiting").is_none() && a["summary"]["status"] == "idle").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A report may just have been taken in.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    ui.idle(None, agent).await;
     ui.reports(agent, 0).await
 }
 
@@ -142,6 +163,7 @@ async fn a_restart_changes_nothing_about_whom_an_answer_is_for() {
     let (c, d) = (s.c.clone(), s.d.clone());
     other_topics_stay(&mut s.ui, &s.home, &c, None, &d, 3.0).await;
     s.daemon.shutdown().await;
+    cut_off(&s.home);
     s.daemon = s.home.start("127.0.0.1:0").await;
     s.ui = Client::connect(&s.daemon).await;
     result_came(&all_reports(&mut s.ui, &c).await);
@@ -152,6 +174,7 @@ async fn a_restart_changes_nothing_about_whom_an_answer_is_for() {
     other_topics_stay(&mut f.ui, &f.home_b, &x, Some(&b), &c, 3.0).await;
     let addr = f.b.local_addr().to_string();
     f.b.shutdown().await;
+    cut_off(&f.home_b);
     f.b = f.home_b.start(&addr).await;
     f.ui.online(&b).await;
     result_came(&all_reports(&mut f.ui, &x).await);
@@ -218,12 +241,8 @@ async fn what_an_older_coocoo_left_open_ends() {
     s.ui.idle(None, &d).await;
     s.daemon.shutdown().await;
     // As 0.26.0 wrote it: still owed, and not noted what is for whom.
-    let edit = |agent: &str, change: &dyn Fn(&mut Value)| {
-        let path = s.home.0.join("data/agents").join(agent).join("meta.json");
-        let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        change(&mut meta);
-        std::fs::write(&path, meta.to_string()).unwrap();
-    };
+    cut_off(&s.home);
+    let edit = |agent: &str, change: &dyn Fn(&mut Value)| change_meta(&s.home, agent, change);
     let since = std::cell::Cell::new((0, 0));
     edit(&d, &|meta| {
         let awaiting = meta["awaiting"].as_array_mut().unwrap();

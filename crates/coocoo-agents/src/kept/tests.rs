@@ -119,11 +119,23 @@ async fn a_kept_secret_request_saves_the_value_and_never_passes_it_on() {
     secret_request(&w, "s1");
     agents.shutdown().await;
     assert!(agents.handle_method("agents.respond", json!({ "id": "w", "requestId": "s1", "response": { "value": "x" } })).await.is_err());
+    // Its omp cannot start: the message is given up once it is this agent's turn to be sent to.
+    let sending = w.sending.lock().await;
     agents.handle_method("secrets.provide", json!({ "id": "w", "requestId": "s1", "value": "dummy-value-0815" })).await.unwrap();
     assert!(std::fs::read_to_string(root.join("data/secrets/p.json")).unwrap().contains("dummy-value-0815"));
     let sent = outbox_of(&w);
     assert!(sent[0].1.contains("The user saved DUMMY_TOKEN: use $DUMMY_TOKEN") && !sent[0].1.contains("0815"), "{}", sent[0].1);
     assert_eq!(w.summary().pending_requests, 0);
+    // Then the chat has it, and the agent is marked as failed.
+    drop(sending);
+    let given_up = || w.timeline.lock().last(ItemKind::Error).is_some_and(|i| i.text.as_deref().is_some_and(|t| t.contains("Message not delivered") && t.contains("use $DUMMY_TOKEN")));
+    for _ in 0..200 {
+        if given_up() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(given_up() && w.summary().error.is_some() && outbox_of(&w).is_empty(), "{:?}", w.timeline.lock().last(ItemKind::Error));
     let _ = std::fs::remove_dir_all(root);
 }
 

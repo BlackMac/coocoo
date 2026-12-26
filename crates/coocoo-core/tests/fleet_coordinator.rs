@@ -22,7 +22,8 @@ const STEP: Duration = Duration::from_secs(20);
 
 /// An omp whose “model” does what a line `RUN [steps]` of the prompt says, in order:
 /// `{"tool", "args"}` calls a host tool, `{"ask": {select payload}}` opens a dialog, `{"sleep"}`
-/// waits, `{"die"}` ends the process; a line `SAY <text>` has it say that. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
+/// waits, `{"die"}` ends the process, `{"later": [secs, text]}` leaves a job running whose result it says by
+/// itself then; a line `SAY <text>` has it say that. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
 /// or `ok`. Told that a restart cut it off, it does the steps again. While a file `.background` is
 /// in its directory it has jobs running. What it was started with and
 /// its tools and prompts it appends to a file `.record` in its directory, if there is one. Its models think at
@@ -50,7 +51,7 @@ def send(frame):
     sys.stdout.write(json.dumps(frame) + "\n")
     sys.stdout.flush()
 send({"type": "ready"})
-queue, n = [], 0
+queue, n, job = [], 0, None
 def read(timeout=None):
     if later and timeout is None:
         return later.pop(0)
@@ -76,7 +77,7 @@ def handle(msg):
         level = real(msg["level"])
     if kind == "get_state" and level:
         data = {"sessionId": "s", "thinkingLevel": level, "thinkingLevels": ["off", "auto", "low", "high"]}
-    if kind == "get_state" and os.path.exists(".background"):
+    if kind == "get_state" and (job or os.path.exists(".background")):
         data = {"sessionId": "s", "hasPendingAsyncWork": True}
     if kind == "remove_queued_message":
         found = [m for m in queue if m["message"] == msg["message"]]
@@ -100,7 +101,10 @@ def until(kind, rid):
         if got and got["type"] == kind and got["id"] == rid:
             return got
 def step(s):
-    global n, dialog
+    global n, dialog, job
+    if "later" in s:
+        job = (time.time() + s["later"][0], s["later"][1])
+        return None
     n += 1
     rid = "s%d" % n
     if "sleep" in s:
@@ -126,9 +130,25 @@ def step(s):
     send({"type": "host_tool_call", "id": rid, "toolCallId": rid, "toolName": s["tool"], "arguments": s.get("args", {})})
     got = until("host_tool_result", rid)
     return ("ERROR " if got.get("isError") else "") + got["result"]["content"][0]["text"]
+def says(mid, text):
+    final = {"role": "assistant", "content": [{"type": "text", "text": text}]}
+    send({"type": "message_start", "message": {"role": "assistant", "content": []}, "messageId": mid})
+    send({"type": "message_end", "message": final, "messageId": mid})
+    send({"type": "turn_end", "message": final})
+    return final
 while True:
     while not queue:
-        handle(read())
+        if not job:
+            handle(read())
+            continue
+        try:
+            handle(read(max(job[0] - time.time(), 0.001)))
+        except lines_queue.Empty:
+            text, job = job[1], None
+            n += 1
+            send({"type": "agent_start"})
+            send({"type": "agent_end", "messages": [says("m%d" % n, text)]})
+            send({"type": "session_settled"})
     msg = queue.pop(0)
     n += 1
     mid = "m%d" % n
@@ -141,6 +161,8 @@ while True:
     for line in msg["message"].splitlines():
         if "The restart cut off your previous turn" in line and os.path.exists(".cut"):
             line = open(".cut").read()
+        if ("Coocoo restarted your session" in line or "Continue the task you paused" in line) and os.path.exists(".after"):
+            line = "SAY " + open(".after").read()
         if line == "[Coocoo daily round]" and os.path.exists(".round"):
             line = open(".round").read()
         if line.startswith("SAY "):
@@ -157,13 +179,11 @@ while True:
                 break
     in_turn = False
     text = "\n".join(said) or " ".join(sorted(set(re.findall(r"NEWS-\d+", msg["message"])))) or "ok"
-    final = {"role": "assistant", "content": [{"type": "text", "text": text}]}
-    send({"type": "message_start", "message": {"role": "assistant", "content": []}, "messageId": mid})
-    send({"type": "message_end", "message": final, "messageId": mid})
-    send({"type": "turn_end", "message": final})
+    final = says(mid, text)
     send({"type": "agent_end", "messages": [user, final]})
-    send({"type": "prompt_result", "id": msg["id"], "agentInvoked": True, "status": status, "sessionSettled": True})
-    send({"type": "session_settled"})
+    send({"type": "prompt_result", "id": msg["id"], "agentInvoked": True, "status": status, "sessionSettled": not job})
+    if not job:
+        send({"type": "session_settled"})
 "#;
 
 struct Home(PathBuf);

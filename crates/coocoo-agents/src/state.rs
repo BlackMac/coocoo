@@ -299,6 +299,9 @@ pub(crate) struct State {
     /// Secrets saved for this agent that its process does not have yet: it is restarted once
     /// it is idle ([`crate::Agents::restart_for_secrets_when_idle`]).
     pub secret_restart: Vec<String>,
+    /// Coocoo restarts its session for them and tells it to go on: until then its turn is not over,
+    /// and nobody takes its last words for the answer ([`crate::report`]).
+    pub continues: bool,
     /// Sessions left for a fresh one, oldest first. `summary.cost_usd` and `summary.tokens`
     /// count them and the current session.
     pub past_sessions: Vec<PastSession>,
@@ -378,6 +381,7 @@ impl State {
             fallback_pending: false,
             spawn_versions: HashMap::new(),
             secret_restart: Vec::new(),
+            continues: false,
             past_sessions: Vec::new(),
             cut: None,
             cut_images: None,
@@ -602,11 +606,12 @@ impl State {
         match self.life {
             Life::Stopped => AgentStatus::Stopped,
             Life::Hibernated if !self.kept.is_empty() => AgentStatus::Waiting,
+            Life::Hibernated if self.continues => AgentStatus::Starting,
             Life::Hibernated => AgentStatus::Hibernated,
             Life::Crashed => AgentStatus::Error,
             Life::Starting => AgentStatus::Starting,
             Life::Live if !self.requests.is_empty() => AgentStatus::Waiting,
-            Life::Live if self.busy() => AgentStatus::Running,
+            Life::Live if self.busy() || self.continues => AgentStatus::Running,
             Life::Live if self.summary.error.is_some() => AgentStatus::Error,
             Life::Live if !self.kept.is_empty() => AgentStatus::Waiting,
             Life::Live => AgentStatus::Idle,
@@ -662,6 +667,7 @@ impl State {
     /// Returns `true` when this run starts a new turn.
     pub fn on_agent_start(&mut self) -> bool {
         self.streaming = true;
+        self.continues = false;
         self.summary.error = None;
         let started = self.turn.is_none();
         self.silent |= started;
@@ -751,6 +757,7 @@ impl State {
         self.life = life;
         self.outstanding = 0;
         self.streaming = false;
+        self.continues &= life == Life::Hibernated;
         self.subagents.clear();
         self.waits.clear();
         self.turn = None;

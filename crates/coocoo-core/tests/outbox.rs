@@ -271,6 +271,20 @@ async fn a_message_that_cannot_be_delivered_ends_as_an_error() {
     let failed = ui.status(&id, "error").await;
     assert!(failed["summary"]["error"].as_str().unwrap().contains("no key"), "{failed}");
     assert!(ui.chat(&id, "error").await.iter().any(|e| e.starts_with("Message not delivered: no key") && e.ends_with("FAIL 1")));
+    // A long one: its end is where the answers are.
+    let long = format!("FAIL {} the end", "x".repeat(9_000));
+    ui.send(&id, &[&long]).await;
+    ui.until(&id, "the long one", |a| a["summary"]["status"] == "error").await;
+    let mut shown = String::new();
+    for _ in 0..100 {
+        if let Some(e) = ui.chat(&id, "error").await.into_iter().find(|e| e.contains("The whole message is in `")) {
+            shown = e;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let path = shown.rsplit('`').nth(1).unwrap_or_default().to_owned();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), long);
     assert!(!outbox(&home, &id));
     daemon.shutdown().await;
 }

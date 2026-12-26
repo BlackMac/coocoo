@@ -35,7 +35,7 @@ const GONE: &str = "unavailable";
 const FILE: &str = "outbox.json";
 /// The first time and once more.
 const MAX_TRIES: u32 = 2;
-/// Of a message given up, shown in the chat.
+/// Of a message given up, shown in the chat; a longer one is saved in a file, too.
 const MAX_SHOWN: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -603,7 +603,20 @@ impl Agents {
             st.summary.error.get_or_insert_with(|| format!("a message did not reach the agent: {why}"));
             st.sync();
         }
-        let text = truncate(&entry.message, MAX_SHOWN);
+        let mut text = truncate(&entry.message, MAX_SHOWN);
+        if text.len() < entry.message.len() {
+            // Nothing the user wrote is lost, also not the end.
+            match crate::long_message::keep(agent, &entry.message) {
+                Ok(path) => text.push_str(&format!("\n\n[The whole message is in `{}`.]", path.display())),
+                Err(err) => {
+                    tracing::warn!(agent = %agent.id, %err, "cannot save a message that was not delivered");
+                    text.clone_from(&entry.message);
+                }
+            }
+        }
+        if let Some(images) = entry.images.as_ref().map(Vec::len).filter(|n| *n > 0) {
+            text.push_str(&format!("\n\n[With {images} image(s), which are not kept.]"));
+        }
         self.push_item_blocking(agent, ItemKind::Error, format!("Message not delivered: {why}. Send it again if it still matters:\n\n{text}"));
         self.changed(agent);
     }

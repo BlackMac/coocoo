@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use coocoo_proto::ApiResult;
 
-use crate::state::{Agent, Delivery, Life, PendingPrompt, RestartMark};
+use crate::state::{Agent, Delivery, Life, PendingPrompt, RestartMark, State};
 use crate::{Agents, write_meta};
 
 /// How often the drain re-checks whether the asked agents ended their turns.
@@ -29,6 +29,16 @@ const RESUMED_PAUSED: &str =
 const RESUMED_INTERRUPTED: &str = "Coocoo has restarted and is back. The restart cut off your previous turn: a \
 running tool call or an open question to the user was cancelled and its result is lost. Check the state of your \
 work (files, git status, processes you started), then continue where you left off; ask open questions again.";
+
+impl State {
+    /// Coocoo was about to have it go on when the daemon went down: the next one tells it.
+    pub(crate) fn goes_on_after_restart(&mut self) {
+        if std::mem::take(&mut self.continues) {
+            self.restart = Some(RestartMark::Paused);
+            self.sync();
+        }
+    }
+}
 
 impl Agents {
     /// Before a restart: refuse new prompts and agents, steer every agent in a turn to pause and

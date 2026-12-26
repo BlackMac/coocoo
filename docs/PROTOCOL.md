@@ -282,7 +282,7 @@ session, whoever sent it (the user, an agent, a report, a schedule, a card).
 - **Dropped by omp**: a message whose `prompt_result` arrives although the agent never read it (not
   in the event stream, not in the session file) is sent once more. If that fails too, if omp gives
   an error, or if the user stopped the agent before it read the message, the chat gets an `error`
-  item “Message not delivered: …” with the text, and an agent that is owed a report on it gets the
+  item “Message not delivered: …” with the text (one over 8 KB also as a file, whose path it names), and an agent that is owed a report on it gets the
   error; except after a stop the agent also shows it in `AgentSummary.error`.
 - **End of the process**: unread messages survive it. After a crash, or a restart or crash of the
   daemon, the agent is started again for them. Messages left when the agent was stopped or
@@ -625,6 +625,10 @@ and does not fail `projects.add`.
   Requests that its agents have open in a coordinator's chat are listed only with the message those
   agents work for, and a dialog of its own is reported with its content only for the message it is about;
   whoever's message still waits to be read hears only that the agent waits for the user.
+  A turn that goes on by itself is one turn: while omp waits for jobs of the agent (`sessionSettled: false`)
+  and while Coocoo restarts its session for a new secret, the agent stays `running` (or `starting`), and
+  only what it says after that is its answer. What wakes it after the turn is settled (a service's `notify`,
+  a schedule, a shell child it left running) belongs to no order; the note under a message says so.
   When it is **not known** what an answer is about (work handed out by a daemon up to 0.26, which did not
   note `orders`), its text is left out: while something may be open for the message, a note says once that
   the agent is still at it, and at the end one says that it is over; `coocoo_output` shows the text. Work

@@ -680,7 +680,7 @@ impl Agents {
         }
         // A coordinator begins every day with a fresh session; a report goes on with the work
         // it belongs to.
-        let new_day = if p.trigger == Some("report") { None } else { self.coordinator_new_day(&agent.id) };
+        let new_day = if matches!(p.trigger, Some("report" | RESTART)) { None } else { self.coordinator_new_day(&agent.id) };
         let context = if context == ContextMode::Keep && new_day.is_some() { ContextMode::NewDay } else { context };
         // A builtin that makes no sense through Coocoo: explain it in the chat, wake nothing.
         if let Some((command, reason)) = crate::slash::refused(p.message.trim_start()) {
@@ -771,7 +771,8 @@ impl Agents {
         self.prompt(PromptParams { id: id.to_owned(), message, ..Default::default() }).await
     }
 
-    /// Tell agent `id` that a restart is over: it goes on with the turn that ended for it.
+    /// Tell agent `id` that a restart, of Coocoo or of its session, is over: it goes on with the turn
+    /// that ended for it.
     pub(crate) async fn prompt_resumed(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
         self.prompt(PromptParams { id: id.to_owned(), message, trigger: Some(RESTART), ..Default::default() }).await
