@@ -203,7 +203,7 @@
       {:else if !known}
         Coocoo on {hostName} is too old for this; update it there.
       {:else if wasOn && !enabled}
-        Its rounds end, and its current work and that of the agents it started is stopped. Its findings, posts and settings stay for the next time.
+        Its rounds end, and its current work and that of the agents it started is stopped. An order a coordinator has taken on is still finished there. Its findings, posts and settings stay for the next time.
       {:else}
         An agent that watches your agents on all linked hosts, finds friction in measured numbers, gets small improvements made, measures
         again and reports briefly. Off, it costs nothing; on, every round uses your quota. Only you can switch it on or off.

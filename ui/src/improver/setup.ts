@@ -16,7 +16,7 @@ export const NO_LOCK =
 
 /** What rounds cost so far where they were measured, in dollars at API prices. Add up new
  *  measurements here; the introduction words them. */
-export const MEASURED = { rounds: 2, from: 0.65, to: 1.34, when: 'December 2026' };
+export const MEASURED = { rounds: 4, from: 0.65, to: 1.55, when: 'December 2026' };
 
 /** The Improver of `hostId` as it was last set up, or the defaults. */
 export function improverSetup(hostId: string) {

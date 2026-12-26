@@ -248,6 +248,9 @@ async fn it_suggests_or_arranges_as_the_user_says() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let me = f.ui.ok(None, "agents.get", json!({ "id": i })).await;
     assert!(me["summary"]["status"] == json!("stopped") && me["summary"].get("awaiting").is_none(), "{me}");
+    // What it had handed out ends with it, else its orders would cost more and more.
+    let kept = f.ui.ok(None, "improver.findings", json!({ "state": "running" })).await["findings"][0].clone();
+    assert!(kept["handedOut"].as_array().unwrap().iter().all(|h| h["doneAt"].is_i64()) && kept["notes"][0]["text"].as_str().unwrap().contains("did not reach it"), "{kept}");
     f.stop().await;
 }
 

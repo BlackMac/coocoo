@@ -580,6 +580,19 @@ impl Store {
         new.into_iter().map(|o| self.put_order(ImproverOrder { taken_at: Some(now), ..o })).collect()
     }
 
+    /// The Improver ends while others work on its findings: their answers do not reach it any more.
+    pub(super) fn cut_off(&mut self, now: i64) -> ApiResult<Vec<Finding>> {
+        let open: Vec<Finding> = self.findings.values().filter(|f| f.handed_out.iter().any(|h| h.done_at.is_none())).cloned().collect();
+        let end = |mut f: Finding| {
+            f.handed_out.iter_mut().filter(|h| h.done_at.is_none()).for_each(|h| h.done_at = Some(now));
+            let text = "The Improver ended here while this was being worked on, so the answer did not reach it. Look at what became of it.".to_owned();
+            f.notes.push(FindingNote { at: now, text });
+            f.updated_at = now;
+            self.put_finding(f)
+        };
+        open.into_iter().map(end).collect()
+    }
+
     /// Agent `agent_id` reported back about all that was handed out to it; the findings it was for.
     pub(super) fn handed_back(&mut self, agent_id: &str, now: i64) -> ApiResult<Vec<Finding>> {
         let mine = |h: &HandedOut| h.agent_id == agent_id && h.done_at.is_none();

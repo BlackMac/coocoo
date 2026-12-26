@@ -897,6 +897,9 @@ text, post?, takenAt? (it reached the Improver), answer?, doneAt? }`.
   5 percentage points or more, with 200 calls on each side (of several the statistically surest); one of
   them failed in 5 % or more of at least 200 calls; of at least 20 answered questions 3 waited more than
   15 minutes. Else there is none, and the UI shows a sample that says so. When it is shown: see `intro`.
+- **Switched off** while others work on its findings, it stops with the agents it started. A coordinator
+  goes on with an order it took; its answer reaches nobody, which the finding says in a note, and the
+  hand-out counts as ended (`doneAt`).
 - **Its host.** A host can have it when it is online, knows `improver.candidate`, is linked back, and
   offers the model. `"auto"` (no model involved, once an hour and whenever it is set) compares the
   records of `stats.history`. An hour's pressure is the larger of load ÷ cores and 3 GB ÷ free memory;

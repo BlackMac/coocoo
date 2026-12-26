@@ -934,6 +934,8 @@ impl Agents {
             st.reports.clear();
             st.sync();
         }
+        let cut_off = self.improver_store.lock().cut_off(now_ms())?;
+        cut_off.iter().for_each(|f| self.emitter.emit(events::IMPROVER_FINDING, f));
         self.stop_at_work(agent, "Stopped: the Improver ends here").await;
         let stopped = match stop {
             Some(why) => self.stop_started(why).await,
