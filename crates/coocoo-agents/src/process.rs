@@ -1106,10 +1106,10 @@ impl Sink for LiveSink<'_> {
                     ended = st.answer_ended(&agent.id, background);
                     if let Some(seen) = st.outbox.seen(&text) {
                         ours = seen.sure;
-                        st.working.extend(seen.watch);
                         if !seen.goes_on {
                             st.news = None;
                         }
+                        st.has_read(seen.watch, seen.goes_on, seen.topic);
                     }
                     true
                 });

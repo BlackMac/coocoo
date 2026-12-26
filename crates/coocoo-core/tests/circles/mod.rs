@@ -4,8 +4,8 @@ use super::*;
 
 /// Coordinators on the hosts of `places` in turn: each hands work to the next, the last to the
 /// first, and the last also to an agent of its own, whose result is `NEWS-7`. Everybody gets it,
-/// and then it is quiet.
-async fn goes_round_once(ui: &mut Client, places: &[(Option<&str>, &Home)], tag: &str) {
+/// and then it is quiet. `disturbed`: meanwhile all get a notice and one a message of the user.
+async fn goes_round_once(ui: &mut Client, places: &[(Option<&str>, &Home)], tag: &str, disturbed: bool) {
     let mut circle: Vec<(Option<&str>, String)> = Vec::new();
     for (i, (host, home)) in places.iter().enumerate() {
         circle.push((*host, ui.project(*host, home, &format!("{tag}{i}")).await.1));
@@ -23,6 +23,13 @@ async fn goes_round_once(ui: &mut Client, places: &[(Option<&str>, &Home)], tag:
     }
     let (first_host, first) = &circle[0];
     ui.run(*first_host, first, steps).await;
+    if disturbed {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        for (host, id) in &circle {
+            ui.ok(*host, "agents.prompt", json!({ "id": id, "message": "By the way", "notice": true })).await;
+        }
+        ui.ok(*first_host, "agents.prompt", json!({ "id": first, "message": "And this" })).await;
+    }
     for (host, id) in &circle {
         let deadline = tokio::time::Instant::now() + STEP;
         loop {
@@ -39,7 +46,7 @@ async fn goes_round_once(ui: &mut Client, places: &[(Option<&str>, &Home)], tag:
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let before = count(ui, &circle).await;
-    assert!(before <= 6 * circle.len(), "{tag}: {before} reports");
+    assert!(before <= (if disturbed { 8 } else { 6 }) * circle.len(), "{tag}: {before} reports");
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(count(ui, &circle).await, before, "{tag}: the reports go on");
 }
@@ -66,9 +73,13 @@ async fn reports_in_a_circle_come_to_rest() {
     ui.online(&b.host_id).await;
     let (here, there) = ((None, &home_a), (Some(b.host_id.as_str()), &home_b));
     for n in 2..=4 {
-        goes_round_once(&mut ui, &vec![here; n], &format!("one{n}-")).await;
+        goes_round_once(&mut ui, &vec![here; n], &format!("one{n}-"), false).await;
         let two: Vec<_> = [here, there].into_iter().cycle().take(n).collect();
-        goes_round_once(&mut ui, &two, &format!("two{n}-")).await;
+        goes_round_once(&mut ui, &two, &format!("two{n}-"), false).await;
+        if n == 3 {
+            goes_round_once(&mut ui, &vec![here; n], "one-disturbed-", true).await;
+            goes_round_once(&mut ui, &two, "two-disturbed-", true).await;
+        }
     }
     a.shutdown().await;
     b.shutdown().await;

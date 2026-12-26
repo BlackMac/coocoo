@@ -343,6 +343,7 @@ impl Agents {
             more: false,
             trails: Vec::new(),
             foreign: false,
+            orders: None,
         };
         self.mail_closed(&agent.id, &request.id, |owner| {
             let (notice, report) = closed_texts(&end, secret.as_deref(), owner, &title, &title_of);

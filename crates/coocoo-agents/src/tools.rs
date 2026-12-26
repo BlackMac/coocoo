@@ -43,6 +43,10 @@ const TASK_BYTES: usize = 400;
 /// Ends a message whose sender gets a report: spares the receiver a reply by `coocoo_send`.
 pub(crate) const REPORTED_NOTE: &str = "\n\n(Coocoo passes your final answer of this turn back to the sender by itself: no need to reply with coocoo_send.)";
 
+/// Ends a message of `coocoo_send` with `notice`. Written by the sender's host, so an older one
+/// that receives it needs to know nothing about notices.
+const NOTICE_NOTE: &str = "\n\n(This is only for your information: the sender expects no answer, and Coocoo passes none back for it. If somebody must know something because of it, send a message with coocoo_send.)";
+
 struct ToolEnv {
     agents: Weak<Agents>,
     orchestrator: Arc<dyn Orchestrator>,
@@ -516,6 +520,10 @@ impl ToolEnv {
             Some(mode @ ("aside" | "steer")) => mode,
             Some(other) => return Err(err(format!("unknown mode `{other}`; use `followUp`, `aside` or `steer`"))),
         };
+        let notice = args.get("notice").and_then(Value::as_bool).unwrap_or(false);
+        if notice && args.contains_key("finding") {
+            return Err(err("an order is work, whose result is reported: leave out `notice`"));
+        }
         let finding = match self.agents.upgrade() {
             Some(agents) => self.finding(&agents, &args, host.as_deref(), false)?,
             None => None,
@@ -527,13 +535,21 @@ impl ToolEnv {
             None => "agent".to_owned(),
         };
         let message = format!(
-            "[Message from {from} (agentId {}, host {}) via coocoo_send]\n\n{message}",
+            "[Message from {from} (agentId {}, host {}) via coocoo_send]\n\n{message}{}",
             self.agent_id,
-            self.orchestrator.local_host_id()
+            self.orchestrator.local_host_id(),
+            if notice { NOTICE_NOTE } else { "" }
         );
         let mut prompt = json!({ "id": id, "message": message, "mode": mode });
         if finding.is_some() {
             prompt["order"] = json!(true);
+        }
+        if notice {
+            prompt["notice"] = json!(true);
+            self.call(host, "agents.prompt", prompt)?;
+            return Ok(HostToolOutput::Text(format!(
+                "Notice delivered to agent {id}. No answer or report comes back for it; do not wait for one. (If it does need an answer, send that question without `notice`.)"
+            )));
         }
         let (_, next) = self.hand_out(host.as_deref(), "agents.prompt", prompt, Some(&id), "", "Call coocoo_wait to get its answer.")?;
         if let (Some(finding), Some(agents)) = (&finding, self.agents.upgrade()) {
@@ -2016,9 +2032,9 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
         "Start a new, independent coding agent (a full omp session the user can watch and talk to) on this or another host, and give it a task. Returns immediately with its agentId; use coocoo_wait to collect the result. Use worktree=true for changes that must not collide with other agents (own git branch and directory). Without projectId/cwd the agent starts in your own project. Give `prompt`, or `cardId` to start a card of the project's Kanban board instead (the card is the task and moves to Doing)."
     };
     let send_doc = if reports {
-        "Send a message to another agent; the receiver sees who sent it. An idle agent starts a new turn with it (hibernated agents resume automatically). While it works, `mode` decides: `followUp` (default) queues the message until its current turn ends; `aside` hands it over at its next step, after the running tool calls, without interrupting or skipping anything (cooperative: the agent folds it into its work); `steer` interrupts after the running tool call and skips its remaining tool calls of that step, for a correction that must not wait. Coocoo reports its answer back to you by itself when it ends the turn your message caused, like for coocoo_spawn: end your turn instead of waiting, and do not ask it to reply with coocoo_send. Messaging an agent that handed work to you answers it: no report comes back for that."
+        "Send a message to another agent; the receiver sees who sent it. An idle agent starts a new turn with it (hibernated agents resume automatically). While it works, `mode` decides: `followUp` (default) queues the message until its current turn ends; `aside` hands it over at its next step, after the running tool calls, without interrupting or skipping anything (cooperative: the agent folds it into its work); `steer` interrupts after the running tool call and skips its remaining tool calls of that step, for a correction that must not wait. Coocoo reports its answer back to you by itself when it ends the turn your message caused, like for coocoo_spawn: end your turn instead of waiting, and do not ask it to reply with coocoo_send. Messaging an agent that handed work to you answers it: no report comes back for that. For a mere notice (information, thanks, “no answer needed”) set `notice: true`: no report comes and no turn of yours starts for it. Never set it when you hand out work or ask something."
     } else {
-        "Send a message to another agent; the receiver sees who sent it. An idle agent starts a new turn with it (hibernated agents resume automatically). While it works, `mode` decides: `followUp` (default) queues the message until its current turn ends; `aside` hands it over at its next step, after the running tool calls, without interrupting or skipping anything (cooperative: the agent folds it into its work); `steer` interrupts after the running tool call and skips its remaining tool calls of that step, for a correction that must not wait. Use coocoo_wait afterwards for the answer."
+        "Send a message to another agent; the receiver sees who sent it. An idle agent starts a new turn with it (hibernated agents resume automatically). While it works, `mode` decides: `followUp` (default) queues the message until its current turn ends; `aside` hands it over at its next step, after the running tool calls, without interrupting or skipping anything (cooperative: the agent folds it into its work); `steer` interrupts after the running tool call and skips its remaining tool calls of that step, for a correction that must not wait. Use coocoo_wait afterwards for the answer. When the message only informs or thanks and needs no answer, set `notice: true`; never for work or a question."
     };
     let wait_doc = if reports {
         "Block until another agent finished its current work (status idle, error, hibernated or stopped) or the timeout passes, then return its status and full final answer. It also returns when the agent waits for the user (status `waiting`), with what it asks in `requests` (kind, question, options, defaults, `requestId`), so you can answer it (coocoo_request_answer) or pass it on (coocoo_request_relay); requests you passed on already do not end the wait. Agents you hand work to report back by themselves, so use this only when you need a short answer within this turn; an answer collected here is not reported again."
@@ -2127,7 +2143,8 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
                     "agentId": { "type": "string" },
                     "host": { "type": "string", "description": HOST_PROP },
                     "message": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["followUp", "aside", "steer"], "description": "Delivery while the agent works; default followUp." }
+                    "mode": { "type": "string", "enum": ["followUp", "aside", "steer"], "description": "Delivery while the agent works; default followUp." },
+                    "notice": { "type": "boolean", "description": "true when the message only informs or thanks and you need nothing back: no answer or report comes. Never for work, questions or anything whose outcome you need; default false." }
                 },
                 "required": ["agentId", "message"],
                 "additionalProperties": false

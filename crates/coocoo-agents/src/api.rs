@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::process::{OmpStamp, call, client_error};
 use crate::relay::{By, End};
+use crate::report::Topic;
 use crate::state::{Agent, ContextMode, Delivery, Life, PendingPrompt, State};
 use crate::timeline;
 use crate::title::{self, TitleFrom};
@@ -149,7 +150,7 @@ pub(crate) struct Start {
     pub report: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PromptParams {
     id: String,
@@ -168,9 +169,16 @@ struct PromptParams {
     /// The Improver gives a coordinator an order, which the user allows it ([`crate::improver`]).
     #[serde(default)]
     order: bool,
+    /// It only informs: what the agent answers to it alone is no report to anybody yet
+    /// ([`crate::report`]).
+    #[serde(default)]
+    notice: bool,
     /// Who asked for a fresh context (`schedule`; usage log only, not a request parameter).
     #[serde(skip)]
     trigger: Option<&'static str>,
+    /// The orders the reports in it belong to; not a request parameter.
+    #[serde(skip)]
+    topic: Option<Topic>,
 }
 
 #[derive(Deserialize)]
@@ -740,7 +748,8 @@ impl Agents {
         }
         // Told that the restart is over, an agent goes on with its task before it gets what waits.
         let first = p.trigger == Some(RESTART);
-        let prompt = PendingPrompt { watch: p.report.clone(), goes_on, ..PendingPrompt::new(p.message, images, delivery) };
+        let topic = p.topic.or((p.notice && p.report.is_none()).then_some(Topic::Notice));
+        let prompt = PendingPrompt { watch: p.report.clone(), goes_on, topic, ..PendingPrompt::new(p.message, images, delivery) };
         if let Err(err) = self.deliver(&agent, prompt, first).await {
             self.unwatch(p.report.as_deref(), &agent);
             return Err(err);
@@ -758,40 +767,40 @@ impl Agents {
     /// Prompt (or queue a follow-up for) agent `id` with plain text.
     pub(crate) async fn prompt_text(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: None }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, ..Default::default() }).await
     }
 
     /// Tell agent `id` that a restart is over: it goes on with the turn that ended for it.
     pub(crate) async fn prompt_resumed(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: Some(RESTART) }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, trigger: Some(RESTART), ..Default::default() }).await
     }
 
     /// Tell agent `id` something from the user at its next step, or in a new turn when it is idle.
     pub(crate) async fn prompt_aside(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
         let mode = Some("aside".to_owned());
-        self.prompt(PromptParams { id: id.to_owned(), message, mode, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: None }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, mode, ..Default::default() }).await
     }
 
     /// Prompt agent `id` for a scheduled run; with `fresh` in a fresh omp session.
     pub(crate) async fn prompt_scheduled(self: &Arc<Self>, id: &str, message: String, fresh: bool) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
         let context = fresh.then(|| "fresh".to_owned());
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, order: false, trigger: Some("schedule") }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, context, trigger: Some("schedule"), ..Default::default() }).await
     }
 
-    /// Bring agent `id` its reports ([`crate::report`]): a new turn, or a follow-up of the
-    /// running one.
-    pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
+    /// Bring agent `id` its reports ([`crate::report`]), which are about `topic`: a new turn, or
+    /// a follow-up of the running one.
+    pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String, topic: Topic) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: Some("report") }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, trigger: Some("report"), topic: Some(topic), ..Default::default() }).await
     }
 
     /// Bring the Improver `id` what the user wrote in its feed.
     pub(crate) async fn prompt_feed(self: &Arc<Self>, id: &str, message: String) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
-        self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context: None, handoff: None, report: None, order: false, trigger: Some("feed") }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, trigger: Some("feed"), ..Default::default() }).await
     }
 
     /// Prompt the coordinator `id` for its round, in a fresh omp session.
@@ -799,7 +808,7 @@ impl Agents {
         self.record_own_prompt(id, &message);
         let context = Some("fresh".to_owned());
         let sent =
-            self.prompt(PromptParams { id: id.to_owned(), message, mode: None, images: Vec::new(), context, handoff: None, report: None, order: false, trigger: Some("round") }).await;
+            self.prompt(PromptParams { id: id.to_owned(), message, context, trigger: Some("round"), ..Default::default() }).await;
         if sent.is_err() {
             self.rounds.lock().remove(id);
         }

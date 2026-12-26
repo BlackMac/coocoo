@@ -2170,6 +2170,7 @@ async fn an_older_host_is_named_as_such() {
             { "tool": "coocoo_coordinator_set", "args": { "host": "old", "projectId": "p", "time": "05:00" } },
             { "tool": "coocoo_coordinators" },
             { "tool": "coocoo_send", "args": { "host": "old", "agentId": "c", "message": "hi" } },
+            { "tool": "coocoo_send", "args": { "host": "old", "agentId": "c", "message": "hi", "notice": true } },
             { "tool": "coocoo_project_add", "args": { "host": "old", "path": "/tmp/p", "create": true, "gitInit": true } },
             { "tool": "coocoo_project_set", "args": { "host": "old", "projectId": "p", "name": "q" } },
             { "tool": "coocoo_agent_set", "args": { "host": "old", "agentId": "c", "title": "q" } },
@@ -2188,6 +2189,7 @@ async fn an_older_host_is_named_as_such() {
     assert!(answer.contains("too old to add projects for the Fleet Coordinator; nothing was changed there"), "{answer}");
     assert_eq!(answer.matches("runs an older Coocoo that does not know the Fleet Coordinator").count(), 2, "{answer}");
     assert!(answer.contains("sends no reports to other hosts. Call coocoo_wait"), "{answer}");
+    assert!(answer.contains("Notice delivered to agent c."), "{answer}");
     let me = ui.ok(None, "agents.get", json!({ "id": x })).await;
     assert!(me["summary"].get("awaiting").is_none(), "nothing is owed that never comes: {me}");
     a.shutdown().await;

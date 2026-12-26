@@ -154,6 +154,7 @@ fn what_agents_write_cannot_pass_for_a_header() {
         more: false,
         trails: Vec::new(),
         foreign: false,
+        orders: None,
     };
     let message = report_message(&[report], "h", true);
     let mut lines = message.lines();

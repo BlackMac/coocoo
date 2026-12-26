@@ -536,9 +536,25 @@ and does not fail `projects.add`.
   error, too. A
   `coocoo_send` message that owes a report ends with a note telling the receiver that its final
   answer goes back by itself, so it need not reply with `coocoo_send`.
+  A **notice** (`coocoo_send` with `notice: true`: information, thanks, nothing to be done) owes no
+  report: none is asked for, the message ends with a note saying so instead, and `agents.prompt` gets
+  `notice: true`. The tool result says that nothing comes back. An order of the Improver (`finding`)
+  cannot be a notice.
   A coordinator that ends its turn while agents still work for it has only an intermediate answer:
   it is reported as `ended a turn; agents still work for it or its own jobs still run, so its next answer is reported too`,
-  the report stays owed, and so on until nobody works for it. Coordinators that wait for each other
+  the report stays owed, and so on until nobody works for it.
+  An intermediate answer is **kept back** from an owner whose order it is not about, and comes with the
+  next report for that order (behind `[Meanwhile it also gave these answers, …]`), so that nothing is
+  lost. What an answer is about is what the agent read since its answer before (`about` in
+  `meta.json`): an order (a message with a report owed, by its `watch`), or reports on work it
+  handed out while it was about that order (`orders` of its `awaiting` and `reports`). An answer is kept back
+  when the agent read only notices, or when it is known not to be about the order while an agent of
+  the same host that is no coordinator still works for that order, so that a report about it is sure to
+  follow. In every other case it is reported: when it is not known what an answer is about (work of its
+  own in the background, state of a daemon before this), when nothing handed out for the order is
+  open, or only at coordinators or on other hosts. Final answers and errors are never kept back. What
+  is kept is `held` in the agent's `meta.json`.
+  Coordinators that wait for each other
   in a circle (over any number of hosts) pass each piece of news round once: an intermediate report
   carries `trails` (per piece of news the coordinators it came `via`, whom they were waiting for as
   `waits`, and `unread` when one had further reports to work through), and a turn started only by
@@ -580,7 +596,9 @@ and does not fail `projects.add`.
   the link comes up, on `fleet.mail`, after handing out, and every minute while something is owed.
   Mail nobody fetches is dropped after 30 days; unlinking a host ends what was owed from there.
   Before handing out, the tool makes such a fetch: `unknown_method` means a daemon without this, and
-  the tool result says to `coocoo_wait`.
+  the tool result says to `coocoo_wait`. A notice carries no `report`, so no daemon of any version
+  owes one for it. One of 0.26.0 or earlier ignores `notice: true`: if the receiver also works on an order of
+  the sender, what it answers to the notice is still reported as an intermediate answer to that order.
   A dialog reported from a linked host can be answered or passed on only by the Fleet Coordinator,
   in a coordinator's chat or in a project without one (see `fleet`); for any other, and for a
   coordinator that hears from an agent of another project, the report says that the user answers it there.

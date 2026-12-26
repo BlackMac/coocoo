@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::outbox::Outbox;
 use crate::relay::RelayAgain;
-use crate::report::{Awaited, Report, Trail};
+use crate::report::{About, Awaited, Held, Report, Topic, Trail};
 use crate::timeline::Timeline;
 use crate::title::TitleFrom;
 
@@ -72,11 +72,13 @@ pub(crate) struct PendingPrompt {
     pub watch: Option<String>,
     /// It brings reports or the end of a restart, no news of its own ([`State::news`]).
     pub goes_on: bool,
+    /// What it is about when it is no message of its own.
+    pub topic: Option<Topic>,
 }
 
 impl PendingPrompt {
     pub fn new(message: String, images: Option<Vec<ImageContent>>, delivery: Delivery) -> Self {
-        Self { message, images, delivery, watch: None, goes_on: false }
+        Self { message, images, delivery, watch: None, goes_on: false, topic: None }
     }
 }
 
@@ -198,6 +200,12 @@ pub(crate) struct Meta {
     /// [`State::working`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub working: Vec<String>,
+    /// [`State::about`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
+    /// [`State::held`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Held>,
     /// Other agents' requests this one passed on to the user ([`crate::relay`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<UiRequest>,
@@ -310,6 +318,10 @@ pub(crate) struct State {
     /// The messages with a report owed that it has read and not answered finally
     /// ([`crate::report::Awaited::watch`]): its next answer is about them.
     pub working: Vec<String>,
+    /// What it has read since its latest answer; `None`: not known.
+    pub about: Option<About>,
+    /// Answers kept back from those they are not about, for their next report.
+    pub held: Vec<Held>,
     /// The same id of a message that is being accepted, until it is in the outbox.
     pub arriving: Option<String>,
     /// Its latest message ended an answer (how, and the error); it has read and done nothing since.
@@ -370,6 +382,8 @@ impl State {
             relays: Vec::new(),
             relay_again: Vec::new(),
             working: Vec::new(),
+            about: Some(About::default()),
+            held: Vec::new(),
             arriving: None,
             answered: None,
             silent: false,
@@ -403,6 +417,8 @@ impl State {
         state.reports = meta.reports;
         state.news = meta.news;
         state.working = meta.working;
+        state.about = meta.about;
+        state.held = meta.held;
         state.relays = meta.relays;
         state.relay_again = meta.relay_again;
         state.mentions = meta.mentions;
@@ -438,6 +454,8 @@ impl State {
             reports: self.reports.clone(),
             news: self.news.clone(),
             working: self.working.clone(),
+            about: self.about.clone(),
+            held: self.held.clone(),
             relays: self.relays.clone(),
             relay_again: self.relay_again.clone(),
             mentions: self.mentions.clone(),
@@ -856,6 +874,8 @@ pub(crate) mod tests {
             reports: Vec::new(),
             news: None,
             working: Vec::new(),
+            about: None,
+            held: Vec::new(),
             relays: Vec::new(),
             relay_again: Vec::new(),
             mentions: Vec::new(),

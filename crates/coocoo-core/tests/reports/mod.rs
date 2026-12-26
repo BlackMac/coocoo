@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod notices;
+
 /// Its answer is `NEWS-<n>`, after `secs`.
 fn work(n: u32, secs: f64) -> String {
     format!("NEWS-{n}\nRUN [{{\"sleep\": {secs}}}]")

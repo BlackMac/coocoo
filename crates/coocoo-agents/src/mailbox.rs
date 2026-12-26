@@ -208,6 +208,30 @@ impl Agents {
         self.mail.lock().watches.iter().filter(|w| w.agent_id == agent_id).map(|w| w.id.clone()).collect()
     }
 
+    /// The watches of `agent_id`, those of each owner together.
+    pub(crate) fn watches_by_owner(&self, agent_id: &str) -> Vec<Vec<String>> {
+        let mut owners: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        for w in self.mail.lock().watches.iter().filter(|w| w.agent_id == agent_id) {
+            owners.entry((w.host.clone(), w.owner.clone())).or_default().push(w.id.clone());
+        }
+        owners.into_values().collect()
+    }
+
+    /// The agent's latest answer was kept back from `watches`: a restart does not take it for an
+    /// unseen one.
+    pub(crate) fn mail_kept_back(&self, watches: &[String]) {
+        if watches.is_empty() {
+            return;
+        }
+        self.mailbox(|m| {
+            let mut kept = false;
+            for w in m.watches.iter_mut().filter(|w| watches.contains(&w.id)) {
+                (w.told, kept) = (now_ms(), true);
+            }
+            ((), kept, Vec::new())
+        });
+    }
+
     /// `report` ends (or, with `more`, goes on) what `agent_id` owes agents of linked hosts under
     /// `watches`. An owner gets it once, under the newest of its watches; its host drops the
     /// others at its next fetch.
@@ -264,7 +288,11 @@ impl Agents {
             }
         }
         for (report, ids) in unseen {
-            self.mail_report(&report.agent_id, &report, &ids);
+            let Ok(target) = self.get(&report.agent_id) else { continue };
+            for mut watches in self.watches_by_owner(&target.id) {
+                watches.retain(|w| ids.contains(w));
+                self.mail_report(&target.id, &crate::report::with_held(&target, &report, &watches), &watches);
+            }
         }
     }
 
@@ -372,6 +400,7 @@ impl Agents {
         let quiet = self.on_round(owner);
         {
             let mut st = agent.state.lock();
+            let orders = st.orders();
             st.awaiting.push(Awaited {
                 agent_id: target.to_owned(),
                 since: now_ms(),
@@ -379,6 +408,8 @@ impl Agents {
                 host: Some(host.to_owned()),
                 watch: Some(watch.to_owned()),
                 seen: 0,
+                orders,
+                worker: false,
             });
             st.sync_awaiting();
         }
@@ -478,6 +509,7 @@ impl Agents {
             if !gone.is_empty() {
                 let mut st = agent.state.lock();
                 st.awaiting.retain(|a| a.watch.as_ref().is_none_or(|w| !gone.contains(&w)));
+                st.about = None;
                 st.sync_awaiting();
                 drop(st);
                 stored.insert(agent.id.clone(), agent.clone());
@@ -523,6 +555,7 @@ impl Agents {
                         return Received::Dropped;
                     };
                     report.quiet = st.awaiting[at].quiet;
+                    report.orders.clone_from(&st.awaiting[at].orders);
                     report.host = Some(host.to_owned());
                     // By this host's clock, as what is owed here.
                     report.at = now_ms();

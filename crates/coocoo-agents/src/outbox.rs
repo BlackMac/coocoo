@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Agents;
+use crate::report::Topic;
 use crate::state::{Agent, Delivery, Life, PendingPrompt};
 
 /// `ApiError.code` of a call the process did not live to answer.
@@ -60,6 +61,9 @@ pub(crate) struct Outgoing {
     /// [`PendingPrompt::goes_on`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goes_on: bool,
+    /// [`PendingPrompt::topic`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<Topic>,
     /// It counts in `State::outstanding`.
     #[serde(skip)]
     pub reserved: bool,
@@ -100,6 +104,7 @@ pub(crate) struct Seen {
     pub sure: bool,
     pub watch: Option<String>,
     pub goes_on: bool,
+    pub topic: Option<Topic>,
 }
 
 /// A message the user takes back.
@@ -121,8 +126,8 @@ impl Outbox {
     /// Add a message that already counts as outstanding; `first`: in front of all others.
     pub fn push(&mut self, prompt: PendingPrompt, first: bool) -> String {
         let id = new_id();
-        let PendingPrompt { message, images, delivery, watch, goes_on } = prompt;
-        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, reserved: true, flight: None };
+        let PendingPrompt { message, images, delivery, watch, goes_on, topic } = prompt;
+        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, topic, reserved: true, flight: None };
         self.0.insert(if first { 0 } else { self.0.len() }, entry);
         id
     }
@@ -211,13 +216,13 @@ impl Outbox {
     pub fn seen(&mut self, text: &str) -> Option<Seen> {
         let flying = |e: &Outgoing| e.flight.is_some() && e.sent.as_ref().is_some_and(|sent| same(&sent.text, text));
         if let Some(at) = self.0.iter().position(flying) {
-            let Outgoing { watch, goes_on, .. } = self.0.remove(at);
-            return Some(Seen { sure: true, watch, goes_on });
+            let Outgoing { watch, goes_on, topic, .. } = self.0.remove(at);
+            return Some(Seen { sure: true, watch, goes_on, topic });
         }
         let like = |e: &&mut Outgoing| e.flight.as_ref().is_some_and(|f| !f.doubtful) && e.sent.as_ref().is_some_and(|sent| alike(&sent.text, text));
         let entry = self.0.iter_mut().find(like)?;
         entry.flight.as_mut()?.doubtful = true;
-        Some(Seen { sure: false, watch: entry.watch.clone(), goes_on: entry.goes_on })
+        Some(Seen { sure: false, watch: entry.watch.clone(), goes_on: entry.goes_on, topic: entry.topic.clone() })
     }
 
     /// The prompt of command `request` is over: the id of its message if the agent has not read
@@ -475,7 +480,7 @@ impl Agents {
                     {
                         let mut st = agent.state.lock();
                         if let Some(entry) = st.outbox.take(&entry.id) {
-                            st.working.extend(entry.watch);
+                            st.has_read(entry.watch, entry.goes_on, entry.topic);
                         }
                     }
                     save_off(agent).await;
@@ -523,7 +528,7 @@ impl Agents {
             st.outbox.take(&entry.id);
             st.cancel_prompt();
             if read && st.resuming {
-                st.working.extend(entry.watch.clone());
+                st.has_read(entry.watch.clone(), entry.goes_on, entry.topic.clone());
             }
             st.resuming
         };
@@ -671,7 +676,7 @@ impl Agents {
                 st.outbox.take(&id);
                 if !flight.doubtful {
                     // Else noted when it was seen.
-                    st.working.extend(entry.watch);
+                    st.has_read(entry.watch, entry.goes_on, entry.topic);
                 }
                 continue;
             }

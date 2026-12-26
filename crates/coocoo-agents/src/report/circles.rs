@@ -137,7 +137,7 @@ impl Net {
         let (agents, owner, target) = (self.on(owner), owner.to_owned(), target.to_owned());
         if self.place[&owner] == self.place[&target] {
             return Box::new(move || {
-                let entry = Awaited { agent_id: target, since: now_ms(), quiet: false, host: None, watch: None, seen: 0 };
+                let entry = Awaited { agent_id: target, since: now_ms(), quiet: false, host: None, watch: None, seen: 0, orders: None, worker: false };
                 agents.get(&owner).unwrap().state.lock().awaiting.push(entry);
             });
         }

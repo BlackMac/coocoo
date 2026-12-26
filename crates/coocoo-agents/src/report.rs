@@ -29,6 +29,14 @@
 //!   and nobody in the circle waits for anyone outside it, nothing is left to wait for: the
 //!   coordinator it came back to is owed nothing more ([`State::take_news`]), so its next answer
 //!   is a final one, and so on around the circle.
+//! - A notice (`coocoo_send` with `notice`) owes nothing.
+//! - An intermediate answer is kept back from an order (a message with a report owed) it is not
+//!   about ([`State::kept_back`]) and comes with the next report for that order ([`Held`]), so
+//!   nothing is lost, also when it was about it after all. What an answer is about is what the
+//!   agent read before it ([`About`]): the order itself, or reports of work handed out while it
+//!   worked on that order ([`Awaited::orders`]). It is kept back only when it answers nothing but
+//!   notices, or when an agent of this host that surely reports still works for the order.
+//!   Otherwise, as when it is not known what the answer is about, it is reported.
 //! - Agents on linked hosts report the same way through [`crate::mailbox`].
 //! - Collecting the answer with `coocoo_wait` drops the report ([`Agents::report_collected`]).
 //! - A message to an agent that is itself owed a report by the sender is the answer to that
@@ -73,6 +81,49 @@ pub(crate) struct Awaited {
     /// when it was made (Unix ms).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seen: i64,
+    /// What the owner's turn was about when it handed this out ([`About::orders`]); `None`: not
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orders: Option<Vec<String>>,
+    /// An agent of this host that is no coordinator: its report never depends on others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker: bool,
+}
+
+/// What a message is about that is neither the user's nor an agent's work or question.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Topic {
+    /// An agent's `coocoo_send` with `notice`.
+    Notice,
+    /// Reports on work for these orders ([`Report::orders`]).
+    Reports(Option<Vec<String>>),
+}
+
+/// What an agent has read since its latest answer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct About {
+    /// The messages with a report owed among it, and those that reports in it belong to
+    /// ([`Awaited::watch`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    orders: Vec<String>,
+    /// Notices.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    notice: bool,
+    /// Anything else.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    other: bool,
+}
+
+/// An answer kept back from `orders`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Held {
+    /// [`Report::at`] of the answer.
+    at: i64,
+    text: String,
+    orders: Vec<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -141,6 +192,9 @@ pub(crate) struct Report {
     /// Fleet Coordinator can, and only in coordinators' chats and where no coordinator is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub foreign: bool,
+    /// [`Awaited::orders`] of what it answers; the owner's host notes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orders: Option<Vec<String>>,
 }
 
 /// Why the user's withdrawal of a waiting message ends what was owed for it.
@@ -153,6 +207,8 @@ pub(crate) struct Ended {
     pub read: Vec<String>,
     /// The turn is over: it also settles whatever else is owed and not on its way.
     pub last: bool,
+    /// The messages it was kept back from.
+    pub kept_back: Vec<String>,
 }
 
 impl State {
@@ -217,6 +273,58 @@ impl State {
             .collect()
     }
 
+    /// The agent read a message ([`crate::state::PendingPrompt`]).
+    pub(crate) fn has_read(&mut self, watch: Option<String>, goes_on: bool, topic: Option<Topic>) {
+        self.working.extend(watch.clone());
+        match (&mut self.about, topic) {
+            (Some(about), Some(Topic::Notice)) => about.notice = true,
+            (_, Some(Topic::Reports(None))) => self.about = None,
+            (Some(about), Some(Topic::Reports(Some(orders)))) => {
+                about.other = true;
+                about.orders.extend(orders);
+            }
+            // The end of a restart: the turn goes on with what it was about.
+            (Some(about), None) if !goes_on => {
+                about.other = true;
+                about.orders.extend(watch);
+            }
+            _ => {}
+        }
+    }
+
+    /// The orders this turn is about; `None`: not known.
+    pub(crate) fn orders(&self) -> Option<Vec<String>> {
+        self.about.as_ref().filter(|a| a.notice || a.other).map(|a| a.orders.clone())
+    }
+
+    /// Whether an intermediate answer about `about` can wait for the next report for `order`: it
+    /// is about something else, and that report comes.
+    fn kept_back(&self, about: Option<&About>, order: &str) -> bool {
+        let Some(about) = about else { return false };
+        if !about.other {
+            // Whoever sent a notice knows that no answer comes, and the agent was told.
+            return about.notice;
+        }
+        let for_order = |orders: &Option<Vec<String>>| orders.as_ref().is_some_and(|o| o.iter().any(|o| o == order));
+        !about.orders.iter().any(|o| o == order)
+            && (self.awaiting.iter().any(|a| a.worker && for_order(&a.orders))
+                || self.reports.iter().any(|r| r.is_answer() && !r.more && for_order(&r.orders)))
+    }
+
+    /// Take what was kept back from `watches`, without the answer of `at`, which goes out now.
+    fn take_held(&mut self, watches: &[String], at: i64) -> Vec<String> {
+        let mut texts = Vec::new();
+        self.held.retain_mut(|held| {
+            let before = held.orders.len();
+            held.orders.retain(|o| !watches.contains(o));
+            if held.orders.len() != before && held.at != at {
+                texts.push(held.text.clone());
+            }
+            !held.orders.is_empty()
+        });
+        texts
+    }
+
     /// The message `watch` is on its way to this agent, or read and not answered finally.
     fn tracks(&self, watch: &str) -> bool {
         self.outbox.holds(watch) || self.arriving.as_deref() == Some(watch) || self.working.iter().any(|w| w == watch)
@@ -244,14 +352,26 @@ impl State {
             PromptStatus::Completed => Outcome::Finished,
         };
         let report = if self.working.is_empty() { None } else { self.report(agent_id, outcome, error, background) };
+        let ended = self.ended(report, false);
         self.silent = true;
-        self.ended(report, false)
+        ended
     }
 
     fn ended(&mut self, report: Option<Report>, last: bool) -> Option<Ended> {
+        let about = self.about.replace(About::default());
         let report = report?;
-        let read = if report.more { self.working.clone() } else { std::mem::take(&mut self.working) };
-        Some(Ended { report, read, last })
+        if !report.more {
+            return Some(Ended { report, read: std::mem::take(&mut self.working), last, kept_back: Vec::new() });
+        }
+        let (kept_back, read): (Vec<String>, Vec<String>) = self.working.iter().cloned().partition(|w| self.kept_back(about.as_ref(), w));
+        // Whoever is not in there any more was told otherwise.
+        self.held.retain(|h| h.orders.iter().any(|o| self.working.contains(o)));
+        if !kept_back.is_empty()
+            && let Some(text) = self.last_output.clone().filter(|text| !self.silent && !text.trim().is_empty())
+        {
+            self.held.push(Held { at: report.at, text, orders: kept_back.clone() });
+        }
+        Some(Ended { report, read, last, kept_back })
     }
 
     /// How the turn ended; `None` when the agent is not between turns.
@@ -294,6 +414,7 @@ impl State {
             more,
             trails,
             foreign: false,
+            orders: None,
         })
     }
 
@@ -310,10 +431,55 @@ impl State {
 }
 
 impl Report {
+    fn new(agent: &Agent, outcome: Outcome) -> Self {
+        Self {
+            agent_id: agent.id.clone(),
+            title: agent.summary().title,
+            outcome,
+            text: None,
+            error: None,
+            quiet: false,
+            at: now_ms(),
+            request_id: None,
+            host: None,
+            more: false,
+            trails: Vec::new(),
+            foreign: false,
+            orders: None,
+        }
+    }
+
     /// It is an answer, not about a dialog.
     fn is_answer(&self) -> bool {
         !matches!(self.outcome, Outcome::Waiting | Outcome::Closed)
     }
+}
+
+/// `report` for an owner whose messages `watches` are: an answer brings along what was kept back
+/// from them.
+pub(crate) fn with_held(agent: &Agent, report: &Report, watches: &[String]) -> Report {
+    let mut report = report.clone();
+    if !report.is_answer() {
+        return report;
+    }
+    let held = agent.state.lock().take_held(watches, report.at);
+    if !held.is_empty() {
+        let text = report.text.get_or_insert_default();
+        text.push_str("\n\n[Meanwhile it also gave these answers, to others as far as Coocoo knows:]\n\n");
+        text.push_str(&held.join("\n\n---\n\n"));
+    }
+    report
+}
+
+/// What several hand-outs or reports are about together; `None` when that is not known of one.
+fn together<'a>(orders: impl IntoIterator<Item = &'a Option<Vec<String>>>) -> Option<Vec<String>> {
+    let mut all: Vec<String> = Vec::new();
+    for order in orders.into_iter().map(Option::as_ref).collect::<Option<Vec<_>>>()?.into_iter().flatten() {
+        if !all.contains(order) {
+            all.push(order.clone());
+        }
+    }
+    Some(all)
 }
 
 /// An agent's title inside a header or another text for an agent: brackets and line breaks would
@@ -396,9 +562,11 @@ impl Agents {
         }
         let Ok(owner_agent) = self.get(owner) else { return false };
         let quiet = self.on_round(owner);
+        let worker = self.summary(target).is_some_and(|s| s.role != Some(AgentRole::Coordinator));
         {
             let mut st = owner_agent.state.lock();
-            st.awaiting.push(Awaited { agent_id: target.to_owned(), since: now_ms(), quiet, host: None, watch: watch.map(str::to_owned), seen: 0 });
+            let orders = st.orders();
+            st.awaiting.push(Awaited { agent_id: target.to_owned(), since: now_ms(), quiet, host: None, watch: watch.map(str::to_owned), seen: 0, orders, worker });
             st.sync_awaiting();
         }
         self.changed(&owner_agent);
@@ -446,20 +614,30 @@ impl Agents {
     /// first. No report of them any more.
     pub(crate) fn report_collected(&self, owner: &str, target: &str) -> Vec<Report> {
         let Ok(agent) = self.get(owner) else { return Vec::new() };
-        let (mut answers, changed) = {
+        let (mut answers, watches, changed) = {
             let mut st = agent.state.lock();
-            let before = st.awaiting.len();
-            st.awaiting.retain(|a| a.agent_id != target);
+            let (collected, waiting): (Vec<Awaited>, Vec<Awaited>) = std::mem::take(&mut st.awaiting).into_iter().partition(|a| a.agent_id == target);
+            st.awaiting = waiting;
             st.sync_awaiting();
             let (answers, others): (Vec<Report>, Vec<Report>) = std::mem::take(&mut st.reports).into_iter().partition(|r| r.agent_id == target);
             st.reports = others;
-            let changed = st.awaiting.len() != before || !answers.is_empty();
-            (answers, changed)
+            let changed = !collected.is_empty() || !answers.is_empty();
+            if changed {
+                // The turn is about these now, too.
+                let orders = together(collected.iter().map(|a| &a.orders).chain(answers.iter().map(|r| &r.orders)));
+                st.has_read(None, true, Some(Topic::Reports(orders)));
+            }
+            (answers, collected.into_iter().filter_map(|a| a.watch).collect::<Vec<_>>(), changed)
         };
         if changed {
             self.changed(&agent);
         }
         answers.retain(Report::is_answer);
+        if let Ok(target) = self.get(target) {
+            // What was kept back for the next report, which there is none of now.
+            let held = target.state.lock().take_held(&watches, 0);
+            answers.splice(0..0, held.into_iter().map(|text| Report { text: Some(text), ..Report::new(&target, Outcome::Finished) }));
+        }
         answers
     }
 
@@ -470,6 +648,8 @@ impl Agents {
             {
                 let mut st = owner.state.lock();
                 st.awaiting.retain(|a| a.agent_id != target);
+                // No report brings along what was kept back because of it.
+                st.about = None;
                 st.sync_awaiting();
             }
             self.changed(&owner);
@@ -516,36 +696,53 @@ impl Agents {
 
     /// Queue an answer of `agent` at whoever it is owed to (blocking unless it is the last one).
     pub(crate) fn hand_in(&self, agent: &Arc<Agent>, ended: &Ended) {
-        let Ended { report, read, last } = ended;
+        let Ended { report, read, last, kept_back } = ended;
         // Messages accepted since the answer are not answered by it. Asked after the owner's
         // record of a message was found: by then the message is known here.
         let concerned = |watch: Option<&str>| match watch {
             Some(watch) => read.iter().any(|r| r == watch) || (*last && !agent.state.lock().tracks(watch)),
             None => *last,
         };
-        let mut watches = self.watches_of(&agent.id);
-        watches.retain(|w| concerned(Some(w)));
-        self.mail_report(&agent.id, report, &watches);
+        for watches in self.watches_by_owner(&agent.id) {
+            let mut told = watches.clone();
+            told.retain(|w| concerned(Some(w)));
+            if !told.is_empty() {
+                self.mail_report(&agent.id, &with_held(agent, report, &watches), &told);
+            }
+        }
+        self.mail_kept_back(kept_back);
         for owner in self.owners_of(&agent.id) {
-            let mut settled: Vec<Option<String>> =
+            let mine: Vec<Option<String>> =
                 owner.state.lock().awaiting.iter().filter(|a| a.agent_id == agent.id && a.host.is_none()).map(|a| a.watch.clone()).collect();
+            let mut settled = mine.clone();
             settled.retain(|w| concerned(w.as_deref()));
+            let report = if settled.is_empty() { report.clone() } else { with_held(agent, report, &mine.into_iter().flatten().collect::<Vec<_>>()) };
             let open = {
                 let mut st = owner.state.lock();
-                let (mut owed, mut quiet) = (false, true);
-                for a in st.awaiting.iter_mut().filter(|a| a.agent_id == agent.id && settled.contains(&a.watch)) {
-                    (owed, quiet) = (true, quiet && a.quiet);
-                    a.seen = now_ms();
+                let (mut owed, mut quiet, mut unseen) = (false, true, false);
+                for a in st.awaiting.iter_mut().filter(|a| a.agent_id == agent.id && a.host.is_none()) {
+                    if settled.contains(&a.watch) {
+                        (owed, quiet) = (true, quiet && a.quiet);
+                        a.seen = now_ms();
+                    } else if a.watch.as_ref().is_some_and(|w| kept_back.contains(w)) {
+                        // A restart does not take it for an unseen answer.
+                        (a.seen, unseen) = (now_ms(), true);
+                    }
                 }
                 if !owed {
-                    // Collected meanwhile.
+                    // Collected meanwhile, or not about its messages.
+                    drop(st);
+                    if unseen {
+                        self.changed(&owner);
+                    }
                     continue;
                 }
+                let orders = together(st.awaiting.iter().filter(|a| a.agent_id == agent.id && settled.contains(&a.watch)).map(|a| &a.orders));
                 if !report.more {
                     st.awaiting.retain(|a| a.agent_id != agent.id || !settled.contains(&a.watch));
                 }
                 st.sync_awaiting();
-                st.reports.push(Report { quiet, ..report.clone() });
+                st.reports.push(Report { quiet, orders, ..report });
                 st.awaiting.iter().any(|a| a.agent_id == agent.id)
             };
             if !last {
@@ -563,21 +760,8 @@ impl Agents {
     /// Nothing will come of the message `watch` to `agent`: tell whoever sent it `why` (blocking).
     pub(crate) fn report_undone(&self, agent: &Arc<Agent>, watch: Option<String>, why: String) {
         let Some(watch) = watch else { return };
-        let report = Report {
-            agent_id: agent.id.clone(),
-            title: agent.summary().title,
-            outcome: Outcome::Error,
-            text: None,
-            error: Some(why),
-            quiet: false,
-            at: now_ms(),
-            request_id: None,
-            host: None,
-            more: false,
-            trails: Vec::new(),
-            foreign: false,
-        };
-        self.hand_in(agent, &Ended { report, read: vec![watch], last: false });
+        let report = Report { error: Some(why), ..Report::new(agent, Outcome::Error) };
+        self.hand_in(agent, &Ended { report, read: vec![watch], last: false, kept_back: Vec::new() });
     }
 
     /// `agent` opened `request` for the user: tell its owners, with what it asks.
@@ -592,18 +776,9 @@ impl Agents {
         }
         let lead = crate::relay::lead_text(agent);
         let report = Report {
-            agent_id: agent.id.clone(),
-            title: agent.summary().title,
-            outcome: Outcome::Waiting,
             text: Some(waiting_text(lead.as_deref(), request, true)),
-            error: None,
-            quiet: false,
-            at: now_ms(),
             request_id: Some(request.id.clone()),
-            host: None,
-            more: false,
-            trails: Vec::new(),
-            foreign: false,
+            ..Report::new(agent, Outcome::Waiting)
         };
         if !watches.is_empty() {
             let foreign = !self.fleet_may_act(&agent.summary());
@@ -619,7 +794,8 @@ impl Agents {
                 let known = st.reports.iter().any(|r| r.agent_id == agent.id && r.request_id.as_deref() == Some(request.id.as_str()));
                 match quiet {
                     Some(quiet) if !known => {
-                        st.reports.push(Report { quiet, ..report });
+                        let orders = together(st.awaiting.iter().filter(|a| a.agent_id == agent.id).map(|a| &a.orders));
+                        st.reports.push(Report { quiet, orders, ..report });
                         true
                     }
                     _ => false,
@@ -684,8 +860,9 @@ impl Agents {
         let Some((reports, message)) = self.due_reports(owner) else { return };
         let Some(me) = self.me.upgrade() else { return };
         let owner = owner.clone();
+        let topic = Topic::Reports(together(reports.iter().map(|r| &r.orders)));
         self.handle().spawn(async move {
-            if let Err(err) = me.prompt_report(&owner.id, message).await {
+            if let Err(err) = me.prompt_report(&owner.id, message, topic).await {
                 tracing::warn!(agent = %owner.id, %err, "cannot deliver reports");
                 {
                     let mut st = owner.state.lock();
@@ -733,6 +910,17 @@ impl Agents {
                 } else if let Some(report) = st.unseen_report(&target.id, entry.watch.as_deref(), entry.since.max(entry.seen + 1)) {
                     settled.push((entry, Some(Report { quiet: entry.quiet, ..report })));
                 }
+            }
+            for i in 0..settled.len() {
+                let id = &settled[i].0.agent_id;
+                if settled[..i].iter().any(|(e, _)| e.agent_id == *id) {
+                    continue;
+                }
+                let mine: Vec<&Awaited> = settled.iter().filter(|(e, report)| e.agent_id == *id && report.is_some()).map(|(e, _)| *e).collect();
+                let (Some(report), Ok(target)) = (&settled[i].1, self.get(id)) else { continue };
+                let watches: Vec<String> = mine.iter().filter_map(|a| a.watch.clone()).collect();
+                let orders = together(mine.iter().map(|a| &a.orders));
+                settled[i].1 = Some(Report { orders, ..with_held(&target, report, &watches) });
             }
             let has_reports = {
                 let mut st = owner.state.lock();
@@ -1018,7 +1206,7 @@ mod tests {
             let mut w = State::new(crate::state::tests::summary(AgentStatus::Idle), Life::Live);
             w.summary.role = Some(AgentRole::Coordinator);
             w.news = Some(vec![Trail { via: vec!["c".into()], waits: vec!["w".into()], unread: false }]);
-            let owed = |id: &str, since| Awaited { agent_id: id.into(), since, quiet: false, host: None, watch: None, seen: 0 };
+            let owed = |id: &str, since| Awaited { agent_id: id.into(), since, quiet: false, host: None, watch: None, seen: 0, orders: None, worker: false };
             w.awaiting.push(owed("c", 1));
             let mut report = w.report("w", Outcome::Finished, None, background).unwrap();
             report.at = 10;

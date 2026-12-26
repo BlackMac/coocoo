@@ -338,7 +338,9 @@ this. It stays that project's coordinator, comes first in the sidebar's *Coordin
 - **What it does.** It sees every project's coordinator on its host and all hosts linked to that
   host, hands work to them, and gets their answers as reports by itself, from other hosts too; a
   link or a daemon that is down for a while loses and repeats nothing. When a coordinator passes the
-  work on to agents of its own, you get its interim answer and then the result.
+  work on to agents of its own, you get its interim answer and then the result. A message that only
+  informs brings no report back, and interim answers about other work wait for the next report on yours
+  where Coocoo can tell them apart.
 - **Configuring.** Ask it to change a coordinator's round time, model, thinking level or limit, to
   switch one on or off, to set one up where there is none, or to add a rule. It does so only when you
   ask or its rules say so, and both chats show the old and new values. A rules file that changed
