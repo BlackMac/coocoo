@@ -194,7 +194,7 @@
       {#if !known || beside}
         <div class="legend" bind:offsetHeight={legendHeight}>
           {#each roles as r (r.role)}<span><RoleIcon role={r.role} />{r.label}</span>{/each}
-          <span class="faint">Size: turns · Ring: working · Hollow: asleep or gone{beside ? ' · Lines: messages, thin ones: starts' : ''}</span>
+          <span class="faint">Size: turns · Ring: working · Hollow: asleep, paused or gone{beside ? ' · Lines: messages, thin ones: starts' : ''}</span>
         </div>
       {/if}
     </div>
