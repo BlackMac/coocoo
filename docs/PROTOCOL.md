@@ -320,6 +320,8 @@ session, whoever sent it (the user, an agent, a report, a schedule, a card).
    that share a login each say so. Whoever turns that into notifications (push, the UI, the desktop app)
    makes one message of it: ends less than 5 minutes apart are the same limit, a further host only
    changes the message silently, and work goes on once it does on all of them.
+   Known limitation: a device registered directly with two linked hosts can ring twice for the same limit,
+   as the second one does not know what the first one sent.
 11. A limit also counts on linked hosts with the same login: a host holds a model back when *every* login
    it has itself is blocked for it, by whichever hosts, until the first of them is free; with one more
    login it goes on. When the host that ran into the limit goes on, so do the others; an answer from the

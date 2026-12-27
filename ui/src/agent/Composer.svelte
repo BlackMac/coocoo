@@ -450,8 +450,7 @@
         {#each THINKING as t (t)}<option value={t}>Thinking: {t}</option>{/each}
         {#if a.thinking && !THINKING.includes(a.thinking)}<option value={a.thinking}>Thinking: {a.thinking}</option>{/if}
       </select>
-      <UsageMeter host={a.hostId} model={a.model} {running} />
-      <span class="grow"></span>
+      <div class="grow"><UsageMeter host={a.hostId} model={a.model} {running} /></div>
       {#if running}
         <div class="seg" role="radiogroup" aria-label="Delivery">
           <button role="radio" aria-checked={mode === 'steer'} class:on={mode === 'steer'} onclick={() => (mode = 'steer')} title="Interrupt after the current tool call">Steer</button>
@@ -596,6 +595,11 @@
   }
   .grow {
     flex: 1;
+    min-width: 0;
+  }
+  /* A long model name is cut before the used share goes. */
+  .grow:has(:global(.usage)) {
+    flex-basis: 72px;
   }
   .mini {
     max-width: 170px;

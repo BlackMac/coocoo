@@ -16,6 +16,9 @@
   let open = $state(false);
   let root = $state<HTMLDivElement>();
   let pop = $state<HTMLDivElement>();
+  let pill = $state<HTMLButtonElement>();
+  /** What of the pill has room: '' (all), 'one' (a single window), 'text' (no bar) or 'none'. */
+  let fitted = $state('');
   /** Horizontal offset that keeps the popover on screen (the pill sits mid-bar). */
   let shift = $state(0);
 
@@ -65,6 +68,26 @@
     shift = fit - left;
   });
 
+  // What does not fit goes as a whole: first the other windows, then the bar, then all of it.
+  $effect(() => {
+    if (!root || !pill) return;
+    void [gating, poolName];
+    const [slot, el] = [root, pill];
+    const fit = () => {
+      for (const level of ['', 'one', 'text', 'none']) {
+        el.dataset.fit = level;
+        if (level === 'none' || el.scrollWidth <= el.clientWidth) {
+          fitted = level;
+          return;
+        }
+      }
+    };
+    fit();
+    const sized = new ResizeObserver(fit);
+    sized.observe(slot);
+    return () => sized.disconnect();
+  });
+
   const fraction = (w: UsageCapacity) => (w.accounts ? w.used / w.accounts : 0);
   const pct = (f: number) => `${Math.round(f * 100)}%`;
   const level = (f: number | undefined, status?: string) =>
@@ -96,6 +119,8 @@
   <div class="usage" bind:this={root}>
     <button
       class="pill num"
+      bind:this={pill}
+      data-fit={fitted}
       class:active={open}
       aria-haspopup="dialog"
       aria-expanded={open}
@@ -178,6 +203,11 @@
     color: var(--text-2);
     font-size: var(--fs-xs);
     cursor: pointer;
+  }
+  .pill:not([data-fit='']) .minor,
+  .pill:is([data-fit='text'], [data-fit='none']) .progress,
+  .pill[data-fit='none'] {
+    display: none;
   }
   .pill:hover,
   .pill.active {
