@@ -33,6 +33,16 @@ fn cut_off(home: &Home) {
     }
 }
 
+/// Until the worker with `NEWS-<n>` of [`delegated`] is at its steps: only then a restart cuts them off.
+async fn at_work(home: &Home, n: u32) {
+    let steps = home.0.join(format!("worker-{n}/.cut"));
+    let deadline = tokio::time::Instant::now() + STEP;
+    while std::fs::read(&steps).unwrap_or_default().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "worker {n} does not begin");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn change_meta(home: &Home, agent: &str, change: &dyn Fn(&mut Value)) {
     let path = home.0.join("data/agents").join(agent).join("meta.json");
     let mut meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -239,6 +249,7 @@ async fn what_an_older_coocoo_left_open_ends() {
     s.ui.reports(&c, 1).await;
     s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": delegated(&s.home, 2, 3.0) })).await;
     s.ui.idle(None, &d).await;
+    at_work(&s.home, 2).await;
     s.daemon.shutdown().await;
     // As 0.26.0 wrote it: still owed, and not noted what is for whom.
     cut_off(&s.home);

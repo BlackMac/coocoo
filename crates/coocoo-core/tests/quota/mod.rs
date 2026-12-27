@@ -37,9 +37,10 @@ impl Shop {
     }
 
     /// The coordinator hands `w` work whose second half runs into a limit of `hours`. That half takes
-    /// so long that others which go on later answer before it.
+    /// so long that others which go on later answer before it. It begins once the coordinator's turn
+    /// is over, which else ran into the limit, too.
     async fn interrupted(&mut self, hours: i64) {
-        let steps = json!([{ "mark": "first" }, { "limit": limit(hours) }, { "think": 1 }, { "sleep": 1 }, { "mark": "second" }]);
+        let steps = json!([{ "sleep": 1.5 }, { "mark": "first" }, { "limit": limit(hours) }, { "think": 1 }, { "sleep": 1 }, { "mark": "second" }]);
         let (c, w) = (self.c.clone(), self.w.clone());
         self.ui.result(None, &c, send(None, &w, "followUp", format!("NEWS-1\nRUN {steps}"))).await;
         self.paused(&w).await;
@@ -406,7 +407,12 @@ async fn a_limit_counts_on_every_host_with_the_same_login() {
         f.ui.online(&b).await;
         f.ui.until(Some(&b), "agents.get", json!({ "id": c }), |a| a["summary"]["paused"].is_object()).await;
         if own_login {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let deadline = tokio::time::Instant::now() + STEP;
+            while !std::fs::read_to_string(f.home_a.0.join("data/quota.json")).unwrap().contains(&b) {
+                assert!(tokio::time::Instant::now() < deadline, "it hears of the limit");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
             f.ui.ok(None, "agents.prompt", json!({ "id": x, "message": "NEWS-5" })).await;
             says(&mut f.ui, &x, "NEWS-5").await;
         } else {

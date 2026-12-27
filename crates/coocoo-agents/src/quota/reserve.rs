@@ -224,21 +224,22 @@ impl Agents {
         if let Ok(report) = &report {
             cache.insert(provider.to_owned(), (now, report.clone()));
         }
+        // Before the next one gets the cached report and decides by what is known of the logins.
+        self.logins_read(provider, now, logins);
         drop(cache);
-        self.logins_read(provider, logins);
         report
     }
 
-    /// What `omp usage` said about `provider`'s logins; `None`: nothing.
-    pub(super) fn logins_read(&self, provider: &str, logins: Option<Vec<Login>>) {
+    /// What `omp usage`, asked at `asked`, said about `provider`'s logins; `None`: nothing.
+    pub(super) fn logins_read(&self, provider: &str, asked: i64, logins: Option<Vec<Login>>) {
         let now = self.quota.now();
         let models = self.models_in_use();
         let models: Vec<String> = models.iter().filter_map(|m| split(Some(m))).filter(|(p, _)| *p == provider).map(|(_, m)| m.to_owned()).collect();
         let tell = self.quota.edit(|q| {
             let known = logins.is_some();
             q.look(provider, logins.as_deref().unwrap_or_default());
-            let seen = q.seen.entry(provider.to_owned()).or_insert(Seen { at: now, logins: Vec::new() });
-            seen.at = now;
+            let seen = q.seen.entry(provider.to_owned()).or_insert(Seen { at: asked, logins: Vec::new() });
+            seen.at = asked;
             if let Some(logins) = logins {
                 seen.logins = logins;
             }

@@ -761,7 +761,7 @@ impl Agents {
             let read = if usage::valid_provider(&provider) {
                 me.usage_of(&provider, JUST_NOW).await.map(|_| ())
             } else {
-                me.logins_read(&provider, None);
+                me.logins_read(&provider, me.quota.now(), None);
                 Ok(())
             };
             me.quota.locks.lock().asking.remove(&provider);
