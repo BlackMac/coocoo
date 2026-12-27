@@ -26,10 +26,14 @@
   <div class="pause" role="status">
     <span class="text">
       <CirclePause size={15} />
-      <span><strong>{fleet.stateLabel(a)}</strong>: a usage limit of {a.paused.provider} is reached. {a.paused.turn ? 'The agent goes on by itself then.' : 'What waits goes to the agent then.'}</span>
+      {#if a.paused.reserve}
+        <span><strong>{fleet.stateLabel(a)}</strong>: little is left of the usage window of {a.paused.provider}, which is kept for you. The agent starts by itself then.</span>
+      {:else}
+        <span><strong>{fleet.stateLabel(a)}</strong>: a usage limit of {a.paused.provider} is reached. {a.paused.turn ? 'The agent goes on by itself then.' : 'What waits goes to the agent then.'}</span>
+      {/if}
     </span>
     <span class="acts">
-      <button class="btn sm" disabled={busy} title="Try it now, e.g. when the limit was lifted" onclick={goOn}><Play size={12} />Go on now</button>
+      <button class="btn sm" disabled={busy} title={a.paused.reserve ? 'Start it now with what is left' : 'Try it now, e.g. when the limit was lifted'} onclick={goOn}><Play size={12} />{a.paused.reserve ? 'Start now' : 'Go on now'}</button>
       <button class="btn sm" onclick={onmodel}><Brain size={13} />Another model</button>
     </span>
   </div>

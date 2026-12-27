@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use coocoo_proto::bus::BusEvent;
-use coocoo_proto::{AgentStatus, QuotaEvent, events};
+use coocoo_proto::{AgentStatus, QuotaEvent, QuotaNews, events};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -31,11 +31,12 @@ pub const TRAY_ID: &str = "main";
 pub const IDLE_LABEL: &str = "No agents active";
 
 /// Events the tracker reacts to; everything else is skipped before parsing.
-const RELEVANT: [&str; 7] = [
+const RELEVANT: [&str; 8] = [
     events::AGENT_UPDATED,
     events::AGENT_REMOVED,
     events::AGENT_REQUEST,
     events::NEEDS_UPDATED,
+    events::QUOTA_UPDATED,
     events::HOST_UPDATED,
     events::HOST_REMOVED,
     events::SYSTEM_RESYNC,
@@ -377,6 +378,7 @@ struct Fleet {
     hold: bool,
     /// Hosts finished turns were held back of that the daemon has not heard of yet.
     held: BTreeSet<String>,
+    quota: QuotaNews,
 }
 
 impl Fleet {
@@ -395,13 +397,20 @@ impl Fleet {
                 alert.then(|| Effect::Notify { title: "Urgent: needs you now".to_owned(), body })
             }
             events::QUOTA_UPDATED => {
-                let QuotaEvent { provider, until, agents, over } = parse(json)?;
+                // That work goes on is no news for somebody who has nothing to do, nor one more host.
+                let (QuotaEvent { provider, until, agents, low, pool, .. }, true) = self.quota.heard(&host, parse(json)?)? else { return None };
                 let until = jiff::Timestamp::from_millisecond(until).ok()?.to_zoned(jiff::tz::TimeZone::system());
                 let now = jiff::Zoned::now();
                 let until = until.strftime(if until.date() == now.date() { "%H:%M" } else { "%b %-d, %H:%M" });
+                if low {
+                    let of = pool.map(|pool| format!(" for {pool}")).unwrap_or_default();
+                    return Some(Effect::Notify {
+                        title: format!("{provider}: less than 10 % left{of} until {until}"),
+                        body: "Of a window of days. Nothing is held back; work pauses when it is used up.".to_owned(),
+                    });
+                }
                 let who = if agents.len() == 1 { "1 agent".to_owned() } else { format!("{} agents", agents.len()) };
-                // That work goes on is no news for somebody who has nothing to do.
-                (!over).then(|| Effect::Notify {
+                Some(Effect::Notify {
                     title: format!("{provider}: limit reached until {until}"),
                     body: format!("{who} paused. Coocoo has the work go on by itself then."),
                 })
@@ -709,7 +718,9 @@ mod tests {
 
         let quota = |over: bool| json!({ "event": "quota.updated", "host": "h1", "data": { "provider": "p", "until": 1, "agents": ["a", "b"], "over": over } }).to_string();
         assert!(matches!(fleet.on_event(events::QUOTA_UPDATED, "h1".into(), &quota(false)), Some(Effect::Notify { title, body }) if title.starts_with("p: limit reached until ") && body.starts_with("2 agents paused")));
+        assert_eq!(fleet.on_event(events::QUOTA_UPDATED, "h2".into(), &quota(false).replace("h1", "h2")), None, "the same limit");
         assert_eq!(fleet.on_event(events::QUOTA_UPDATED, "h1".into(), &quota(true)), None);
+        assert!(RELEVANT.contains(&events::QUOTA_UPDATED));
 
         let message = poll(json!({ "hold": true, "message": { "title": "1 thing for you today", "body": "1 finished turn", "hash": "#/", "tag": "morning" } }));
         assert_eq!(fleet.on_poll(message), Some(Effect::Notify { title: "1 thing for you today".into(), body: "1 finished turn".into() }));

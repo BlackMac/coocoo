@@ -3,6 +3,8 @@
 
 // ─── Envelopes ────────────────────────────────────────────────────────────────────────────────
 
+import type { QuotaEvent } from './quotaNews';
+
 export interface RequestFrame {
   id: number;
   method: string;
@@ -365,7 +367,8 @@ export interface AgentSummary {
   wait?: ToolWait;
   /** A provider's limit holds it back until `until`; its status stays `running` or `starting`.
    *  `turn`: a turn was interrupted, else only messages wait. */
-  paused?: { provider: string; until: number; since: number; turn?: boolean };
+  /** `reserve`: not at the limit yet; another agent started it while little of the short window was left. */
+  paused?: { provider: string; until: number; since: number; turn?: boolean; reserve?: boolean };
 }
 
 /** An image sent with a card (`boards.cardAdd`/`cardUpdate`): PNG, JPEG, GIF or WebP, ≤ 5 MiB. */
@@ -1685,6 +1688,16 @@ export interface TrackEvent {
   meta?: Record<string, string | number | boolean>;
 }
 
+/** How a provider's quota stands on a host (`quota.usage`). */
+export interface QuotaUsage {
+  provider: string;
+  fetchedAt: number;
+  /** Windows of time that models in use there draw from, the shortest first. */
+  windows: UsageCapacity[];
+  /** Agents are held back until then; `reserve`: only what starts by itself. */
+  held?: { until: number; reserve?: boolean };
+}
+
 export interface InsightsSettings {
   enabled: boolean;
   retentionDays: number;
@@ -1755,6 +1768,10 @@ export interface Methods {
   /** The asked host's own part: the client asks each host and puts the parts together. */
   'insights.swarm': [{ days: number }, SwarmPart];
   'insights.track': [{ clientId: string; device: Device; events: TrackEvent[] }, Ok];
+  /** The providers in use on that host that have windows of time. */
+  'quota.usage': [Empty | undefined, QuotaUsage[]];
+  /** Percent of the short window that is kept for the user; 0: nothing. */
+  'quota.settings': [{ reservePercent?: number } | undefined, { reservePercent: number }];
   'insights.settings': [{ enabled?: boolean; retentionDays?: number } | undefined, InsightsSettings];
   'insights.clear': [Empty | undefined, InsightsSettings];
   /** Starts the pattern-analysis agent in `projectId` (on that project's host). */
@@ -2047,8 +2064,10 @@ export interface Events {
   'improver.updated': ImproverState;
   'improver.post': ImproverPost;
   'improver.order': ImproverOrder;
-  /** A provider's limit pauses these agents (titles) until then, or (`over`) they go on. */
-  'quota.updated': { provider: string; until: number; agents: string[]; over: boolean };
+  /** A provider's limit pauses these agents (titles) until then, or (`over`) they go on; `low`: little is left of a window of days. */
+  'quota.updated': QuotaEvent;
+  /** What the host knows about limits changed. */
+  'quota.changed': Empty;
   /** `alert`: it just became urgent. `later`: all of it, when it changed. */
   'needs.updated': { need?: Need; alert?: boolean; later?: Record<string, number> };
   /** Without its replies. */

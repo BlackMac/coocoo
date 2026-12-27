@@ -5,6 +5,7 @@
   import type { HostInfo } from '../lib/protocol';
   import { Cloud, Laptop, Server } from '../lib/icons';
   import HostDot from './HostDot.svelte';
+  import HostQuota from './HostQuota.svelte';
 
   let { host: h }: { host: HostInfo } = $props();
 
@@ -65,6 +66,7 @@
   {:else}
     <div class="sub faint">{[h.os, h.arch].filter(Boolean).join(' · ') || 'Waiting for stats…'}</div>
   {/if}
+  {#if h.online}<HostQuota host={h.id} />{/if}
 </div>
 
 <style>

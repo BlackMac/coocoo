@@ -135,6 +135,33 @@
     }
   });
 
+  // ─── What is kept of the short usage window, per host ─────────────────────────────────────
+  const RESERVES = [0, 5, 10, 20, 30, 50];
+  /** `null`: an older host that keeps nothing. */
+  let reserve = $state<Record<string, number | null>>({});
+  const reserveAsked = new Set<string>();
+
+  $effect(() => {
+    for (const h of onlineHosts) {
+      if (reserveAsked.has(h.id)) continue;
+      reserveAsked.add(h.id);
+      fleet
+        .call('quota.settings', undefined, h.id)
+        .then((s) => (reserve[h.id] = s.reservePercent))
+        .catch((err) => {
+          if ((err as { code?: string }).code === 'unknown_method') reserve[h.id] = null;
+          else reserveAsked.delete(h.id);
+        });
+    }
+  });
+
+  function keep(h: HostInfo, reservePercent: number) {
+    fleet
+      .call('quota.settings', { reservePercent }, h.id)
+      .then((s) => (reserve[h.id] = s.reservePercent))
+      .catch((err) => ui.error('Could not change the reserve', err));
+  }
+
   function updateLog(h: HostInfo, change: { enabled?: boolean; retentionDays?: number }) {
     fleet
       .call('insights.settings', change, h.id)
@@ -589,6 +616,33 @@
     {/if}
 
     <section>
+      <h2 class="section-title">Usage limits</h2>
+      <div class="card table">
+        <p class="muted explain">When no login of a provider has more than this left of its short window (such as 5 hours), the rest is kept for you: scheduled runs, rounds and agents started by other agents wait until the window ends. What you start or write yourself and what already runs goes on.</p>
+        {#each onlineHosts as h (h.id)}
+          <div class="lr ed">
+            <span class="name"><HostDot online={h.online} />{h.name}</span>
+            {#if reserve[h.id] === null}
+              <span class="faint side">Needs a newer Coocoo there</span>
+            {:else if reserve[h.id] !== undefined}
+              {@const kept = reserve[h.id]!}
+              <label class="lbl side">
+                Keep
+                <select class="select" value={kept} onchange={(e) => keep(h, Number(e.currentTarget.value))}>
+                  {#each RESERVES.includes(kept) ? RESERVES : [...RESERVES, kept].sort((a, b) => a - b) as r (r)}<option value={r}>{r ? `${r} %` : 'Nothing'}</option>{/each}
+                </select>
+              </label>
+            {:else}
+              <span class="faint side">Loading…</span>
+            {/if}
+          </div>
+        {:else}
+          <div class="lr"><span class="faint">No host is online.</span></div>
+        {/each}
+      </div>
+    </section>
+
+    <section>
       <h2 class="section-title">Usage log</h2>
       <div class="card table">
         <p class="muted explain">Records which features and commands are used — locally on each host, never prompt texts or arguments. It feeds the Workflows tab.</p>
@@ -921,7 +975,8 @@
   .lr.ed {
     grid-template-columns: minmax(140px, 1fr) minmax(0, 1.2fr);
   }
-  .lr.ed .seg {
+  .lr.ed .seg,
+  .lr.ed .side {
     justify-self: end;
   }
   .lr.ed .input {

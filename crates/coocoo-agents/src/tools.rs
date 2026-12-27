@@ -27,6 +27,14 @@ fn paused(of: &Value) -> Option<Value> {
     serde_json::from_value(paused.clone()).ok().map(|p| crate::quota::view(&p))
 }
 
+/// The agent just started has to wait: whoever started it learns that right away.
+fn note_paused(agent: &Value, result: &mut Value) {
+    if let Some(paused) = paused(agent) {
+        result["paused"] = paused;
+        result["next"] = json!("The agent waits, see `paused`; its report comes by itself once it is done. Tell the user and end your turn; do not block in coocoo_wait.");
+    }
+}
+
 /// Upper bound for `coocoo_wait.timeoutSec`.
 const MAX_WAIT_SECS: u64 = 3600;
 /// Re-check interval while waiting (covers peers whose events are not relayed to this host).
@@ -466,6 +474,10 @@ impl ToolEnv {
                 let started = format!("card “{}” ({}) started", card["title"].as_str().unwrap_or("?"), card["id"].as_str().unwrap_or("?"));
                 self.tell(&format!("Board of {} changed: {started}", self.place(at.host.as_deref(), &project["name"])));
             }
+            if let Some(id) = card["agentId"].as_str() {
+                let started = self.call(host.clone(), "agents.output", json!({ "id": id })).unwrap_or_default();
+                note_paused(&started, &mut result);
+            }
             self.note_shared_working_copy(&agents, host.as_deref(), &mut result);
             return Ok(text(&result));
         }
@@ -483,6 +495,7 @@ impl ToolEnv {
             "branch": summary.pointer("/worktree/branch"),
             "next": format!("The agent is working on the prompt. {next}"),
         });
+        note_paused(&summary, &mut result);
         self.note_shared_working_copy(&agents, host.as_deref(), &mut result);
         Ok(text(&result))
     }

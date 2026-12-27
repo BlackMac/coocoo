@@ -9,8 +9,12 @@
 //! - When its time is over a lock is only [`Lock::trying`]: the first agent that goes on shows
 //!   whether the limit is, the others follow at a distance.
 //! - The quota's mutex is never held while another lock is taken.
+//! - [`share`]: limits of linked hosts. [`reserve`]: what happens short of the limit.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+mod reserve;
+mod share;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -43,6 +47,8 @@ const LONGEST_AGAIN: i64 = 1_800_000;
 /// A limit whose time is over is forgotten when nobody tried it for this long.
 const FORGET_AFTER: i64 = 600_000;
 const MAX_SLEEP: i64 = 60_000;
+/// `omp usage` is not asked twice within this.
+const JUST_NOW: i64 = 10_000;
 
 /// When omp has no failed turn to retry.
 const GO_ON: &str = "The model provider's limit that interrupted your turn is over. Go on where you left off. What you did before counts: do not repeat finished tool calls.";
@@ -56,6 +62,17 @@ enum Reach {
     Pool(String),
     /// Not known more exactly: another model finds out by itself.
     Model,
+}
+
+impl Reach {
+    /// Whether a limit `hit` ran into covers `model`, too.
+    fn covers(&self, provider: &str, hit: &str, model: &str) -> bool {
+        match self {
+            Reach::Provider => true,
+            Reach::Pool(pool) => draws_from(provider, model, pool),
+            Reach::Model => hit == model,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,16 +103,18 @@ struct Lock {
     logins: BTreeMap<String, bool>,
     #[serde(default)]
     check_at: i64,
+    /// Only other hosts ran into it, the latest one then ([`share`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heard: Option<i64>,
 }
 
 impl Lock {
+    fn new(provider: String, model: String, since: i64, until: i64) -> Self {
+        Self { provider, model, reach: None, since, until, trying: false, new_login: false, again: 0, told: None, logins: BTreeMap::new(), check_at: since, heard: None }
+    }
+
     fn covers(&self, provider: &str, model: &str) -> bool {
-        self.provider == provider
-            && match &self.reach {
-                None | Some(Reach::Provider) => true,
-                Some(Reach::Pool(pool)) => draws_from(provider, model, pool),
-                Some(Reach::Model) => self.model == model,
-            }
+        self.provider == provider && self.reach.as_ref().is_none_or(|reach| reach.covers(provider, &self.model, model))
     }
 
     fn end_at(&self) -> i64 {
@@ -111,7 +130,7 @@ impl Lock {
     /// blocked proves nothing: the numbers lag behind.
     fn look(&mut self, logins: &[Login]) {
         let own = |pool: &str| draws_from(&self.provider, &self.model, pool);
-        let blocked = |l: &Login| l.used_up.iter().any(|pool| pool.as_deref().is_none_or(own));
+        let blocked = |l: &Login| l.used_up().any(|pool| pool.is_none_or(|p| own(p)));
         let known = !self.logins.is_empty();
         let (mut free, mut new_login) = (false, false);
         for login in logins {
@@ -123,9 +142,9 @@ impl Lock {
             }
             *self.logins.entry(login.key.clone()).or_default() |= blocked;
         }
-        if matches!(self.reach, None | Some(Reach::Model)) {
-            let every = |pool: Option<&String>| !logins.is_empty() && logins.iter().all(|l| l.used_up.iter().any(|p| p.is_none() || p.as_ref() == pool));
-            let pools = logins.iter().flat_map(|l| &l.used_up).flatten().filter(|pool| own(pool));
+        if self.heard.is_none() && matches!(self.reach, None | Some(Reach::Model)) {
+            let every = |pool: Option<&String>| !logins.is_empty() && logins.iter().all(|l| l.used_up().any(|p| p.is_none() || p == pool));
+            let pools = logins.iter().flat_map(Login::used_up).flatten().filter(|pool| own(pool));
             self.reach = Some(if every(None) {
                 Reach::Provider
             } else if let Some(pool) = pools.into_iter().find(|pool| every(Some(pool))) {
@@ -146,12 +165,32 @@ struct Stored {
     locks: Vec<Lock>,
     /// Scheduled runs and rounds a limit held back ([`Agents::run_held`]).
     late: BTreeSet<String>,
+    /// Percent of the short window kept for the user (`None`: the default).
+    reserve: Option<u8>,
+    low: Vec<reserve::Low>,
+    shared: share::Shared,
 }
 
+/// The logins at a provider as `omp usage` last had them; none when it says nothing.
+struct Seen {
+    at: i64,
+    logins: Vec<Login>,
+}
+
+#[derive(Default)]
 struct Locks {
     stored: Stored,
+    seen: HashMap<String, Seen>,
+    /// Providers omp is being asked about in the background.
+    asking: HashSet<String>,
+    /// Hosts this one is linked to that exchange limits.
+    linked: HashSet<String>,
     /// No agent goes on before.
     next_go: i64,
+    /// Linked hosts have to know.
+    news: bool,
+    /// Limits of other hosts began or ended here.
+    moved: bool,
 }
 
 impl Locks {
@@ -159,9 +198,13 @@ impl Locks {
     fn hit(&mut self, provider: &str, model: &str, until: i64, now: i64) -> i64 {
         let Some(lock) = self.stored.locks.iter_mut().find(|l| l.covers(provider, model)) else {
             let (provider, model) = (provider.to_owned(), model.to_owned());
-            self.stored.locks.push(Lock { provider, model, reach: None, since: now, until, trying: false, new_login: false, again: 0, told: None, logins: BTreeMap::new(), check_at: now });
+            self.stored.locks.push(Lock::new(provider, model, now, until));
             return until;
         };
+        if lock.heard.take().is_some() {
+            // This host's own from now on, and to be looked at as such.
+            (lock.reach, lock.check_at) = (None, now);
+        }
         if lock.trying {
             lock.again += 1;
             let least = (AGAIN << (lock.again - 1).min(10)).min(LONGEST_AGAIN);
@@ -183,7 +226,11 @@ impl Locks {
     /// `model` answered a request made after `asked`: the limits this proves to be over.
     fn answered(&mut self, provider: &str, model: &str, asked: i64) -> Vec<Lock> {
         let over = |l: &mut Lock| l.covers(provider, model) && (l.reach.is_some() || l.model == model) && (l.trying || asked > l.since);
-        self.stored.locks.extract_if(.., over).collect()
+        let over: Vec<Lock> = self.stored.locks.extract_if(.., over).collect();
+        if !over.is_empty() {
+            self.void(provider, model);
+        }
+        over
     }
 
     fn look(&mut self, provider: &str, logins: &[Login]) {
@@ -196,6 +243,7 @@ impl Locks {
             for other in self.stored.locks.extract_if(.., |l| l.provider == provider && !l.trying) {
                 whole.until = whole.until.max(other.until);
                 whole.told = whole.told.or(other.told);
+                whole.heard = whole.heard.and(other.heard);
             }
             self.stored.locks.push(whole);
         }
@@ -206,6 +254,8 @@ pub(crate) struct Quota {
     file: PathBuf,
     locks: Mutex<Locks>,
     wake: tokio::sync::Notify,
+    /// Something to tell the linked hosts.
+    news: tokio::sync::Notify,
     /// Tests move the clock of the limits by this.
     ahead: AtomicI64,
 }
@@ -217,7 +267,14 @@ impl Quota {
             tracing::warn!(%err, "unreadable quota.json");
             None
         });
-        Self { file, locks: Mutex::new(Locks { stored: stored.unwrap_or_default(), next_go: 0 }), wake: tokio::sync::Notify::new(), ahead: AtomicI64::new(0) }
+        let mut stored: Stored = stored.unwrap_or_default();
+        for lock in &mut stored.locks {
+            // The logins were not kept.
+            lock.check_at = 0;
+        }
+        let mut locks = Locks { stored, ..Locks::default() };
+        locks.settle(now_ms());
+        Self { file, locks: Mutex::new(locks), wake: tokio::sync::Notify::new(), news: tokio::sync::Notify::new(), ahead: AtomicI64::new(0) }
     }
 
     pub(crate) fn now(&self) -> i64 {
@@ -228,6 +285,13 @@ impl Quota {
     fn edit<R>(&self, f: impl FnOnce(&mut Locks) -> R) -> R {
         let mut locks = self.locks.lock();
         let result = f(&mut locks);
+        locks.settle(self.now());
+        if std::mem::take(&mut locks.news) {
+            self.news.notify_one();
+        }
+        if std::mem::take(&mut locks.moved) {
+            self.wake.notify_one();
+        }
         if let Err(err) = write_json_atomic(&self.file, &locks.stored) {
             tracing::warn!(%err, "cannot save the limits of the model providers");
         }
@@ -258,7 +322,11 @@ pub(crate) fn view(paused: &AgentPause) -> serde_json::Value {
     serde_json::json!({
         "provider": paused.provider,
         "until": until,
-        "next": "It is not finished and did not fail: a limit of its model provider holds it back. Coocoo has it go on by itself then and reports as usual. Do not start its work again elsewhere.",
+        "next": if paused.reserve {
+            "It has not started: little is left of its model provider's usage window, which Coocoo keeps for the user. Coocoo starts it by itself then and reports as usual; nothing is lost. Start nothing else on this provider meanwhile. The user can have it start at once."
+        } else {
+            "It is not finished and did not fail: a limit of its model provider holds it back. Coocoo has it go on by itself then and reports as usual. Do not start its work again elsewhere."
+        },
     })
 }
 
@@ -266,7 +334,7 @@ impl State {
     fn pause(&mut self, provider: String, until: i64, now: i64, turn: bool) {
         let before = self.summary.paused.take();
         let since = before.as_ref().map_or(now, |p| p.since);
-        self.summary.paused = Some(AgentPause { provider, until, since, turn: turn || before.is_some_and(|p| p.turn) });
+        self.summary.paused = Some(AgentPause { provider, until, since, turn: turn || before.as_ref().is_some_and(|p| p.turn), reserve: before.is_some_and(|p| p.reserve) });
         (self.summary.error, self.limit, self.answered, self.stretch) = (None, None, None, None);
         (self.push_on, self.continues) = (false, false);
         self.sync();
@@ -331,14 +399,15 @@ impl Agents {
 
     /// `agent` got an answer from its model.
     pub(crate) fn model_answered(&self, agent: &Agent) {
-        if self.quota.locks.lock().stored.locks.is_empty() {
-            return;
-        }
         let (model, asked) = {
             let st = agent.state.lock();
             (st.summary.model.clone(), st.run_since)
         };
         let Some((provider, id)) = split(model.as_deref()) else { return };
+        self.look_at_usage(provider);
+        if self.quota.locks.lock().stored.locks.is_empty() {
+            return;
+        }
         let over = self.quota.edit(|q| q.answered(provider, id, asked));
         if over.is_empty() {
             return;
@@ -356,7 +425,7 @@ impl Agents {
     }
 
     fn tell_quota(&self, lock: &Lock, agents: Vec<String>, over: bool) {
-        self.emitter.emit(events::QUOTA_UPDATED, &QuotaEvent { provider: lock.provider.clone(), until: lock.until, agents, over });
+        self.emitter.emit(events::QUOTA_UPDATED, &QuotaEvent { provider: lock.provider.clone(), until: lock.until, agents, over, low: false, pool: None });
     }
 
     /// Titles of the agents `lock` pauses, with `at_work` also of those that are about to run into it.
@@ -425,9 +494,17 @@ impl Agents {
             None => (model.map(str::to_owned).or_else(|| self.config.default_model.clone()), false, false),
         };
         let late = self.quota.locks.lock().stored.late.contains(key);
-        let held = paused || self.quota.active(model.as_deref()).is_some() || (late && busy);
+        let mut held = paused || self.quota.active(model.as_deref()).is_some() || (late && busy);
+        if !held {
+            match self.reserved(model.as_deref()) {
+                // Asked again as soon as the numbers are there.
+                Some(None) => return true,
+                left => held = left.is_some(),
+            }
+        }
         if held != late {
             self.quota.edit(|q| if held { q.stored.late.insert(key.to_owned()) } else { q.stored.late.remove(key) });
+            self.quota.wake.notify_one();
         }
         held
     }
@@ -544,6 +621,7 @@ impl Agents {
     /// Start the task that ends limits and has agents go on (once, at startup). It sleeps while
     /// there is no limit and nobody is paused.
     pub(crate) fn start_quota(self: &Arc<Self>) {
+        self.start_sharing();
         let me = Arc::downgrade(self);
         self.handle().spawn(async move {
             loop {
@@ -571,8 +649,14 @@ impl Agents {
             return Some(MAX_SLEEP);
         }
         let mut paused: Vec<(Arc<Agent>, AgentSummary)> = self.agents.read().values().map(|a| (a.clone(), a.summary())).filter(|(_, s)| s.paused.is_some()).collect();
-        if paused.is_empty() && self.quota.locks.lock().stored.locks.is_empty() {
-            return None;
+        {
+            let locks = self.quota.locks.lock();
+            if !locks.stored.late.is_empty() {
+                // Whether a run that waits may start is asked again there.
+                self.schedule_wake.notify_one();
+            } else if paused.is_empty() && locks.stored.locks.is_empty() {
+                return None;
+            }
         }
         paused.sort_by_key(|(_, s)| s.paused.as_ref().map(|p| p.since));
         let waits_for = |lock: &Lock| paused.iter().any(|(_, s)| split(s.model.as_deref()).is_some_and(|(p, m)| lock.covers(p, m)));
@@ -607,6 +691,11 @@ impl Agents {
         }
         for lock in untold {
             let agents = self.concerned(&lock, true);
+            if agents.is_empty() {
+                // Known from another host, and nobody here needs it yet.
+                self.quota.edit(|q| q.stored.locks.iter_mut().filter(|l| l.provider == lock.provider && l.since == lock.since).for_each(|l| l.told = None));
+                continue;
+            }
             self.tell_quota(&lock, agents, false);
         }
         if ended {
@@ -615,7 +704,19 @@ impl Agents {
 
         let mut ready = None;
         for (agent, summary) in &paused {
-            match self.quota.active(summary.model.as_deref()) {
+            let reserve = summary.paused.as_ref().is_some_and(|p| p.reserve);
+            let mut held = self.quota.active(summary.model.as_deref());
+            if held.is_none() && reserve {
+                match self.reserved(summary.model.as_deref()) {
+                    Some(None) => continue,
+                    Some(Some(until)) => {
+                        next = next.min(until + MARGIN - now);
+                        held = split(summary.model.as_deref()).map(|(provider, _)| (provider.to_owned(), until));
+                    }
+                    None => {}
+                }
+            }
+            match held {
                 None => {
                     ready.get_or_insert(agent);
                 }
@@ -649,23 +750,19 @@ impl Agents {
     }
 
     /// Ask omp in the background which logins `provider` has and what is used up.
-    fn check_logins(self: &Arc<Self>, provider: String) {
-        let me = self.clone();
+    fn check_logins(&self, provider: String) {
+        let Some(me) = self.me.upgrade() else { return };
+        if !self.quota.locks.lock().asking.insert(provider.clone()) {
+            return;
+        }
         self.handle().spawn(async move {
-            let logins = if usage::valid_provider(&provider) {
-                match usage::read(&me.omp, &me.root, &provider).await {
-                    Ok(usage) => usage::logins(&provider, &usage),
-                    Err(err) => {
-                        tracing::debug!(provider, %err, "no usage of a provider at its limit");
-                        Vec::new()
-                    }
-                }
-            } else {
-                Vec::new()
-            };
-            me.quota.edit(|q| q.look(&provider, &logins));
-            me.quota.wake.notify_one();
-            me.schedule_wake.notify_one();
+            let read = if usage::valid_provider(&provider) { me.usage_of(&provider, JUST_NOW).await.map(|_| ()) } else { Ok(me.logins_read(&provider, None)) };
+            me.quota.locks.lock().asking.remove(&provider);
+            match read {
+                // Known already: only the limits did not see it yet.
+                Ok(()) => me.logins_known(&provider),
+                Err(err) => tracing::debug!(provider, %err, "no usage of a provider"),
+            }
         });
     }
 
@@ -684,11 +781,12 @@ mod tests {
     const HOUR: i64 = 3_600_000;
 
     fn locks() -> Locks {
-        Locks { stored: Stored::default(), next_go: 0 }
+        Locks::default()
     }
 
     fn login(key: &str, used_up: &[Option<&str>]) -> Login {
-        Login { key: key.into(), used_up: used_up.iter().map(|p| p.map(str::to_owned)).collect() }
+        let limits = used_up.iter().map(|p| usage::Quota { pool: p.map(str::to_owned), used: 1.0, short: true, resets_at: None }).collect();
+        Login { key: key.into(), id: None, limits }
     }
 
     #[test]

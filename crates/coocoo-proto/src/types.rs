@@ -686,6 +686,10 @@ pub struct AgentPause {
     /// The limit interrupted a turn of it; else only messages wait.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn: bool,
+    /// No limit is reached yet: another agent started it while little of the short window was left,
+    /// which is kept for the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserve: bool,
 }
 
 /// Payload of `quota.updated`: a provider's limit pauses agents of this host, or no longer does.
@@ -698,6 +702,34 @@ pub struct QuotaEvent {
     pub agents: Vec<String>,
     /// The limit is over and they go on.
     pub over: bool,
+    /// Nobody is paused: little is left of a window of days.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low: bool,
+    /// The quota is one of these models only (an Anthropic tier).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+}
+
+/// `quota.usage`: how a provider's quota stands on a host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaUsage {
+    pub provider: String,
+    pub fetched_at: i64,
+    /// Windows of time that models in use draw from, the shortest first.
+    pub windows: Vec<UsageCapacity>,
+    /// Agents are held back until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<QuotaHold>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaHold {
+    pub until: i64,
+    /// The limit is not reached: only what starts by itself waits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserve: bool,
 }
 
 /// Where an agent's current omp session begins in its chat ([`AgentSummary::session_cut`]).

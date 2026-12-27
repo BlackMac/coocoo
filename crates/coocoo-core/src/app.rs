@@ -316,7 +316,7 @@ impl App {
             }
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
-            "agents" | "boards" | "schedules" | "forum" | "needs" | "secrets" | "coordinators" | "fleet" | "improver" => self.agents.dispatch(method, params).await,
+            "agents" | "boards" | "schedules" | "forum" | "needs" | "secrets" | "coordinators" | "fleet" | "improver" | "quota" => self.agents.dispatch(method, params).await,
             "browser" => self.browser.dispatch(method, params, &caller.sink).await,
             "push" => self.push.dispatch(self, method, params).await,
             "intro" => self.intro_method(method, params).await,

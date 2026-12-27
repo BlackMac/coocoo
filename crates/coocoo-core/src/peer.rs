@@ -806,6 +806,8 @@ fn request_timeout(method: &str) -> Duration {
         "boards.sourceUpdate",
         // A run may create an agent in a new worktree.
         "schedules.run",
+        // May ask omp, which asks the providers.
+        "quota.usage",
         // Switching it on creates its agent.
         "coordinators.set",
         "coordinators.run",

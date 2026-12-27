@@ -3,6 +3,7 @@
 
 import { Client, type ConnState } from './client';
 import { notify, notifyFinished, notifySilently } from './notify';
+import { QuotaNews } from './quotaNews';
 import type {
   AgentDetail,
   AgentSummary,
@@ -23,6 +24,7 @@ import type {
   ParamsOf,
   Project,
   ProviderUsage,
+  QuotaUsage,
   ResultOf,
   Schedule,
   SecretInfo,
@@ -249,6 +251,9 @@ export class Fleet {
   #seenUser = new Map<string, Set<string>>();
   /** Local receipt time per `usage` key (hosts' clocks may differ). */
   #usageAt = new Map<string, number>();
+  /** `quota.usage` by host. */
+  quota = $state<Record<string, QuotaUsage[]>>({});
+  #quotaNews = new QuotaNews();
   #usageLoads = new Map<string, Promise<ProviderUsage>>();
   /** Project icon and persona avatar data URLs per `host:id:path:modified` / `persona:host:id:path:…`. */
   projectIcons = $state<Record<string, string>>({});
@@ -917,6 +922,14 @@ export class Fleet {
     return load;
   }
 
+  /** How the providers in use on `host` stand. A host up to 0.27 does not say. */
+  loadQuota(host: string) {
+    this.call('quota.usage', undefined, host, 60_000).then(
+      (q) => (this.quota[host] = q),
+      () => {},
+    );
+  }
+
   /** Ref-counted `stats.watch`; views showing live stats hold a watch while visible. */
   watchStats(): () => void {
     this.#statsWatchers++;
@@ -1088,10 +1101,16 @@ export class Fleet {
       else if (a.status === 'idle' || a.status === 'hibernated') this.#sweepSoon(k);
       this.#scheduleDetail(h, a.id);
     });
-    c.on('quota.updated', ({ provider, until, agents, over }) => {
+    c.on('quota.changed', (_, host) => this.loadQuota(host));
+    c.on('quota.updated', (said, host) => {
+      this.loadQuota(host);
+      const news = this.#quotaNews.heard(host, said);
+      if (!news) return;
+      const { provider, until, agents, over, low, pool } = news.event;
+      if (low) return notify(`${provider}: less than 10 % left${pool ? ` for ${pool}` : ''} until ${limitEnd(until)}`, 'Of a window of days. Nothing is held back; work pauses when it is used up.', '#/', `quota:${provider}:low`);
       const who = `${agents.length} agent${agents.length === 1 ? '' : 's'}`;
       if (over) notifySilently(`${provider}: work goes on`, who, '#/', `quota:${provider}`);
-      else notify(`${provider}: limit reached until ${limitEnd(until)}`, `${who} paused. Coocoo has the work go on by itself then.`, '#/', `quota:${provider}`);
+      else (news.loud ? notify : notifySilently)(`${provider}: limit reached until ${limitEnd(until)}`, `${who} paused. Coocoo has the work go on by itself then.`, '#/', `quota:${provider}`);
     });
     c.on('agent.removed', ({ id }, host) => {
       const k = key(host, id);

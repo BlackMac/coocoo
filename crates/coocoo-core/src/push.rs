@@ -25,7 +25,7 @@ use base64::Engine as _;
 use coocoo_proto::bus::BusEvent;
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::util::{now_ms, read_json, truncate, write_json_atomic};
-use coocoo_proto::{ApiError, ApiResult, Paths, QuotaEvent};
+use coocoo_proto::{ApiError, ApiResult, Paths, QuotaEvent, QuotaNews};
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
@@ -204,6 +204,7 @@ pub(crate) struct Push {
     /// Ended turns nobody has read yet (agent's route → kind): told once, not with every
     /// `agent.updated`.
     ended: Mutex<HashMap<String, &'static str>>,
+    quota: Mutex<QuotaNews>,
     client: PushClient,
 }
 
@@ -229,6 +230,7 @@ impl Push {
             present: Mutex::default(),
             waits: Mutex::default(),
             ended: Mutex::default(),
+            quota: Mutex::default(),
             client: Client::builder(TokioExecutor::new()).build(https),
         })
     }
@@ -318,11 +320,12 @@ impl Push {
             }
             "quota.updated" => {
                 let Ok(event) = serde_json::from_value::<QuotaEvent>(data.clone()) else { return };
+                let Some((event, loud)) = self.quota.lock().heard(host_id, event) else { return };
                 let kind = if event.over { "resumed" } else { "paused" };
-                let tag = format!("quota:{}", event.provider);
+                let tag = format!("quota:{}{}", event.provider, if event.low { ":low" } else { "" });
                 self.notify_all(&from, kind, |sub| {
                     let (title, body) = quota_text(&event, sub.prefs.agent_names, |at| sub.local(at));
-                    Payload { title, body: truncate(&body, MAX_BODY), hash: "#/".to_owned(), tag: tag.clone(), always: false, silent: event.over }
+                    Payload { title, body: truncate(&body, MAX_BODY), hash: "#/".to_owned(), tag: tag.clone(), always: false, silent: !loud }
                 });
             }
             "agent.removed" => {
@@ -669,6 +672,10 @@ fn quota_text(event: &QuotaEvent, names: bool, local: impl Fn(i64) -> jiff::Zone
     let (until, now) = (local(event.until), local(now_ms()));
     let until = until.strftime(if until.date() == now.date() || event.until - now_ms() < 12 * 3_600_000 { "%H:%M" } else { "%b %-d, %H:%M" });
     let waits = if who.is_empty() { String::new() } else { format!("{who} paused. ") };
+    if event.low {
+        let of = event.pool.as_ref().map(|pool| format!(" for {pool}")).unwrap_or_default();
+        return (format!("{}: less than 10 % left{of} until {until}", event.provider), "Of a window of days. Nothing is held back; work pauses when it is used up.".to_owned());
+    }
     (format!("{}: limit reached until {until}", event.provider), format!("{waits}Coocoo has the work go on by itself then."))
 }
 
@@ -705,13 +712,15 @@ mod tests {
         assert_eq!(notification_text("finished", "Fix login"), ("Ready for review", "Fix login".to_owned()));
         assert_eq!(notification_text("urgent", "Greenhouse").1, "Greenhouse");
         assert_eq!(notification_text("failed", ""), ("Agent failed", String::new()));
-        let event = |over, agents: &[&str]| QuotaEvent { provider: "p".into(), until: 1_798_331_400_000, agents: agents.iter().map(|a| (*a).to_owned()).collect(), over };
+        let event = |over, agents: &[&str]| QuotaEvent { provider: "p".into(), until: 1_798_331_400_000, agents: agents.iter().map(|a| (*a).to_owned()).collect(), over, low: false, pool: None };
         let berlin = |at| jiff::Timestamp::from_millisecond(at).unwrap().in_tz("Europe/Berlin").unwrap();
         let (title, body) = quota_text(&event(false, &["Fix login", "B", "C"]), true, berlin);
         assert!(title.starts_with("p: limit reached until ") && title.ends_with("01:30"), "{title}");
         assert_eq!(body, "“Fix login” and 2 other agents paused. Coocoo has the work go on by itself then.");
         assert_eq!(quota_text(&event(false, &["Fix login"]), false, berlin).1, "1 agent paused. Coocoo has the work go on by itself then.");
         assert_eq!(quota_text(&event(true, &["Fix login"]), true, berlin), ("p: work goes on".to_owned(), "“Fix login” goes on".to_owned()));
+        let low = QuotaEvent { low: true, pool: Some("fable".into()), ..event(false, &[]) };
+        assert!(quota_text(&low, true, berlin).0.starts_with("p: less than 10 % left for fable until "));
         // Privacy mode: the name never reaches the payload.
         assert_eq!(notification_text("needs_you", "").1, "");
     }

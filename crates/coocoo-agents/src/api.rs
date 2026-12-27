@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use coocoo_proto::error::{ok, params};
-use coocoo_proto::insights::slash_name;
+use coocoo_proto::insights::{Actor, current_origin, slash_name};
 use coocoo_proto::util::{new_id, now_ms};
 use coocoo_proto::{
     AgentRole, AgentStatus, AgentSummary, ApiError, ApiResult, ImageInput, ItemKind, ModelInfo, Project, ProviderUsage, RequestRelay, SlashCommand,
@@ -407,6 +407,7 @@ impl Agents {
             m if m.starts_with("needs.") => self.needs_method(m, p).await,
             m if m.starts_with("forum.") => self.forum_method(m, p).await,
             m if m.starts_with("improver.") => self.improver_method(m, p).await,
+            m if m.starts_with("quota.") => self.quota_method(m, p).await,
             m if m.starts_with("fleet.") => self.fleet_method(m, p).await,
             m if m.starts_with("secrets.") => self.secret_method(m, p).await,
             _ => Err(ApiError::unknown_method(method)),
@@ -599,7 +600,8 @@ impl Agents {
         };
         let mut state = State::new(summary, if p.dormant { Life::Hibernated } else { Life::Starting });
         state.title_from = Some(title_from);
-        if prompt.is_some() || !p.images.is_empty() {
+        let has_prompt = prompt.is_some() || !p.images.is_empty();
+        if has_prompt {
             let images = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
             let first = PendingPrompt { watch: p.report.clone(), ..PendingPrompt::new(prompt.unwrap_or_default(), images, Delivery::FollowUp) };
             state.outbox.push(first, false);
@@ -615,6 +617,10 @@ impl Agents {
         self.agents.write().insert(id, agent.clone());
         self.watch(p.report.as_deref(), &agent);
         self.announce_newcomer(&agent);
+        // Short of the limit what is left is the user's: an agent another one starts waits.
+        if has_prompt && current_origin().is_some_and(|o| o.actor == Actor::Agent) {
+            self.wait_for_reserve(&agent).await;
+        }
         let summary = agent.summary();
         self.emitter.emit(events::AGENT_UPDATED, &summary);
         self.record_ledger(&summary, None);
@@ -668,6 +674,9 @@ impl Agents {
         };
         let agent = self.get(&p.id)?;
         self.refuse_while_draining()?;
+        if current_origin().is_some_and(|o| o.actor == Actor::User) {
+            agent.state.lock().wanted_by_user();
+        }
         // Held until its turn began: an Improver on its way to another host starts nothing.
         let _here = self.improver_may_run(&agent.id, p.trigger.is_some()).await?;
         // Only here, where the caller is known, can a message say that it is the Fleet
@@ -1123,17 +1132,7 @@ impl Agents {
         if !usage::valid_provider(&provider) {
             return Err(ApiError::invalid(format!("invalid provider id `{provider}`")));
         }
-        let mut report = {
-            let mut cache = self.usage.lock().await;
-            match cache.get(&provider) {
-                Some((at, report)) if at.elapsed() < usage::USAGE_TTL => report.clone(),
-                _ => {
-                    let report = usage::fetch(&self.omp, &self.root, &provider, now_ms()).await?;
-                    cache.insert(provider, (Instant::now(), report.clone()));
-                    report
-                }
-            }
-        };
+        let mut report = self.usage_of(&provider, usage::USAGE_TTL).await?;
         usage::mark_gating(&mut report, model.as_deref());
         Ok(report)
     }

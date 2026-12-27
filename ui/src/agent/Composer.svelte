@@ -423,7 +423,7 @@
       bind:value={draft.text}
       readonly={!!uploading}
       rows="1"
-      placeholder={a.paused ? 'Message the agent… It gets it when the limit is over' : running ? (mode === 'steer' ? 'Steer the agent mid-turn…' : 'Queue a follow-up for after this turn…') : 'Message the agent…  (/ for commands, Enter to send, Shift+Enter for a newline)'}
+      placeholder={a.paused?.reserve ? 'Message the agent… It starts at once' : a.paused ? 'Message the agent… It gets it when the limit is over' : running ? (mode === 'steer' ? 'Steer the agent mid-turn…' : 'Queue a follow-up for after this turn…') : 'Message the agent…  (/ for commands, Enter to send, Shift+Enter for a newline)'}
       role="combobox"
       aria-expanded={menuOpen}
       aria-controls={menuOpen ? 'slash-menu' : undefined}

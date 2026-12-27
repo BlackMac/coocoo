@@ -106,6 +106,8 @@ pub mod events {
     pub const NEEDS_UPDATED: &str = "needs.updated";
     /// `QuotaEvent` — a provider's limit pauses agents of this host, or they go on again.
     pub const QUOTA_UPDATED: &str = "quota.updated";
+    /// `{}` — what this host knows about limits changed: a linked host asks (`quota.exchange`).
+    pub const QUOTA_CHANGED: &str = "quota.changed";
     /// `FleetState` — which Fleet Coordinator this host follows, or (on its own host) how far it
     /// reaches, changed.
     pub const FLEET_UPDATED: &str = "fleet.updated";

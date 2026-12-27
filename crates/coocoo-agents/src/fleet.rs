@@ -866,6 +866,9 @@ impl Agents {
                             && event.host == agents.host_id()
                         {
                             agents.improver_link(&host);
+                            if host.online {
+                                agents.limits_told_by(host.id.clone());
+                            }
                             tokio::spawn(async move {
                                 agents.sync_host(Lead::Fleet, &host).await;
                                 agents.sync_host(Lead::Improver, &host).await;
@@ -879,6 +882,7 @@ impl Agents {
                     events::HOST_REMOVED => {
                         if let Some(id) = data["id"].as_str() {
                             agents.remote_host_gone(id);
+                            agents.limits_forget(id);
                             for lead in [Lead::Fleet, Lead::Improver] {
                                 if agents.lead(lead).lock().hosts.remove(id).is_some() {
                                     agents.announce(lead);
@@ -893,6 +897,7 @@ impl Agents {
                             tokio::spawn(async move { agents.fetch_mail(&host).await });
                         }
                     }
+                    events::QUOTA_CHANGED => agents.limits_told_by(event.host.clone()),
                     // Its Fleet Coordinator or Improver went or came: it may follow this host's now.
                     name @ (events::FLEET_UPDATED | events::IMPROVER_UPDATED) => {
                         let lead = if name == events::FLEET_UPDATED { Lead::Fleet } else { Lead::Improver };
@@ -1247,6 +1252,7 @@ const WATCHED: &[&str] = &[
     events::HOST_UPDATED,
     events::HOST_REMOVED,
     events::FLEET_MAIL,
+    events::QUOTA_CHANGED,
     events::FLEET_UPDATED,
     events::IMPROVER_UPDATED,
     events::AGENT_REQUEST_RESOLVED,

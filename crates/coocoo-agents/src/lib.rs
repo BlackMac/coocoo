@@ -56,7 +56,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use coocoo_proto::insights::{Actor, InsightEvent, InsightsSink, LedgerEntry};
 use coocoo_proto::util::{now_ms, read_json, write_json_atomic};
@@ -130,8 +130,9 @@ pub struct Agents {
     runtime: OnceLock<Handle>,
     agents: RwLock<HashMap<String, Arc<Agent>>>,
     models: tokio::sync::Mutex<Option<api::CachedModels>>,
-    /// `agents.usage` per provider; one fetch at a time so concurrent viewers share it.
-    usage: tokio::sync::Mutex<HashMap<String, (Instant, ProviderUsage)>>,
+    /// `agents.usage` per provider and when it was read (by the clock of the limits); one fetch at
+    /// a time so concurrent viewers share it.
+    usage: tokio::sync::Mutex<HashMap<String, (i64, ProviderUsage)>>,
     /// The hibernation sweep task is running.
     hibernator: AtomicBool,
     /// A restart is draining the agents ([`Agents::drain`]): new prompts and agents are refused.
