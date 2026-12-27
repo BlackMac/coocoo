@@ -422,8 +422,10 @@ impl Fleet {
             input_notified: false,
         });
         let finished = matches!(entry.status, AgentStatus::Running | AgentStatus::Starting)
-            && matches!(update.status, AgentStatus::Idle | AgentStatus::Error)
+            && update.status == AgentStatus::Idle
             && update.unread;
+        // Also when it never got to work: its omp did not start.
+        let failed = entry.status != AgentStatus::Error && update.status == AgentStatus::Error && update.unread;
         entry.title = update.title;
         entry.status = update.status;
         entry.pending = update.pending_requests;
@@ -433,14 +435,14 @@ impl Fleet {
         if update.pending_requests == 0 && update.status != AgentStatus::Waiting {
             entry.input_notified = false;
         }
-        let failed = update.status == AgentStatus::Error;
-        if !finished || (entry.finish_notified && !failed) {
+        if failed {
+            entry.finish_notified = true;
+            return Some(Effect::Notify { title: format!("Agent failed: {}", display_title(&entry.title)), body: update.preview.unwrap_or_default() });
+        }
+        if !finished || entry.finish_notified {
             return None;
         }
         entry.finish_notified = true;
-        if failed {
-            return Some(Effect::Notify { title: format!("Agent failed: {}", display_title(&entry.title)), body: update.preview.unwrap_or_default() });
-        }
         if self.hold {
             self.held.insert(host);
             return Some(Effect::Held);
@@ -683,6 +685,10 @@ mod tests {
         // It fails while the finished turn is still unread.
         update(&mut fleet, "a", "running", true, 0);
         assert!(matches!(update(&mut fleet, "a", "error", true, 0), Some(Effect::Notify { title, .. }) if title == "Agent failed: Fix login"));
+        assert_eq!(update(&mut fleet, "a", "error", true, 0), None, "once");
+        // Woken by a schedule, its omp does not even start.
+        update(&mut fleet, "s", "hibernated", false, 0);
+        assert!(matches!(update(&mut fleet, "s", "error", true, 0), Some(Effect::Notify { title, .. }) if title == "Agent failed: Fix login"));
         assert!(matches!(request(&mut fleet, "r", "b"), Some(Effect::Notify { .. })));
         let need = |alert: bool| json!({ "event": "needs.updated", "host": "h1", "data": { "need": { "projectName": "Shop" }, "alert": alert } }).to_string();
         let urgent = Effect::Notify { title: "Urgent: needs you now".into(), body: "Shop".into() };

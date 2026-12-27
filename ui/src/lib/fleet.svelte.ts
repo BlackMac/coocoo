@@ -1069,11 +1069,13 @@ export class Fleet {
       const k = key(h, a.id);
       const prev = this.agents[k];
       this.agents[k] = a;
-      if (prev && (prev.status === 'running' || prev.status === 'starting') && a.unread && !prev.unread) {
-        const ok = a.status !== 'error';
+      const ended = prev && (prev.status === 'running' || prev.status === 'starting') && a.status !== 'error' && a.unread && !prev.unread;
+      // Also when it never got to work: its omp did not start.
+      const failed = prev && prev.status !== 'error' && a.status === 'error' && a.unread;
+      if (ended || failed) {
         const [text, route] = [`${this.nameOf(a)}${a.preview ? ` — ${a.preview}` : ''}`, href({ name: 'agent', host: h, id: a.id })];
-        if (ok) notifyFinished('Ready for review', text, route, k, h);
-        else notify('Agent failed', text, route, k);
+        if (failed) notify('Agent failed', text, route, k);
+        else notifyFinished('Ready for review', text, route, k, h);
       }
       if (a.pendingRequests === 0 && this.requests[k]?.length) delete this.requests[k];
       if (a.status === 'error' && prev?.status !== 'error') this.#failOpen(k, a.error);
