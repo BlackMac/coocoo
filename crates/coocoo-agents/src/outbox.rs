@@ -186,6 +186,15 @@ impl Outbox {
         self.0.iter().any(|e| e.watch.as_deref() == Some(watch))
     }
 
+    /// Reports among the messages the agent has not read: what they are for.
+    pub fn reports(&self) -> impl Iterator<Item = &Option<Vec<String>>> {
+        let unread = self.0.iter().filter(|e| !e.flight.as_ref().is_some_and(|f| f.doubtful));
+        unread.filter_map(|e| match &e.topic {
+            Some(Topic::Reports(orders)) => Some(orders),
+            _ => None,
+        })
+    }
+
     fn get(&mut self, id: &str) -> Option<&mut Outgoing> {
         self.0.iter_mut().find(|e| e.id == id)
     }
@@ -466,6 +475,9 @@ impl Agents {
         let id = {
             let mut st = agent.state.lock();
             st.arriving = None;
+            if let Some(Topic::Reports(orders)) = &prompt.topic {
+                st.handed(orders);
+            }
             st.outbox.push(prompt, first)
         };
         self.changed(agent);

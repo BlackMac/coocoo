@@ -168,6 +168,8 @@ while True:
         if line.startswith("SAY "):
             said.append(line[4:])
         if line.startswith("RUN "):
+            # No model calls a tool the moment it reads a message; under load that would overtake the events.
+            time.sleep(0.05)
             open(".cut", "w").write(line)
             try:
                 said += [r for r in map(step, json.loads(line[4:])) if r]

@@ -241,7 +241,7 @@ pub(crate) struct Ended {
 
 /// Something the agent will hear of.
 struct Work {
-    /// Empty: its own jobs.
+    /// Empty: its own jobs, or reports on their way to it.
     agent_id: String,
     /// What it is for ([`Awaited::orders`]).
     orders: Option<Vec<String>>,
@@ -354,7 +354,9 @@ impl State {
         if self.deleted || !between_turns {
             return Vec::new();
         }
-        std::mem::take(&mut self.reports)
+        let taken = std::mem::take(&mut self.reports);
+        self.handing.extend((!taken.is_empty()).then(|| together(taken.iter().map(|r| &r.orders))));
+        taken
     }
 
     /// The agent read a message ([`crate::state::PendingPrompt`]).
@@ -395,6 +397,18 @@ impl State {
         together(entries.map(|a| &a.orders))
     }
 
+    /// What reports on their way to this agent are for: taken from [`State::reports`], not read.
+    fn on_their_way(&self) -> impl Iterator<Item = &Option<Vec<String>>> {
+        self.handing.iter().chain(self.outbox.reports())
+    }
+
+    /// Reports for `orders` are in the outbox, or back in [`State::reports`].
+    pub(crate) fn handed(&mut self, orders: &Option<Vec<String>>) {
+        if let Some(at) = self.handing.iter().position(|o| o == orders) {
+            self.handing.remove(at);
+        }
+    }
+
     /// What `agent_id` of this host owes this agent.
     fn owed_by(&self, agent_id: &str) -> Vec<Order> {
         let mine = self.awaiting.iter().filter(|a| a.agent_id == agent_id && a.host.is_none());
@@ -410,7 +424,7 @@ impl State {
         let stretch = self.stretch.take().filter(|_| finished);
         let orders = self.about.as_ref().map_or(&[][..], |a| &a.orders);
         let has = |orders: &Option<Vec<String>>, order| orders.as_ref().is_some_and(|o| o.contains(order));
-        let to_come = |order| self.awaiting.iter().any(|a| has(&a.orders, order)) || self.reports.iter().any(|r| has(&r.orders, order));
+        let to_come = |order| self.awaiting.iter().any(|a| has(&a.orders, order)) || self.reports.iter().any(|r| has(&r.orders, order)) || self.on_their_way().any(|o| has(o, order));
         self.quiet_answer = match stretch {
             Some(Stretch { from: Some((from, since)), reports }) if !orders.is_empty() && orders.iter().all(to_come) => Some(Quiet { from, since, reports }),
             _ => None,
@@ -488,6 +502,8 @@ impl State {
         if coordinator {
             works.extend(self.awaiting.iter().map(|a| Work { agent_id: a.agent_id.clone(), orders: a.orders.clone(), since: a.since }));
             works.extend(self.reports.iter().map(|r| Work { agent_id: r.agent_id.clone(), orders: r.orders.clone(), since: r.at }));
+            // It has yet to hear of them, though nobody works any more: another message came first.
+            works.extend(self.on_their_way().map(|orders| Work { agent_id: String::new(), orders: orders.clone(), since: i64::MAX }));
             asked.extend(self.relays.iter().filter_map(|r| Some((r.relay.as_ref()?.agent_id.clone(), crate::relay::request_view(r, true)))));
         }
         Ended { report, read: self.working.clone(), last, about, coordinator, works, asked }
@@ -941,7 +957,7 @@ impl Agents {
             || self.improver_started(&owner.id, asking)
     }
 
-    /// Take the reports due to `owner` now and the message that carries them. A waiting report
+    /// Take the reports due to `owner` now ([`State::handing`]) and the message that carries them. A waiting report
     /// whose dialog closed meanwhile is dropped.
     pub(crate) fn due_reports(&self, owner: &Arc<Agent>) -> Option<(Vec<Report>, String)> {
         if self.draining.load(Ordering::Acquire) {
@@ -951,6 +967,7 @@ impl Agents {
         if taken.is_empty() {
             return None;
         }
+        let all = together(taken.iter().map(|r| &r.orders));
         let reports: Vec<Report> = taken
             .into_iter()
             .filter(|r| match (r.outcome, &r.request_id) {
@@ -961,12 +978,16 @@ impl Agents {
                 _ => true,
             })
             .collect();
-        if !reports.is_empty() {
+        {
             let mut st = owner.state.lock();
-            if st.busy() {
-                // A turn started meanwhile: they go out when it ends.
-                st.reports.splice(0..0, reports);
-                return None;
+            st.handed(&all);
+            if !reports.is_empty() {
+                if st.busy() {
+                    // A turn started meanwhile: they go out when it ends.
+                    st.reports.splice(0..0, reports);
+                    return None;
+                }
+                st.handing.push(together(reports.iter().map(|r| &r.orders)));
             }
         }
         self.changed(owner);
@@ -983,13 +1004,14 @@ impl Agents {
         let Some((reports, message)) = self.due_reports(owner) else { return };
         let Some(me) = self.me.upgrade() else { return };
         let owner = owner.clone();
-        let topic = Topic::Reports(together(reports.iter().map(|r| &r.orders)));
+        let orders = together(reports.iter().map(|r| &r.orders));
         let finished = if reports.iter().all(|r| r.outcome == Outcome::Finished) { reports.len() as u32 } else { 0 };
         self.handle().spawn(async move {
-            if let Err(err) = me.prompt_report(&owner.id, message, topic, finished).await {
+            if let Err(err) = me.prompt_report(&owner.id, message, Topic::Reports(orders.clone()), finished).await {
                 tracing::warn!(agent = %owner.id, %err, "cannot deliver reports");
                 {
                     let mut st = owner.state.lock();
+                    st.handed(&orders);
                     if st.deleted || st.life == Life::Stopped {
                         return;
                     }
@@ -1286,6 +1308,59 @@ mod tests {
         assert_eq!(st.awaiting[0].watch.as_deref(), Some("3"));
         drop(st);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Another message reaches a coordinator just before the report on work for an order, while that
+    /// is being handed over or waits in the outbox: the order is over only with the answer to it.
+    #[tokio::test]
+    async fn a_report_on_its_way_keeps_its_order_open() {
+        for handing in [true, false] {
+            let root = temp();
+            let agents = fleet(&root);
+            let c = add(&agents, "c", Life::Live, busy);
+            let d = add(&agents, "d", Life::Live, |st| {
+                busy(st);
+                st.summary.role = Some(AgentRole::Coordinator);
+            });
+            agents.await_report("c", "d", Some("1"));
+            d.state.lock().has_read(Some("1".into()), false, None, 0);
+            d.state.lock().working.push("1".into());
+            add(&agents, "w", Life::Live, busy);
+            agents.await_report("d", "w", Some("2"));
+            finish(&d, "w is at it");
+            agents.report_turn_end(&d, Some(PromptStatus::Completed));
+            assert_eq!(texts(&c), ["w is at it"]);
+
+            // The result is taken from what is due, but the user's message comes first.
+            let orders = Some(vec!["1".to_owned()]);
+            {
+                let mut st = d.state.lock();
+                st.awaiting.clear();
+                if handing {
+                    st.handing.push(orders.clone());
+                } else {
+                    let report = crate::state::PendingPrompt { goes_on: true, topic: Some(Topic::Reports(orders.clone())), ..crate::state::PendingPrompt::new("m".into(), None, crate::state::Delivery::FollowUp) };
+                    st.outbox.push(report, false);
+                }
+                busy(&mut st);
+                st.has_read(None, false, None, 0);
+            }
+            finish(&d, "for the user");
+            agents.report_turn_end(&d, Some(PromptStatus::Completed));
+            assert_eq!(texts(&c), ["w is at it"], "nothing about it yet");
+            {
+                let mut st = d.state.lock();
+                st.handed(&orders);
+                st.outbox.retain(|_| false);
+                busy(&mut st);
+                st.has_read(None, true, Some(Topic::Reports(orders)), 1);
+            }
+            finish(&d, "the result");
+            agents.report_turn_end(&d, Some(PromptStatus::Completed));
+            assert_eq!(texts(&c), ["w is at it", "the result"]);
+            assert!(c.state.lock().awaiting.is_empty());
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// Jobs of its own may be for what it had read when they ran, and their results are in the

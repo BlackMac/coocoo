@@ -181,7 +181,9 @@ impl Net {
         {
             let mut st = agent.state.lock();
             st.outstanding = 1;
-            st.has_read(None, true, Some(Topic::Reports(together(reports.iter().map(|r| &r.orders)))), 0);
+            let orders = together(reports.iter().map(|r| &r.orders));
+            st.handed(&orders);
+            st.has_read(None, true, Some(Topic::Reports(orders)), 0);
         }
         let news: Vec<String> = message.split_whitespace().filter(|w| w.starts_with("NEWS-")).map(str::to_owned).collect();
         self.heard.entry(id.to_owned()).or_default().extend(news.iter().cloned());

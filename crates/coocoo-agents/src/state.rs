@@ -317,6 +317,8 @@ pub(crate) struct State {
     pub awaiting: Vec<Awaited>,
     /// Reports due to this agent, delivered once it is between turns.
     pub reports: Vec<Report>,
+    /// What reports are for that are being handed to it, until they are in the outbox.
+    pub handing: Vec<Option<Vec<String>>>,
     /// The messages with a report owed that it has read and not answered finally
     /// ([`crate::report::Awaited::watch`]): its next answer is about them.
     pub working: Vec<String>,
@@ -388,6 +390,7 @@ impl State {
             handoff: None,
             awaiting: Vec::new(),
             reports: Vec::new(),
+            handing: Vec::new(),
             relays: Vec::new(),
             relay_again: Vec::new(),
             working: Vec::new(),
