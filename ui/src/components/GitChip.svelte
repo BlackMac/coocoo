@@ -494,12 +494,15 @@
 {/if}
 
 <style>
+  /* A grid, as its minimum width is what everything but the branch name (second column) takes: it
+     never gets too small for its counters. */
   .gchip {
-    display: inline-flex;
+    display: inline-grid;
+    grid-template-columns: auto minmax(0, auto);
+    grid-auto-flow: column;
     align-items: center;
     gap: 6px;
     flex: 0 1 auto;
-    min-width: 0;
     max-width: 300px;
     height: 22px;
     padding: 0 8px;
@@ -565,12 +568,22 @@
   .ellipsis {
     flex: 0 1 auto;
   }
+  @container (max-width: 860px) {
+    .gchip {
+      flex: 1 1 0;
+      max-width: max-content;
+    }
+    .lbl {
+      max-width: 200px;
+    }
+  }
   @container (max-width: 600px) {
     .gchip .lbl,
     .gchip .minor {
       display: none;
     }
     .gchip {
+      grid-template-columns: none;
       padding: 0 6px;
     }
   }

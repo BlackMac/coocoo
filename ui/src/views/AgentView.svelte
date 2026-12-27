@@ -16,7 +16,7 @@
   import { ui, type PanelTab } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import { errorInTimeline, parseError } from '../lib/providerError';
-  import { Ellipsis, FileDiff, FolderOpen, Globe, Image, Info, ListChecks, PanelRight, SquareKanban, Terminal, MessageSquareText, Users } from '../lib/icons';
+  import { Ellipsis, FileDiff, FolderOpen, Globe, Image, Info, ListChecks, PanelRight, SquareKanban, Terminal, MessageSquareText, Network, Users } from '../lib/icons';
   import StatusDot from '../components/StatusDot.svelte';
   import WaitText from '../components/WaitText.svelte';
   import DelegationChip from '../components/DelegationChip.svelte';
@@ -153,30 +153,37 @@
   <div class="agent" class:resizing={dragging} class:panel-open={ui.panel.open} style:--panel-w="{ui.panel.width}px" data-mobile={ui.mobilePane}>
     <section class="chat">
       <header class="ahead">
-        <StatusDot state={st} agent={a} />
-        <h1><InlineEdit value={fleet.nameOf(a)} label="Agent title" onsave={(title) => renameAgent(a, title)} /></h1>
-        {#if a.wait && st === 'working'}
-          <span class="state waits" data-state={st} title={fleet.waitLine(a)}><WaitText wait={a.wait} {host} /></span>
-        {:else}
-          <span class="state" data-state={st}>{STATE_LABEL[st]}</span>
-        {/if}
-        {#if role && a.projectId}
-          {@const two = a.fleet && fleet.fleetRoles.length > 1}
-          <button
-            class="chip fleet"
-            class:two
-            title={two
-              ? 'There are two Fleet Coordinators: switch one off'
-              : a.fleet
-                ? 'Fleet Coordinator: leads the coordinators of all projects on this and the linked hosts · settings'
-                : a.improver
-                  ? 'Improver: measures how the agents on this and the linked hosts work and gets small things improved · settings'
-                  : `Coordinator of ${project?.name ?? 'its project'} · settings`}
-            onclick={() => (ui.dialog = { kind: 'coordinator', hostId: host, projectId: a.projectId! })}>{role}</button
-          >
-        {/if}
-        {#if delegated}<DelegationChip d={delegated} onclick={() => ui.showPanel('subagents', by)} />{/if}
-        {#if git}<GitChip agent={a} {git} oncleanup={() => deleteAgent(a, true, true)} />{/if}
+        <div class="main">
+          <div class="who">
+            <StatusDot state={st} agent={a} />
+            <h1><InlineEdit value={fleet.nameOf(a)} label="Agent title" onsave={(title) => renameAgent(a, title)} /></h1>
+          </div>
+          <div class="chips">
+            {#if a.wait && st === 'working'}
+              <span class="state waits" data-state={st} title={fleet.waitLine(a)}><WaitText wait={a.wait} {host} /></span>
+            {:else}
+              <span class="state" data-state={st}>{STATE_LABEL[st]}</span>
+            {/if}
+            {#if role && a.projectId}
+              {@const two = a.fleet && fleet.fleetRoles.length > 1}
+              <button
+                class="chip fleet"
+                class:two
+                aria-label={role}
+                title={two
+                  ? 'There are two Fleet Coordinators: switch one off'
+                  : a.fleet
+                    ? 'Fleet Coordinator: leads the coordinators of all projects on this and the linked hosts · settings'
+                    : a.improver
+                      ? 'Improver: measures how the agents on this and the linked hosts work and gets small things improved · settings'
+                      : `Coordinator of ${project?.name ?? 'its project'} · settings`}
+                onclick={() => (ui.dialog = { kind: 'coordinator', hostId: host, projectId: a.projectId! })}><Network size={12} /><span class="lbl">{role}</span></button
+              >
+            {/if}
+            {#if delegated}<DelegationChip d={delegated} onclick={() => ui.showPanel('subagents', by)} />{/if}
+            {#if git}<GitChip agent={a} {git} oncleanup={() => deleteAgent(a, true, true)} />{/if}
+          </div>
+        </div>
         <span class="meta num">
           <span title={a.model}>{modelName(a.model)}</span>
           {#if a.thinking}<span class="faint">· {a.thinking}</span>{/if}
@@ -296,6 +303,15 @@
     flex: none;
     min-width: 0;
   }
+  /* Only the narrow header groups its parts. */
+  .main,
+  .who,
+  .chips {
+    display: contents;
+  }
+  .chip.fleet > :global(svg) {
+    display: none;
+  }
   h1 {
     display: flex;
     min-width: 0;
@@ -346,16 +362,55 @@
   .meta .sep {
     color: var(--text-3);
   }
+  /* Too narrow for all of it in one row: the title goes first. Once it would get less than 180px
+     (or than it needs) the chips move to a line of their own below it. */
+  @container (max-width: 860px) {
+    .ahead {
+      height: auto;
+      min-height: 44px;
+      padding-block: 4px;
+    }
+    .main {
+      display: flex;
+      flex: 1 1 auto;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 3px 9px;
+      min-width: 0;
+    }
+    .who {
+      display: flex;
+      flex: 1 1 180px;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      max-width: max-content;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 6px;
+      min-width: 0;
+    }
+    /* Starts at its shortest and takes the room that is left, so it does not wrap for its length. */
+    .state.waits {
+      flex: 1 1 84px;
+      max-width: max-content;
+    }
+  }
   @container (max-width: 600px) {
     .meta {
       display: none;
     }
-    .hacts {
-      margin-left: auto;
+    .chip.fleet {
+      padding: 0 5px;
     }
-    .ahead {
-      height: auto;
-      min-height: 44px;
+    .chip.fleet > :global(svg) {
+      display: block;
+    }
+    .chip.fleet .lbl {
+      display: none;
     }
     /* Little width: a title gets a second line before it is cut. */
     h1 :global(.ie) {
@@ -364,6 +419,7 @@
       -webkit-line-clamp: 2;
       line-clamp: 2;
       white-space: normal;
+      overflow-wrap: anywhere;
       line-height: 1.25;
     }
   }
@@ -540,7 +596,7 @@
       max-height: calc(var(--app-height, 100vh) * 0.4);
     }
     .ahead {
-      padding: 0 6px 0 12px;
+      padding-inline: 12px 6px;
     }
   }
 </style>

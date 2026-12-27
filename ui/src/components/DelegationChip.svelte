@@ -2,16 +2,15 @@
   import type { Delegation } from '../lib/status';
 
   // "2 working for it": the agents an agent handed work to and is owed a report by. With
-  // `onclick` a button (the agent view opens its Subagents tab with it).
+  // `onclick` a button (the agent view opens its Subagents tab with it), in a narrow header only
+  // the ring and the number.
   let { d, onclick }: { d: Delegation; onclick?: () => void } = $props();
-
-  const text = $derived(`${d.agents.length} working for it`);
 </script>
 
 {#if onclick}
-  <button class="deleg" data-state={d.state} title="{d.label} · show them" aria-label="{d.label}. Show them" {onclick}><i></i>{text}</button>
+  <button class="deleg" data-state={d.state} title="{d.label} · show them" aria-label="{d.label}. Show them" {onclick}><i></i><span>{d.agents.length}<span class="long">{' working for it'}</span></span></button>
 {:else}
-  <span class="deleg" data-state={d.state} title={d.label}><i></i>{text}</span>
+  <span class="deleg" data-state={d.state} title={d.label}><i></i><span>{d.agents.length}<span class="long">{' working for it'}</span></span></span>
 {/if}
 
 <style>
@@ -47,5 +46,10 @@
     height: 7px;
     border-radius: 50%;
     box-shadow: inset 0 0 0 1.5px var(--dc);
+  }
+  @container (max-width: 600px) {
+    button .long {
+      display: none;
+    }
   }
 </style>
