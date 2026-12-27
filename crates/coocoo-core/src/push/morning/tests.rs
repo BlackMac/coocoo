@@ -693,6 +693,23 @@ async fn an_agent_that_cannot_start_is_announced_at_once() {
     host.stop().await;
 }
 
+/// A new device in another time zone than this host: its own morning counts from the first day on.
+#[test]
+fn a_new_device_in_another_zone() {
+    for (zone, hours) in [("Pacific/Kiritimati", 14), ("Pacific/Pago_Pago", -11), ("Europe/Berlin", 1), ("America/Los_Angeles", -8)] {
+        for hour in 0..24 {
+            let now = EIGHT + hour * HOUR;
+            let mut sub = PushSubscription::new("p", now);
+            sub.change(serde_json::from_value(json!({ "timeZone": zone })).unwrap(), now);
+            assert_eq!(sub.due(now), None, "{zone} at {hour}: not for a time that has passed");
+            // Its next 08:00 has a message, whatever day it is here.
+            let there = (now / HOUR + hours).rem_euclid(24);
+            let next = now - now.rem_euclid(HOUR) + (if there < 8 { 8 - there } else { 32 - there }) * HOUR;
+            assert!(sub.due(next).is_some(), "{zone} at {hour}");
+        }
+    }
+}
+
 /// Devices of the version before: the new behaviour, and the first message the next morning.
 #[test]
 fn devices_from_before() {
@@ -719,6 +736,6 @@ fn devices_from_before() {
     let spring = 1_806_192_000_000 + HOUR;
     sub.day = Some("2027-03-27".into());
     assert_eq!(sub.due(spring).unwrap().0, "2027-03-28");
-    sub.prefs.time_zone = Some("Nowhere/Else".into());
-    assert!(sub.due(spring + DAY).is_some());
+    sub.prefs = PushPrefs { time_zone: Some("Nowhere/Else".into()), morning_at: "00:00".into(), ..sub.prefs.clone() };
+    assert!(sub.due(spring + DAY).is_some(), "whatever zone that is");
 }

@@ -150,8 +150,12 @@ impl PushSubscription {
     }
 
     pub(super) fn change(&mut self, prefs: PrefsPatch, now: i64) {
-        let before = self.morning();
+        let (before, zone) = (self.morning(), self.prefs.time_zone.clone());
         prefs.apply(&mut self.prefs);
+        if zone.is_none() && self.prefs.time_zone.is_some() && self.created_at == now {
+            // Until now the zone of this host stood in for that of the new device.
+            return self.begin(now);
+        }
         let Some(at) = self.morning().filter(|at| before != Some(*at)) else { return };
         let local = self.local(now);
         // A later time today counts today; what was held back before still comes in any case.
