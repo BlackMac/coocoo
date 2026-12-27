@@ -51,6 +51,8 @@
     </span>
     {#if a.wait && st === 'working'}
       <span class="preview waits"><WaitText wait={a.wait} host={a.hostId} /></span>
+    {:else if st === 'paused'}
+      <span class="preview ellipsis">{fleet.stateLabel(a)} · limit of {a.paused!.provider}</span>
     {:else}
       <span class="preview ellipsis" class:err={st === 'error'}>{byCoordinator ? (line2 ? `started by Coordinator · ${line2}` : 'started by Coordinator') : line2 || ' '}</span>
     {/if}

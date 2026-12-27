@@ -3,7 +3,7 @@
 // arrive even when the tab is closed (iOS: only from the Home Screen app). Where Coocoo cannot
 // be reached, it says so instead of leaving a blank page; it caches nothing.
 //
-// Payload (from the daemon's push sender): { title, body, hash, tag, always? }.
+// Payload (from the daemon's push sender): { title, body, hash, tag, always?, silent? }.
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
@@ -25,6 +25,7 @@ self.addEventListener('push', (event) => {
       return self.registration.showNotification(payload.title || 'Coocoo', {
         body: payload.body || '',
         tag: payload.tag,
+        silent: payload.silent === true,
         icon: '/icons/icon-192.png',
         badge: '/icons/icon-192.png',
         data: { hash: payload.hash || '#/' },

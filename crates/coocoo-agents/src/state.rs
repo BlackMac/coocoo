@@ -340,6 +340,12 @@ pub(crate) struct State {
     pub silent: bool,
     /// Its turn goes on with what a restart of the daemon cut off.
     pub resuming: bool,
+    /// The end of the provider's limit its latest request failed at ([`crate::quota`]).
+    pub limit: Option<i64>,
+    /// When its run began, by the clock of the limits.
+    pub run_since: i64,
+    /// The user has it go on now, whatever is known of a limit; until it is done.
+    pub push_on: bool,
     /// Copies of other agents' requests this one passed on to the user: shown in its chat
     /// (`AgentDetail.requests`, counted in `pendingRequests`) but not its own dialogs, so they
     /// neither block its turns nor go with its process ([`crate::relay`]).
@@ -402,6 +408,9 @@ impl State {
             answered: None,
             silent: false,
             resuming: false,
+            limit: None,
+            run_since: 0,
+            push_on: false,
         };
         state.sync();
         state
@@ -410,10 +419,10 @@ impl State {
     /// Restore from `meta.json`: anything that had a process comes back hibernated, except an
     /// agent whose turn or dialog a daemon crash cut off ([`cut_off`]): it comes back as
     /// crashed, so it does not look finished. One that only waited for the user goes on waiting:
-    /// its dialogs are kept.
+    /// its dialogs are kept. So does one that a limit paused.
     pub fn from_meta(meta: Meta) -> Self {
         let waited = meta.summary.status == AgentStatus::Waiting && !meta.dialogs.is_empty();
-        let cut = cut_off(meta.summary.status) && !waited;
+        let cut = cut_off(meta.summary.status) && !waited && meta.summary.paused.is_none();
         let life = match meta.summary.status {
             AgentStatus::Stopped => Life::Stopped,
             AgentStatus::Error => Life::Crashed,
@@ -495,7 +504,7 @@ impl State {
 
     /// Between turns: no prompt on its way, no dialog open, no subagent running.
     pub fn quiet(&self) -> bool {
-        !self.busy() && self.requests.is_empty() && self.subagents.is_empty() && self.life != Life::Starting
+        !self.busy() && !self.summary.paused.as_ref().is_some_and(|p| p.turn) && self.requests.is_empty() && self.subagents.is_empty() && self.life != Life::Starting
     }
 
     /// Where a message sent to the agent may have ended up: its session, and the one before.
@@ -569,7 +578,7 @@ impl State {
         // What omp has queued, and what waits here: for a turn to begin, or for the next process.
         let (mut queued_steering, mut queued_follow_up) = (self.queued_steering.clone(), self.queued_follow_up.clone());
         if self.life != Life::Starting {
-            let (steering, follow_up) = self.outbox.waiting(self.is_live());
+            let (steering, follow_up) = self.outbox.waiting(self.is_live() && self.summary.paused.is_none());
             queued_steering.extend(steering);
             queued_follow_up.extend(follow_up);
         }
@@ -609,12 +618,12 @@ impl State {
         match self.life {
             Life::Stopped => AgentStatus::Stopped,
             Life::Hibernated if !self.kept.is_empty() => AgentStatus::Waiting,
-            Life::Hibernated if self.continues => AgentStatus::Starting,
+            Life::Hibernated if self.continues || self.summary.paused.is_some() => AgentStatus::Starting,
             Life::Hibernated => AgentStatus::Hibernated,
             Life::Crashed => AgentStatus::Error,
             Life::Starting => AgentStatus::Starting,
             Life::Live if !self.requests.is_empty() => AgentStatus::Waiting,
-            Life::Live if self.busy() || self.continues => AgentStatus::Running,
+            Life::Live if self.busy() || self.continues || self.summary.paused.is_some() => AgentStatus::Running,
             Life::Live if self.summary.error.is_some() => AgentStatus::Error,
             Life::Live if !self.kept.is_empty() => AgentStatus::Waiting,
             Life::Live => AgentStatus::Idle,
@@ -671,7 +680,7 @@ impl State {
     pub fn on_agent_start(&mut self) -> bool {
         self.streaming = true;
         self.continues = false;
-        self.summary.error = None;
+        (self.summary.error, self.summary.paused, self.limit) = (None, None, None);
         let started = self.turn.is_none();
         self.silent |= started;
         self.turn.get_or_insert_with(Turn::new);
@@ -688,7 +697,7 @@ impl State {
         if settled {
             self.streaming = false;
         }
-        if status == PromptStatus::Error {
+        if status == PromptStatus::Error && self.summary.paused.is_none() {
             self.summary.error = Some(error.unwrap_or_else(|| "the turn failed".to_owned()));
         }
         let finished = !self.busy();
@@ -713,7 +722,9 @@ impl State {
     }
 
     fn finish_turn(&mut self) {
-        self.summary.unread = true;
+        // A paused turn is not over: nothing to read yet.
+        self.summary.unread |= self.summary.paused.is_none();
+        self.push_on = false;
         self.waits.clear();
         self.touch();
     }
@@ -761,6 +772,10 @@ impl State {
         self.outstanding = 0;
         self.streaming = false;
         self.continues &= life == Life::Hibernated;
+        if life != Life::Hibernated {
+            self.summary.paused = None;
+        }
+        self.limit = None;
         self.subagents.clear();
         self.waits.clear();
         self.turn = None;
@@ -865,6 +880,7 @@ pub(crate) mod tests {
             session_cut: None,
             awaiting: Vec::new(),
             wait: None,
+            paused: None,
             id: "a1".into(),
             host_id: "h".into(),
             project_id: None,

@@ -132,7 +132,9 @@ pub(crate) enum Effect {
     /// omp retries a failed model request (`attempt` counts from 1).
     RetryStart { attempt: i64 },
     /// The retries ended: the request went through (`ok`) or they were exhausted.
-    RetryEnd { ok: bool },
+    RetryEnd { ok: bool, error: Option<String> },
+    /// The model answered a request.
+    Responded,
     /// An automatic compaction ended (`ok` = it neither failed nor was aborted).
     Compaction { ok: bool },
     /// omp switched to its fallback model; the `Refresh` that follows picks the model up.
@@ -291,7 +293,11 @@ impl Mapper {
                 match result.status {
                     PromptStatus::Error if !self.error_shown => {
                         let text = error.clone().unwrap_or_else(|| "The turn failed".to_owned());
-                        notice(sink, ItemKind::Error, text);
+                        if pauses(&text) {
+                            notice(sink, ItemKind::Notice, crate::provider_error::read(&text, now_ms()).message);
+                        } else {
+                            notice(sink, ItemKind::Error, text);
+                        }
                         self.error_shown = true;
                     }
                     PromptStatus::Aborted => notice(sink, ItemKind::Notice, "Aborted".to_owned()),
@@ -643,15 +649,14 @@ impl Mapper {
                 if end.success {
                     item.text = Some(format!("Recovered after {} attempt(s)", end.attempt));
                 } else {
-                    item.kind = ItemKind::Error;
-                    item.text = Some(format!(
-                        "Retries exhausted: {}",
-                        end.final_error.as_deref().unwrap_or("request failed")
-                    ));
+                    let error = end.final_error.as_deref().unwrap_or("request failed");
+                    let limit = pauses(error);
+                    item.kind = if limit { ItemKind::Notice } else { ItemKind::Error };
+                    item.text = Some(if limit { crate::provider_error::read(error, now_ms()).message } else { format!("Retries exhausted: {error}") });
                     self.error_shown = true;
                 }
                 sink.effect(Effect::Upsert(item));
-                sink.effect(Effect::RetryEnd { ok: end.success });
+                sink.effect(Effect::RetryEnd { ok: end.success, error: end.final_error });
             }
             RpcAgentEvent::RetryFallbackApplied(e) => {
                 notice(sink, ItemKind::Notice, format!("Switched model {} → {}", e.from, e.to));
@@ -817,8 +822,13 @@ impl Mapper {
                 sink.effect(Effect::Answer(ended.then(|| (status, assistant.error_message.clone()))));
                 if assistant.stop_reason == Some(StopReason::Error) {
                     let text = assistant.error_message.unwrap_or_else(|| "The model request failed".to_owned());
-                    notice(sink, ItemKind::Error, text);
-                    self.error_shown = true;
+                    // omp says right after it whether it retries or gives up.
+                    if !pauses(&text) {
+                        notice(sink, ItemKind::Error, text);
+                        self.error_shown = true;
+                    }
+                } else if status == PromptStatus::Completed {
+                    sink.effect(Effect::Responded);
                 }
             }
             AgentMessage::Custom(custom) => {
@@ -835,6 +845,11 @@ impl Mapper {
             _ => {}
         }
     }
+}
+
+/// A limit whose end is known: the agent pauses ([`crate::quota`]), nothing failed.
+fn pauses(error: &str) -> bool {
+    crate::provider_error::read(error, now_ms()).until.is_some()
 }
 
 fn new_subagent(id: String, agent: String, started_at: i64) -> Subagent {
@@ -1135,7 +1150,7 @@ mod tests {
         assert!(rec.effects.contains(&Effect::SubagentStarted("Sub1".into())));
         assert!(rec.effects.contains(&Effect::ToolStarted));
         assert!(rec.effects.contains(&Effect::RetryStart { attempt: 1 }));
-        assert!(rec.effects.contains(&Effect::RetryEnd { ok: false }));
+        assert!(rec.effects.contains(&Effect::RetryEnd { ok: false, error: Some("overloaded".into()) }));
         assert!(rec.effects.contains(&Effect::PromptResult {
             request: Some("req_1".into()),
             status: PromptStatus::Error,

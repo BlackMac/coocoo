@@ -5,7 +5,8 @@
 //! linked to, unless the device is registered there, too ([`pushed_by`]).
 //!
 //! At once go only events somebody's work waits for; finished turns are held back for the
-//! device's morning message ([`morning`]), unless it has none.
+//! device's morning message ([`morning`]), unless it has none. A provider's limit that pauses agents
+//! is one message for all of them, which a silent one replaces when they go on.
 //!
 //! Storage: `<data_dir>/push/subscriptions.json` (atomic writes), VAPID keypair generated
 //! once into `<data_dir>/push/vapid.key` (0600). The public key (uncompressed point,
@@ -24,7 +25,7 @@ use base64::Engine as _;
 use coocoo_proto::bus::BusEvent;
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::util::{now_ms, read_json, truncate, write_json_atomic};
-use coocoo_proto::{ApiError, ApiResult, Paths};
+use coocoo_proto::{ApiError, ApiResult, Paths, QuotaEvent};
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
@@ -185,6 +186,9 @@ struct Payload {
     /// Shown also while a window of Coocoo is visible: nothing else there says it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     always: bool,
+    /// Takes the place of the one with the same tag without a sound.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    silent: bool,
 }
 
 pub(crate) struct Push {
@@ -260,7 +264,7 @@ impl Push {
 
     /// One bus event, of this daemon or relayed from a linked one.
     fn on_event(self: &Arc<Self>, app: &Arc<App>, event: &BusEvent) {
-        if !matches!(event.name.as_str(), "agent.request" | "agent.updated" | "agent.removed" | "needs.updated") {
+        if !matches!(event.name.as_str(), "agent.request" | "agent.updated" | "agent.removed" | "needs.updated" | "quota.updated") {
             return;
         }
         let data = match serde_json::from_str::<Value>(&event.json) {
@@ -312,6 +316,15 @@ impl Push {
                 let text = |key: &str| data["need"][key].as_str().unwrap_or_default();
                 self.notify(&from, "urgent", text("id"), "#/".to_owned(), text("projectName"));
             }
+            "quota.updated" => {
+                let Ok(event) = serde_json::from_value::<QuotaEvent>(data.clone()) else { return };
+                let kind = if event.over { "resumed" } else { "paused" };
+                let tag = format!("quota:{}", event.provider);
+                self.notify_all(&from, kind, |sub| {
+                    let (title, body) = quota_text(&event, sub.prefs.agent_names, |at| sub.local(at));
+                    Payload { title, body: truncate(&body, MAX_BODY), hash: "#/".to_owned(), tag: tag.clone(), always: false, silent: event.over }
+                });
+            }
             "agent.removed" => {
                 self.ended.lock().remove(&agent_hash(host_id, data["id"].as_str().unwrap_or_default()));
             }
@@ -345,6 +358,21 @@ impl Push {
     /// Fan one notification about `id` (an agent, an entry of “Needs you”) out to every
     /// subscribed, non-present device that wants it now. It opens `hash`.
     fn notify(self: &Arc<Self>, from: &Source, kind: &'static str, id: &str, hash: String, title: &str) {
+        self.notify_all(from, kind, |sub| {
+            let (title_text, body) = notification_text(kind, sub.prefs.agent_names.then(|| title.trim()).unwrap_or(""));
+            Payload {
+                title: title_text.to_owned(),
+                body: truncate(&body, MAX_BODY),
+                hash: hash.clone(),
+                tag: format!("{kind}:{id}"),
+                always: false,
+                silent: false,
+            }
+        });
+    }
+
+    /// The same with the `payload` made for each device.
+    fn notify_all(self: &Arc<Self>, from: &Source, kind: &'static str, payload: impl Fn(&PushSubscription) -> Payload) {
         let subs = {
             let mut subs = self.subscriptions.lock();
             let mut held = false;
@@ -362,14 +390,7 @@ impl Push {
             if !sub.wants(kind) || self.is_present(&sub.client_id) {
                 continue;
             }
-            let (title_text, body) = notification_text(kind, sub.prefs.agent_names.then(|| title.trim()).unwrap_or(""));
-            let payload = Payload {
-                title: title_text.to_owned(),
-                body: truncate(&body, MAX_BODY),
-                hash: hash.clone(),
-                tag: format!("{kind}:{id}"),
-                always: false,
-            };
+            let payload = payload(&sub);
             let (me, link) = (self.clone(), from.link.cloned());
             tokio::spawn(async move {
                 if let (Some(link), Some(key)) = (link, &sub.device_key)
@@ -404,6 +425,7 @@ impl Push {
             hash: "#/settings".to_owned(),
             tag: "test".to_owned(),
             always: true,
+            silent: false,
         };
         self.send(&sub, &payload).await.map_err(ApiError::unavailable)?;
         Ok(json!({}))
@@ -630,6 +652,26 @@ fn notification_text(kind: &str, agent: &str) -> (&'static str, String) {
     }
 }
 
+/// The one message about a provider's limit; `names`: agents may be named. `local`: the device's time.
+fn quota_text(event: &QuotaEvent, names: bool, local: impl Fn(i64) -> jiff::Zoned) -> (String, String) {
+    let n = event.agents.len();
+    let who = match event.agents.as_slice() {
+        [] => String::new(),
+        [one] if names => format!("“{}”", truncate(one.trim(), 40)),
+        [a, b] if names => format!("“{}” and “{}”", truncate(a.trim(), 40), truncate(b.trim(), 40)),
+        [a, ..] if names => format!("“{}” and {} other agents", truncate(a.trim(), 40), n - 1),
+        _ => format!("{n} agent{}", if n == 1 { "" } else { "s" }),
+    };
+    if event.over {
+        let goes = if n == 1 { "goes" } else { "go" };
+        return (format!("{}: work goes on", event.provider), if who.is_empty() { who } else { format!("{who} {goes} on") });
+    }
+    let (until, now) = (local(event.until), local(now_ms()));
+    let until = until.strftime(if until.date() == now.date() || event.until - now_ms() < 12 * 3_600_000 { "%H:%M" } else { "%b %-d, %H:%M" });
+    let waits = if who.is_empty() { String::new() } else { format!("{who} paused. ") };
+    (format!("{}: limit reached until {until}", event.provider), format!("{waits}Coocoo has the work go on by itself then."))
+}
+
 /// The VAPID keypair, as (private base64url, public base64url); generated on first call.
 fn load_or_create_keys(path: &Path) -> (String, String) {
     if let Ok(Some(text)) = read_json::<Value>(path)
@@ -663,6 +705,13 @@ mod tests {
         assert_eq!(notification_text("finished", "Fix login"), ("Ready for review", "Fix login".to_owned()));
         assert_eq!(notification_text("urgent", "Greenhouse").1, "Greenhouse");
         assert_eq!(notification_text("failed", ""), ("Agent failed", String::new()));
+        let event = |over, agents: &[&str]| QuotaEvent { provider: "p".into(), until: 1_798_331_400_000, agents: agents.iter().map(|a| (*a).to_owned()).collect(), over };
+        let berlin = |at| jiff::Timestamp::from_millisecond(at).unwrap().in_tz("Europe/Berlin").unwrap();
+        let (title, body) = quota_text(&event(false, &["Fix login", "B", "C"]), true, berlin);
+        assert!(title.starts_with("p: limit reached until ") && title.ends_with("01:30"), "{title}");
+        assert_eq!(body, "“Fix login” and 2 other agents paused. Coocoo has the work go on by itself then.");
+        assert_eq!(quota_text(&event(false, &["Fix login"]), false, berlin).1, "1 agent paused. Coocoo has the work go on by itself then.");
+        assert_eq!(quota_text(&event(true, &["Fix login"]), true, berlin), ("p: work goes on".to_owned(), "“Fix login” goes on".to_owned()));
         // Privacy mode: the name never reaches the payload.
         assert_eq!(notification_text("needs_you", "").1, "");
     }

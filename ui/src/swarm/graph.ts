@@ -1064,6 +1064,7 @@ const bendOf = (link: Link, bold: boolean) => link.side * (bold ? 0.2 : 0.07);
 /** The state of an agent is how its shape is filled. */
 const LOOKS: Partial<Record<AgentNode['state'], { fill: number; alpha?: number; dash?: number }>> = {
   idle: { fill: 1 },
+  paused: { fill: 0.4 },
   hibernated: { fill: 0.4 },
   archived: { fill: 0.08, alpha: 0.8 },
   deleted: { fill: 0, alpha: 0.7, dash: 1.8 },

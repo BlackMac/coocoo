@@ -30,7 +30,7 @@
     extent = extentOf(scroller);
   }
 
-  const working = $derived(agent.status === 'running' || agent.status === 'starting');
+  const working = $derived(!agent.paused && (agent.status === 'running' || agent.status === 'starting'));
 
   const agentKey = $derived(key(agent.hostId, agent.id));
   const outbox = $derived(fleet.outbox[agentKey] ?? []);

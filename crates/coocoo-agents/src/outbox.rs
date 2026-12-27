@@ -247,6 +247,16 @@ impl Outbox {
         }
     }
 
+    /// Messages no process has.
+    pub fn unsent(&self) -> bool {
+        self.0.iter().any(|e| e.flight.is_none() && !e.parked)
+    }
+
+    /// Messages no process has give their slots back; how many.
+    pub fn unreserve(&mut self) -> usize {
+        self.0.iter_mut().filter(|e| e.flight.is_none()).map(|e| usize::from(std::mem::take(&mut e.reserved))).sum()
+    }
+
     /// The process is gone: nothing is with omp any more.
     pub fn landed(&mut self) {
         for entry in &mut self.0 {
@@ -461,7 +471,7 @@ pub(crate) fn try_save(agent: &Agent) -> std::io::Result<()> {
     }
 }
 
-async fn save_off(agent: &Arc<Agent>) {
+pub(crate) async fn save_off(agent: &Arc<Agent>) {
     let agent = agent.clone();
     let _ = tokio::task::spawn_blocking(move || save(&agent)).await;
 }
@@ -481,6 +491,9 @@ impl Agents {
             st.outbox.push(prompt, first)
         };
         self.changed(agent);
+        if self.hold_back(agent).await {
+            return Ok(());
+        }
         let sent = match self.ensure_live(agent).await {
             Ok(client) => self.send_waiting(agent, &client, Some(&id)).await,
             Err(err) => Err(err),
@@ -511,6 +524,10 @@ impl Agents {
     async fn send_waiting(self: &Arc<Self>, agent: &Arc<Agent>, client: &Arc<Client>, own: Option<&str>) -> ApiResult<()> {
         let mut result = Ok(());
         loop {
+            // Here the model is known, also of a new agent.
+            if self.hold_back(agent).await {
+                return result;
+            }
             let entry = {
                 let mut st = agent.state.lock();
                 if !st.proc.as_ref().is_some_and(|proc| Arc::ptr_eq(&proc.client, client)) {
@@ -667,7 +684,8 @@ impl Agents {
     pub(crate) async fn hold_outbox(&self, agent: &Arc<Agent>) {
         {
             let mut st = agent.state.lock();
-            if st.outbox.is_empty() {
+            // What waits for the end of a limit goes out then.
+            if st.outbox.is_empty() || st.summary.paused.is_some() {
                 return;
             }
             st.outbox.stop();
@@ -683,7 +701,10 @@ impl Agents {
     }
 
     /// The caller holds `agent.sending`.
-    async fn start_and_send(self: &Arc<Self>, agent: &Arc<Agent>) {
+    pub(crate) async fn start_and_send(self: &Arc<Self>, agent: &Arc<Agent>) {
+        if self.hold_back(agent).await {
+            return;
+        }
         let err = match self.ensure_live(agent).await {
             Ok(client) => {
                 let _ = self.send_waiting(agent, &client, None).await;
@@ -712,6 +733,7 @@ impl Agents {
     /// is settled. Messages omp dropped are sent again or given up. Called on the agent's event
     /// thread before the state counts the prompt as done; one sent again has a slot reserved, so
     /// the agent does not count as finished in between. Returns whether that is `request`'s own.
+    /// What a paused agent has not read waits here for the end of the limit.
     pub(crate) fn prompt_over(&self, agent: &Arc<Agent>, request: Option<&str>, status: Option<PromptStatus>, settled: bool, error: Option<&str>) -> bool {
         let (own, unread, files) = {
             let mut st = agent.state.lock();
@@ -747,6 +769,15 @@ impl Agents {
                     st.has_read(entry.watch, entry.goes_on, entry.topic, 0);
                 }
                 continue;
+            }
+            {
+                let mut st = agent.state.lock();
+                if st.summary.paused.is_some() && !entry.stopped {
+                    if let Some(entry) = st.outbox.get(&id) {
+                        (entry.flight, entry.reserved, entry.tries) = (None, false, entry.tries - 1);
+                    }
+                    continue;
+                }
             }
             match entry.fate(status, error.map(str::to_owned)) {
                 Fate::Again => {

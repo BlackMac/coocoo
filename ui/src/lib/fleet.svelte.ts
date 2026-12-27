@@ -2,7 +2,7 @@
 // can see, kept current from events. Entities from peers are keyed `${hostId}:${id}`.
 
 import { Client, type ConnState } from './client';
-import { notify, notifyFinished } from './notify';
+import { notify, notifyFinished, notifySilently } from './notify';
 import type {
   AgentDetail,
   AgentSummary,
@@ -35,7 +35,7 @@ import type {
 } from './protocol';
 import { href } from './router.svelte';
 import { now, seconds } from './clock.svelte';
-import { agentState, delegation, namedRole, type Delegation } from './status';
+import { agentState, delegation, limitEnd, namedRole, STATE_LABEL, type Delegation } from './status';
 import { dayStart, isUrgent, type NeedsItem } from './needs';
 import { waitLine } from './wait';
 import { parseError } from './providerError';
@@ -473,6 +473,12 @@ export class Fleet {
   waitLine(a: AgentSummary): string | undefined {
     if (!a.wait || agentState(a) !== 'working') return undefined;
     return waitLine(a.wait, (t) => this.awaitedName(a.hostId, t), seconds.value);
+  }
+
+  /** The state of an agent in words: "Paused until 01:30". */
+  stateLabel(a: AgentSummary): string {
+    const state = agentState(a);
+    return state === 'paused' ? `Paused until ${limitEnd(a.paused!.until, now.value)}` : STATE_LABEL[state];
   }
 
   /** The Coocoo agents an agent started (`parentId`) and those it handed work to (`awaiting`). */
@@ -1081,6 +1087,11 @@ export class Fleet {
       if (a.status === 'error' && prev?.status !== 'error') this.#failOpen(k, a.error);
       else if (a.status === 'idle' || a.status === 'hibernated') this.#sweepSoon(k);
       this.#scheduleDetail(h, a.id);
+    });
+    c.on('quota.updated', ({ provider, until, agents, over }) => {
+      const who = `${agents.length} agent${agents.length === 1 ? '' : 's'}`;
+      if (over) notifySilently(`${provider}: work goes on`, who, '#/', `quota:${provider}`);
+      else notify(`${provider}: limit reached until ${limitEnd(until)}`, `${who} paused. Coocoo has the work go on by itself then.`, '#/', `quota:${provider}`);
     });
     c.on('agent.removed', ({ id }, host) => {
       const k = key(host, id);

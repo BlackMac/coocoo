@@ -19,9 +19,12 @@ pub(crate) const USAGE_TTL: Duration = Duration::from_secs(60);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize)]
-struct OmpUsage {
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OmpUsage {
     #[serde(default)]
     reports: Vec<OmpReport>,
+    #[serde(default)]
+    accounts_without_usage: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -85,8 +88,51 @@ pub(crate) fn valid_provider(provider: &str) -> bool {
         && provider.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// A login of the host at a provider, for [`crate::quota`].
+#[derive(Debug, PartialEq)]
+pub(crate) struct Login {
+    /// The same for the same account, and nothing else about it.
+    pub key: String,
+    /// The quotas that are used up: a pool only some models draw from, `None` for all models.
+    pub used_up: Vec<Option<String>>,
+}
+
+/// The logins of `usage`. What is bought on top (no window, or none that ends) blocks nobody.
+pub(crate) fn logins(provider: &str, usage: &OmpUsage) -> Vec<Login> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let key = |of: &dyn Fn(&str) -> Option<String>| {
+        let ids: Vec<String> = match ["accountId", "orgId", "email"].iter().filter_map(|k| of(k)).collect::<Vec<_>>() {
+            ids if ids.is_empty() => of("credentialId").into_iter().collect(),
+            ids => ids,
+        };
+        let mut hasher = DefaultHasher::new();
+        (provider, ids).hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    };
+    let text = |v: Option<&Value>| v.filter(|v| !v.is_null()).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).filter(|s| !s.is_empty());
+    let with = usage.reports.iter().map(|report| {
+        let used_up = report.limits.iter().filter(|l| {
+            let gates = l.window.as_ref().is_some_and(|w| w.duration_ms.is_some());
+            gates && (l.status.as_deref() == Some("exhausted") || used_fraction(&l.amount).is_some_and(|used| used >= 1.0))
+        });
+        Login { key: key(&|k| text(report.metadata.get(k))), used_up: used_up.map(|l| pool(provider, l)).collect() }
+    });
+    let without = usage.accounts_without_usage.iter().map(|account| Login { key: key(&|k| text(account.get(k))), used_up: Vec::new() });
+    with.chain(without).collect()
+}
+
+/// Whether `model` (the id within the provider) draws from `pool`.
+pub(crate) fn draws_from(provider: &str, model: &str, pool: &str) -> bool {
+    let model = model.to_lowercase();
+    model_pool(provider, &model) == Some(pool) || model.contains(pool)
+}
+
 /// Run `omp usage --json --provider <provider>` and normalize its report.
 pub(crate) async fn fetch(omp: &Path, cwd: &Path, provider: &str, now_ms: i64) -> ApiResult<ProviderUsage> {
+    Ok(normalize(provider, read(omp, cwd, provider).await?, now_ms))
+}
+
+pub(crate) async fn read(omp: &Path, cwd: &Path, provider: &str) -> ApiResult<OmpUsage> {
     tokio::fs::create_dir_all(cwd).await?;
     let mut command = tokio::process::Command::new(omp);
     command
@@ -105,19 +151,14 @@ pub(crate) async fn fetch(omp: &Path, cwd: &Path, provider: &str, now_ms: i64) -
         let reason = stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no output");
         return Err(ApiError::unavailable(format!("omp usage failed: {reason}")));
     }
-    let report: OmpUsage = serde_json::from_slice(&output.stdout)
-        .map_err(|e| ApiError::internal(format!("unexpected omp usage output: {e}")))?;
-    Ok(normalize(provider, report, now_ms))
+    serde_json::from_slice(&output.stdout).map_err(|e| ApiError::internal(format!("unexpected omp usage output: {e}")))
 }
 
 /// Mark the windows that gate `model` (the model id within the provider): provider-wide pools
 /// always, a separate pool when the model draws from it.
 pub(crate) fn mark_gating(usage: &mut ProviderUsage, model: Option<&str>) {
-    let model = model.map(str::to_lowercase);
-    let own = model.as_deref().and_then(|m| model_pool(&usage.provider, m));
     for w in &mut usage.windows {
-        w.gating = w.pools.is_empty()
-            || model.as_deref().is_some_and(|m| w.pools.iter().any(|p| Some(p.as_str()) == own || m.contains(p.as_str())));
+        w.gating = w.pools.is_empty() || model.is_some_and(|m| w.pools.iter().any(|p| draws_from(&usage.provider, m, p)));
     }
 }
 
@@ -421,6 +462,20 @@ mod tests {
         let b = &u.accounts[1];
         assert_eq!((b.label.as_str(), b.org.as_deref()), ("acct-b", None));
         assert!((b.limits[0].used_fraction.unwrap() - 0.95).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_login_is_known_by_its_account_and_blocked_by_what_is_used_up() {
+        let found = logins("anthropic", &anthropic());
+        assert_eq!(found[0].used_up, [None], "the week for all models; what is bought on top does not count");
+        assert!(found[1].used_up.is_empty() && found[0].key != found[1].key && !found[0].key.contains("example"));
+        let tier = usage(serde_json::json!({ "reports": [
+            { "limits": [limit("anthropic:7d:fable", "x", serde_json::json!({ "tier": "fable" }), Some((D7, 9)), 1.0)], "metadata": { "email": "a@example.com" } }
+        ], "accountsWithoutUsage": [{ "email": "b@example.com" }] }));
+        let found = logins("anthropic", &tier);
+        assert_eq!(found[0].used_up, [Some("fable".to_owned())]);
+        assert!(found.len() == 2 && found[1].used_up.is_empty());
+        assert!(draws_from("anthropic", "claude-fable-5", "fable") && !draws_from("anthropic", "claude-opus-5-6", "fable"));
     }
 
     #[test]

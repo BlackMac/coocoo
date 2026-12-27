@@ -437,6 +437,14 @@ impl Turn {
         let output = call(&self.app, self.host.as_deref(), "agents.output", json!({ "id": self.id })).await?;
         let status: AgentStatus = decode(output["status"].clone())?;
         match status {
+            // It goes on by itself, but not while a client keeps its request open.
+            AgentStatus::Running | AgentStatus::Starting if output["paused"].is_object() => {
+                self.catch_up().await?;
+                let until = output["paused"]["until"].as_i64().and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()).map(|t| t.to_string()).unwrap_or_default();
+                self.note(&format!("The agent is paused until {until} at a limit of its model provider and goes on by itself then."));
+                self.ended = true;
+                return Ok(());
+            }
             AgentStatus::Running | AgentStatus::Starting => return Ok(()),
             AgentStatus::Idle | AgentStatus::Hibernated | AgentStatus::Stopped | AgentStatus::Waiting | AgentStatus::Error => {}
         }

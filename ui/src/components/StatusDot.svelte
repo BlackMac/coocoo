@@ -10,7 +10,8 @@
 
   const d = $derived(agent && state !== 'working' ? fleet.delegation(agent) : undefined);
   const extra = $derived(d?.label ?? (agent && fleet.waitLine(agent)));
-  const label = $derived(extra ? `${STATE_LABEL[state]} · ${extra}` : STATE_LABEL[state]);
+  const name = $derived(agent && state === 'paused' ? fleet.stateLabel(agent) : STATE_LABEL[state]);
+  const label = $derived(extra ? `${name} · ${extra}` : name);
 </script>
 
 <span class="dot" data-state={state} data-delegated={d?.state} style:--s="{size}px" title={label} role="img" aria-label={label}></span>
@@ -46,6 +47,11 @@
     border: 1.5px solid var(--c);
     opacity: 0;
     animation: pulse 1.8s var(--ease) infinite;
+  }
+  /* It goes on by itself: the blue of work, without the pulse. */
+  [data-state='paused'] {
+    background: transparent;
+    box-shadow: inset 0 0 0 2px var(--blue);
   }
   [data-state='hibernated'],
   [data-state='archived'] {

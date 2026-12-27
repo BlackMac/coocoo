@@ -27,6 +27,7 @@
     needs: 'WAITING',
     error: 'ERROR',
     working: 'WORKING',
+    paused: 'PAUSED',
     review: 'DONE',
     idle: 'IDLE',
     hibernated: 'ASLEEP',
@@ -589,7 +590,8 @@
   [data-state='error'] {
     --c: var(--r);
   }
-  [data-state='working'] {
+  [data-state='working'],
+  [data-state='paused'] {
     --c: var(--b);
   }
   [data-state='review'] {

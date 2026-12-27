@@ -34,6 +34,8 @@ mod needs;
 mod outbox;
 mod own_name;
 mod process;
+mod provider_error;
+mod quota;
 mod relay;
 mod relocate;
 mod report;
@@ -145,6 +147,8 @@ pub struct Agents {
     forum: parking_lot::Mutex<forum::Forum>,
     /// What agents need from the user ([`needs`]).
     needs: parking_lot::Mutex<needs::Needs>,
+    /// Limits of the model providers and who waits for their end ([`quota`]).
+    quota: Arc<quota::Quota>,
     /// Wakes the scheduler when the schedules, the coordinators or the Forum change.
     schedule_wake: Arc<tokio::sync::Notify>,
     /// Every project's coordinator (`coordinators.*`), persisted in `coordinators_file`.
@@ -235,6 +239,7 @@ impl Agents {
             schedules_file,
             forum: parking_lot::Mutex::new(forum::Forum::load(&paths.data_dir)),
             needs: parking_lot::Mutex::new(needs::Needs::load(&paths.data_dir)),
+            quota: Arc::new(quota::Quota::load(&paths.data_dir)),
             schedule_wake: Arc::new(tokio::sync::Notify::new()),
             coordinators: parking_lot::Mutex::new(coordinators),
             coordinators_file,
@@ -277,6 +282,7 @@ impl Agents {
             self.start_board_poller();
             self.name_coordinators();
             self.start_scheduler();
+            self.start_quota();
             self.start_fleet();
             self.start_improver();
         }
@@ -542,7 +548,8 @@ impl Agents {
         }
         for agent in agents {
             let minutes = after.as_secs().div_ceil(60);
-            let note = format!("Hibernated after {minutes} min idle; the session resumes on the next message");
+            let when = if agent.state.lock().summary.paused.is_some() { "when the limit is over" } else { "on the next message" };
+            let note = format!("Hibernated after {minutes} min idle; the session resumes {when}");
             if let Err(err) = self.hibernate(&agent, note).await {
                 tracing::warn!(agent = %agent.id, %err, "hibernation failed");
             }

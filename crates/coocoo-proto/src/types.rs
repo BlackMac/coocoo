@@ -668,6 +668,36 @@ pub struct AgentSummary {
     /// `lastOutputAt` and `activity`); its status stays `running`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<ToolWait>,
+    /// A model provider's limit holds it back; its status stays `running` (without a process
+    /// `starting`), as its turn is not over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<AgentPause>,
+}
+
+/// Why and how long an agent is held back ([`AgentSummary::paused`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPause {
+    /// The model provider whose limit it is.
+    pub provider: String,
+    /// When the limit ends (Unix ms); the agent then goes on by itself.
+    pub until: i64,
+    pub since: i64,
+    /// The limit interrupted a turn of it; else only messages wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn: bool,
+}
+
+/// Payload of `quota.updated`: a provider's limit pauses agents of this host, or no longer does.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaEvent {
+    pub provider: String,
+    pub until: i64,
+    /// Titles of the agents concerned.
+    pub agents: Vec<String>,
+    /// The limit is over and they go on.
+    pub over: bool,
 }
 
 /// Where an agent's current omp session begins in its chat ([`AgentSummary::session_cut`]).

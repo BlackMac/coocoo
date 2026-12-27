@@ -12,7 +12,7 @@
   import { fleet, key } from '../lib/fleet.svelte';
   import { cost, modelName } from '../lib/format';
   import { router } from '../lib/router.svelte';
-  import { agentState, namedRole, STATE_LABEL } from '../lib/status';
+  import { agentState, namedRole } from '../lib/status';
   import { ui, type PanelTab } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import { errorInTimeline, parseError } from '../lib/providerError';
@@ -26,6 +26,7 @@
   import Transcript from '../agent/Transcript.svelte';
   import Composer from '../agent/Composer.svelte';
   import NextCard from '../agent/NextCard.svelte';
+  import PauseBar from '../agent/PauseBar.svelte';
   import GitBar from '../agent/GitBar.svelte';
   import GitChip from '../components/GitChip.svelte';
   import ActionsButton from '../components/ActionsButton.svelte';
@@ -162,7 +163,7 @@
             {#if a.wait && st === 'working'}
               <span class="state waits" data-state={st} title={fleet.waitLine(a)}><WaitText wait={a.wait} {host} /></span>
             {:else}
-              <span class="state" data-state={st}>{STATE_LABEL[st]}</span>
+              <span class="state" data-state={st}>{fleet.stateLabel(a)}</span>
             {/if}
             {#if role && a.projectId}
               {@const two = a.fleet && fleet.fleetRoles.length > 1}
@@ -214,6 +215,7 @@
           <div class="reqs" bind:this={reqsBox} onfocusin={revealField}>{#each requests as r (r.id)}<RequestCard request={r} {host} />{/each}</div>
         {/if}
         {#if git}<GitBar agent={a} {git} />{/if}
+        <PauseBar agent={a} onmodel={() => (ui.modelPicker = key(host, id))} />
         <NextCard agent={a} />
         <Composer agent={a} {detail} />
       </div>
@@ -333,7 +335,8 @@
     min-width: 84px;
     max-width: 55cqw;
   }
-  .state[data-state='working'] {
+  .state[data-state='working'],
+  .state[data-state='paused'] {
     background: var(--blue-soft);
     color: var(--blue);
   }

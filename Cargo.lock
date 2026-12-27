@@ -948,6 +948,7 @@ dependencies = [
  "coocoo-core",
  "coocoo-proto",
  "futures-util",
+ "jiff",
  "libc",
  "serde",
  "serde_json",

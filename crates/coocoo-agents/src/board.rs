@@ -534,7 +534,7 @@ pub(crate) fn card_mut<'a>(board: &'a mut Board, card_id: &str) -> ApiResult<&'a
 fn stop_refining(card: &mut Card, error: Option<&str>) {
     card.refining = false;
     if let Some(error) = error {
-        let line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("unknown error");
+        let line = crate::provider_error::read(error, now_ms()).message;
         card.note = Some(truncate(&format!("Refinement aborted: {line}"), MAX_TITLE));
     }
     card.updated_at = now_ms();

@@ -241,6 +241,12 @@ export function notify(title: string, body: string, hash: string, tag: string): 
   show(title, body, hash, tag);
 }
 
+/** Takes the place of the notification with the same `tag`. */
+export function notifySilently(title: string, body: string, hash: string, tag: string): void {
+  if (document.visibilityState === 'visible' || !notificationsEnabled() || pushSubscription) return;
+  show(title, body, hash, tag, true);
+}
+
 /** `notify` for a finished turn, which waits for the morning message if there is one. */
 export function notifyFinished(title: string, body: string, hash: string, tag: string, host: string): void {
   if (!hold) return notify(title, body, hash, tag);
@@ -249,8 +255,8 @@ export function notifyFinished(title: string, body: string, hash: string, tag: s
   void poll();
 }
 
-function show(title: string, body: string, hash: string, tag: string): void {
-  const n = new Notification(title, { body, tag, silent: false });
+function show(title: string, body: string, hash: string, tag: string, silent = false): void {
+  const n = new Notification(title, { body, tag, silent });
   n.onclick = () => {
     window.focus();
     location.hash = hash;

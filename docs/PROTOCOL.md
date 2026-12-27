@@ -66,11 +66,11 @@ Params marked `?` are optional. Return types refer to `types.rs`.
 | `push.poll` | `{ clientId, device?, prefs?, deviceKey?, held?: host id[] }` | `{ hold: bool, message: { title, body, hash, tag, always } \| null }` — a running client asks about every minute. `hold`: finished turns wait for the morning message; `held`: hosts whose finished turns the client held back since it last asked. A client without a push subscription shows its notifications itself: it is registered by this call and gets its morning message here, once. The desktop app's shell asks as `desktop-app` |
 | `push.open` | `{ today: "YYYY-MM-DD", until }` | `{ kind: "urgent" \| "waiting" \| "due" \| "decision" \| "todo" \| "finished", agent, ts, same? }[]` — what is open for the user on this host on that day, which ends at `until` (Unix ms), for a linked host's morning message. `agent`: title; items with the same `same` are one thing |
 | `push.covered` | `{ deviceKey, day, hosts, needsYou, finished }` | `{}` — a linked host's morning message of that day, with everything of `hosts`, reached the device: this host sends it none, unless it is linked to further hosts or the device wants more from it |
-| `push.pushes` | `{ deviceKey, kind: "needs_you" \| "urgent" \| "failed" \| "finished" }` | `bool` — whether this host itself pushes that at once to the device: a linked host then does not |
+| `push.pushes` | `{ deviceKey, kind: "needs_you" \| "urgent" \| "failed" \| "finished" \| "paused" \| "resumed" }` | `bool` — whether this host itself pushes that at once to the device: a linked host then does not |
 | `push.devices` | – | `{ clientId, device, prefs, itself, createdAt, lastSeen }[]` — registered devices, `itself`: without a push subscription (`push.poll`) (endpoints and keys never leave the daemon) |
 | `push.ack` | `{ clientId, visible: bool }` | `{}` — presence: while a client of `clientId` is visible, this daemon pushes nothing to its subscriptions (the tab already shows it), except the morning message. Clients repeat `visible: true` every 30 s; after 90 s without it they count as gone |
 
-Push delivery: each daemon pushes the events of its own agents and of the hosts it is linked to, as a subscription takes only messages signed with the key of the daemon it was made with (`agent.request` → "Agent needs you"; `agent.updated` with `unread` and no open request → "Agent failed", or "Ready for review" for devices without a morning message; `needs.updated` with `alert` → "Urgent: needs you now" with the project's name, for devices with `needsYou`). An ended turn is pushed once until it is read. A device registered with several linked daemons gets every event once if they share its `deviceKey` (`push.pushes`), else, or when a host does not know `push.pushes`, once per daemon. A dialog passed on to another chat is pushed once, with the original, unless the asking host is not linked. What happens while a link is down is not pushed later; it is in the morning message. Payloads carry only the notification title, the agent title (per `agentNames`) and the deep link — never transcript text. A push service answering `404`/`410` prunes the subscription; devices unseen for 90 days are swept every 6 h. The client needs HTTPS and a service worker (`/sw.js`); iOS additionally requires the Home Screen install (the settings view explains this case).
+Push delivery: each daemon pushes the events of its own agents and of the hosts it is linked to, as a subscription takes only messages signed with the key of the daemon it was made with (`agent.request` → "Agent needs you"; `agent.updated` with `unread` and no open request → "Agent failed", or "Ready for review" for devices without a morning message; `needs.updated` with `alert` → "Urgent: needs you now" with the project's name, for devices with `needsYou`; `quota.updated` → one message about a provider's limit, its end in the device's time and who is paused, for devices with `finished`, replaced silently when work goes on). An ended turn is pushed once until it is read. A device registered with several linked daemons gets every event once if they share its `deviceKey` (`push.pushes`), else, or when a host does not know `push.pushes`, once per daemon. A dialog passed on to another chat is pushed once, with the original, unless the asking host is not linked. What happens while a link is down is not pushed later; it is in the morning message. Payloads carry only the notification title, the agent title (per `agentNames`) and the deep link — never transcript text. A push service answering `404`/`410` prunes the subscription; devices unseen for 90 days are swept every 6 h. The client needs HTTPS and a service worker (`/sw.js`); iOS additionally requires the Home Screen install (the settings view explains this case).
 
 Morning message: once a day, from `morningAt` in the device's `timeZone`, one notification says what is open on the daemon's own and the linked hosts (`push.open`): how many of what, with `agentNames` the titles of the first two agents, and which hosts are missing. Hosts that are away are named; of hosts that do not know `push.open` only the agents count (`agents.list`), and they are named, too. It opens the overview. Nothing open: no message.
 - The daemon that holds finished turns back for a device sends the message to it, so nothing depends on another host. What was held back before the user chose `atOnce` still comes with one last message.
@@ -231,11 +231,12 @@ fails, nothing hibernates in that round.
 | `agents.get` | `{ id }` | `AgentDetail` |
 | `agents.create` | `{ projectId?, cwd?, title?, prompt?, images?: ImageInput[], worktree?: bool \| { branch?, base? }, model?, thinking?, parentId? }` | `AgentSummary` — one of `projectId`/`cwd` required; `images` go with the first prompt (alone when there is no `prompt`); `unavailable` while the daemon drains for a restart. Without `branch` the worktree's branch is `coocoo/<words>-<first 4 chars of the agent id>`, the words picked by omp's `smol` model from the given title and the prompt (`omp -p --model @smol`, up to 20 s), e.g. `coocoo/fix-login-timeout-1a2b`; when that fails or answers no name, the words come from the title (given, else the prompt's first line; card agents: the card title), e.g. `coocoo/git-status-push-pr-1a2b`. Either way lowercase ASCII words (ä/ö/ü/ß transliterated), at most 40 chars; `coocoo/<agent id>` without a usable title |
 | `agents.prompt` | `{ id, message, mode?: "auto" \| "steer" \| "aside" \| "followUp", images?: ImageInput[], context?: "keep" \| "auto" \| "fresh", handoff?: "auto" \| "none" }` | `{ queued? }` — `queued: true`: a follow-up of the turn the agent is in, which it reads once that ends; what happens to an accepted message is under “Delivery of messages” below. `context`: whether the prompt starts a new task in a fresh omp session, see “Fresh context” below (default `keep`); `handoff: "none"` starts that session without Coocoo's handoff note. `auto`: prompt when idle, follow-up when running; `steer` interrupts a running turn after its running tool call (the step's remaining tool calls are skipped); `aside` reaches it at the next step without interrupting or skipping anything (no queue chip); idle agents start a turn in every mode; wakes hibernated agents; `unavailable` while the daemon drains for a restart (running agents are asked to pause, see ARCHITECTURE.md). A message over 200 kB (any prompt the daemon sends, also the first one of `agents.create`) is saved in full to `<agent dir>/messages/<ms>.txt`; the agent gets the path with the first and last 4 kB, and a `notice` item says where it went |
-| `agents.abort` | `{ id }` | `{}` |
+| `agents.abort` | `{ id }` | `{}` — a paused agent (“Exhausted quota” below) stays where it is |
+| `agents.resume` | `{ id }` | `AgentSummary` — lets a paused agent go on now, whatever is known of the limit; `conflict` when it is not paused |
 | `agents.removeQueued` | `{ id, queue: "steering" \| "followUp", message }` | `{ removed }` — withdraws a queued steer or follow-up before the agent gets it; `message` is the entry's text as `AgentDetail.queuedSteering`/`queuedFollowUp` lists it. The first `AgentDetail.queuedLiveSteered` steering entries already reached the running model and cannot be removed. `removed: false` once it was delivered. Without a process it withdraws a message waiting for the next one |
 | `agents.respond` | `{ id, requestId, response }` | `{}` — see `UiRequest` docs for `response` shapes; for a `secret` request only `{ cancelled: true }` (decline) is accepted, the value goes through `secrets.provide`; a copy passed on (`UiRequest.relay`, see `coordinators`) answers the original, also on a linked host (`relay.hostId`; `unavailable` while that is offline), first answer wins (an error once it was answered elsewhere). `forbidden` for agents, as is `secrets.provide` |
 | `agents.timeline` | `{ id, before?: seq, limit? (200) }` | `TimelinePage` — a `user` item's `images` (`TimelineImage[]`: `name`, `mime`, `size`, `width?`, `height?`) are the message's images as the agent got them (omp scales them to at most 1568 px and usually re-encodes them as WebP); a `tool` item's `images` are the images of its result (browser screenshots, image files the agent read), likewise as the agent got them. A tool item that started subagents also carries the images their tool calls returned (`subagent`: its id, `toolCall`: the call's item id in `agents.subagentTimeline`, `title`: the call's intent or tool name), read from their session files (omp's blob store for `blob:sha256:` data) on each update of the item, so they arrive while the subagents run. Fetch each with `agents.image`. Items from before images were stored end in `[N image(s)]` (tool output: `[image]`) instead. An `assistant` item with `quiet` ends a stretch that needs nothing from the user, see “Quiet reports” |
-| `agents.output` | `{ id }` | `{ status: AgentStatus, text: String?, requests: UiRequest[] }` — full last assistant text and the agent's open dialogs |
+| `agents.output` | `{ id }` | `{ status: AgentStatus, text: String?, requests: UiRequest[], paused? }` — full last assistant text, the agent's open dialogs and `AgentSummary.paused` |
 | `agents.markRead` | `{ id }` | `{}` |
 | `agents.rename` | `{ id, title }` | `AgentSummary`; the agent no longer titles itself (“Titles” below); a coordinator then keeps the title until the user wants another (see `coordinators`, “Its name”), and learns it at once in a turn, else in front of its next prompt (not shown in the chat) |
 | `agents.pin` | `{ id, pinned: bool }` | `AgentSummary` — `pinnedAt` (Unix ms) set when pinned, cleared when unpinned; pinning a pinned agent keeps its `pinnedAt`. Clients list pinned agents first, oldest pin on top |
@@ -292,6 +293,36 @@ session, whoever sent it (the user, an agent, a report, a schedule, a card).
   chat; `agents.prompt` returns the error instead.
 - **Slash commands** are followed only until omp acknowledges them: they leave no message in the
   session that could be checked.
+
+**Exhausted quota.** A model provider's limit whose end is known pauses agents instead of failing them:
+
+1. A turn that ends at a limit is *paused* when the provider's error says when the limit ends
+   (`retry-after-ms`, “try again in …”, a date with a time in UTC). A rejected login, missing credit
+   and a limit without a known end stay errors and are reported at once.
+2. omp gives up only when no login it has for the model is free. So the limit counts for all agents of
+   the host on that model, and for every model that draws from the same quota once `omp usage` shows
+   that the whole provider or a tier of it is used up. Other models and providers go on.
+3. A paused turn is not over: nobody gets a report, what it owes stays owed, a card stays where it is.
+4. While the limit lasts nothing is started that would run into it: messages, reports and the prompts of
+   new agents wait in the agent's outbox, scheduled runs and rounds stay due and happen once afterwards.
+5. The pause ends at the provider's time, or earlier when `omp usage` shows a login that was not there
+   before or one that was used up and is free again (asked every 5 minutes).
+6. Then the agents go on one after another, the one paused longest first. If it runs into the limit
+   again, that is a new pause with the new end for all, of at least one minute, doubled each time up to half an hour, however soon the provider's time is.
+7. An interrupted turn goes on with omp's `/retry`: the failed request is sent again with everything that
+   was done before it, so no tool call runs twice. What waited follows.
+8. The pause is kept on disk (`quota.json`, `AgentSummary.paused`), not in a process: it outlives
+   hibernation, the end of omp and restarts of the daemon.
+9. The user may let one agent go on at once (`agents.resume`), stop it (`agents.abort`: its turn then
+   ended as aborted) or give it another model, with which it goes on if that one is free.
+10. The user is told once per limit, with its end and the agents concerned, and once, silently and in place
+   of that message, when work goes on (`quota.updated`); not about limits shorter than 5 minutes.
+
+A paused agent has `AgentSummary.paused` = `{ provider, until, since, turn? }` (Unix ms; `turn`: a turn
+of it was interrupted, else only messages wait) and the status of an agent at work, `running`, or
+`starting` without a process, so clients and hosts that do not know `paused` do not take it for finished.
+Subagents have no pause of their own: their failure is a tool result, and the agent itself pauses at its
+next request.
 
 **Dialogs outlive the daemon.** A dialog waits in a tool call of the agent's process, which ends when
 the daemon stops, is updated or crashes. It stays open all the same: `meta.json` keeps it (`dialogs`),
@@ -439,7 +470,9 @@ starts with the notice `Started by the schedule “<name>”`, then the prompt (
 `agent.created` has `source: "schedule"`). An existing agent gets the same notice and the prompt
 like `agents.prompt` (with `freshContext` as `context: "fresh"`, so the runs do not pile up in
 one session); if it is `starting`, `running` or `waiting` the run is skipped (never queued),
-an archived or deleted agent fails it. `lastRun` = `{ at, outcome: "started" | "skipped" | "failed",
+an archived or deleted agent fails it. While a provider's limit holds the run back (see “Exhausted
+quota” under `agents`) it stays due, `nextRunAt` in the past, and happens once when the limit is over
+and the agent done with what the limit interrupted. `lastRun` = `{ at, outcome: "started" | "skipped" | "failed",
 agentId?, agentTitle?, message? (why it was skipped or failed), manual? (by schedules.run) }`; every
 run is also a `schedule.run` usage-log event.
 
@@ -1310,6 +1343,7 @@ are shown in, with `Connection-Allowlist: ()`, which blocks all connections in b
 | `fleet.mail` | `{ hostId }` — something waits here for agents of that linked host | all (for its daemon) |
 | `improver.updated` | `ImproverState` — the Improver of this host was switched, changed, or its reach did | all |
 | `improver.finding` / `improver.post` / `improver.order` | `Finding` / `ImproverPost` / `ImproverOrder` — new or changed | all |
+| `quota.updated` | `{ provider, until, agents: title[], over }` — a provider's limit pauses the agents of this host until then (Unix ms), or (`over`) they go on, see “Exhausted quota” | all |
 | `needs.updated` | `{ need?, alert?, later? }` — an entry of “Needs you” was added, changed or closed (`alert`: it just became urgent), or the whole `later` map changed | all |
 | `forum.thread` | `ForumThread` without its replies — opened, answered, renewed or closed | all |
 | `forum.removed` | `{ id }` — the user deleted the thread | all |
@@ -1346,7 +1380,8 @@ type `text` and `image_url` (`data:image/…;base64,…` only; other URLs are re
 The answer is the assistant text of the turn the prompt starts — every assistant message of
 the turn, separated by a blank line; thinking and tool calls are left out — taken from the
 `agent.timeline`/`agent.delta` events (and the timeline after a lag) once the agent's status,
-read with `agents.output`, is no longer `running`/`starting`. A turn that ends `waiting` (a
+read with `agents.output`, is no longer `running`/`starting`, or when the agent is paused at a provider's
+limit, which ends with a note. A turn that ends `waiting` (a
 question for the user) or `error` ends the answer with a bracketed `[Coocoo: …]` note.
 `stream: true` sends `chat.completion.chunk` Server-Sent Events as the text streams (a role
 chunk first, a `finish_reason: "stop"` chunk, then `data: [DONE]`; keep-alive comments every
@@ -1372,7 +1407,8 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   agent in a worktree `worktree: { path, changed, baseAhead, changesInBase, safeToRemove }` (or
   `{ path, missing: true }`), and for this host's agents `keep`: why somebody still relies on it,
   `requests`: its open requests with their content, `relayed`: requests of others it passed on.
-  `coocoo_output` and `coocoo_wait` add `requests` too.
+  `coocoo_output` and `coocoo_wait` add `requests` too. All three have `paused` (`provider`, `until`, `next`)
+  for an agent that a provider's limit pauses.
   `coocoo_spawn` takes `thinking` and, instead of `prompt`, `cardId`: the card is started through
   `boards.cardStart` (with `parentId`), so it moves to Doing and names its agent. When the new
   agent works in the caller's own working copy (on this host), the result carries `workingCopy`:

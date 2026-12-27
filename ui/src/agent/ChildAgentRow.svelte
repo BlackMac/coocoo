@@ -2,7 +2,7 @@
   import { fleet } from '../lib/fleet.svelte';
   import { ago, modelName } from '../lib/format';
   import { href } from '../lib/router.svelte';
-  import { agentState, STATE_LABEL } from '../lib/status';
+  import { agentState } from '../lib/status';
   import { now } from '../lib/clock.svelte';
   import { ui } from '../lib/ui.svelte';
   import type { AgentSummary } from '../lib/protocol';
@@ -16,7 +16,7 @@
   let { a, reports = false }: { a: AgentSummary; reports?: boolean } = $props();
 
   const st = $derived(agentState(a));
-  const label = $derived(a.status === 'starting' ? 'Starting' : STATE_LABEL[st]);
+  const label = $derived(a.status === 'starting' && !a.paused ? 'Starting' : fleet.stateLabel(a));
   const line = $derived(a.task?.text ?? a.todos?.current ?? a.preview ?? '');
 </script>
 
@@ -92,7 +92,8 @@
     flex: none;
     color: var(--text-3);
   }
-  [data-state='working'] .state {
+  [data-state='working'] .state,
+  [data-state='paused'] .state {
     color: var(--blue);
   }
   [data-state='needs'] .state {

@@ -21,6 +21,12 @@ use crate::Agents;
 use crate::coordinator::{Confirmation, Manages};
 
 const REASON_MISSING: &str = "Not waiting: `reason` is required. Coocoo shows it to the user while you wait: say in a few words of the user's language which result you wait for and what it is for, not the agent's id. Call coocoo_wait again with it.";
+/// `paused` of an agent (`agents.list`) or its output, for the model.
+fn paused(of: &Value) -> Option<Value> {
+    let paused = of.get("paused").filter(|p| p.is_object())?;
+    serde_json::from_value(paused.clone()).ok().map(|p| crate::quota::view(&p))
+}
+
 /// Upper bound for `coocoo_wait.timeoutSec`.
 const MAX_WAIT_SECS: u64 = 3600;
 /// Re-check interval while waiting (covers peers whose events are not relayed to this host).
@@ -350,6 +356,9 @@ impl ToolEnv {
                         None => json!({ "path": path, "missing": true }),
                     };
                 }
+                if let Some(paused) = paused(a) {
+                    entry["paused"] = paused;
+                }
                 if let Some(role) = a.get("role").filter(|role| !role.is_null()) {
                     entry["role"] = role.clone();
                 }
@@ -629,6 +638,9 @@ impl ToolEnv {
         let id = required(&args, "agentId")?;
         let output = self.call(host, "agents.output", json!({ "id": id }))?;
         let mut report = json!({ "agentId": id, "status": output["status"], "text": output.get("text") });
+        if let Some(paused) = paused(&output) {
+            report["paused"] = paused;
+        }
         let requests = self.request_views(&output);
         if !requests.is_empty() {
             report["requests"] = Value::Array(requests);
@@ -1092,6 +1104,9 @@ impl ToolEnv {
             report["note"] = Value::String(
                 "It waits for the user: answer with coocoo_request_answer or pass it on with coocoo_request_relay, then wait again if you need its final answer.".to_owned(),
             );
+        }
+        if let Some(paused) = paused(&output) {
+            report["paused"] = paused;
         }
         if timed_out {
             report["timedOut"] = Value::Bool(true);

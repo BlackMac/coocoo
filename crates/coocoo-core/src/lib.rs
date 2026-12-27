@@ -166,6 +166,12 @@ impl Daemon {
         self.app.agents.drain().await;
     }
 
+    /// Tests: the clock of the model providers' limits goes on by `ms`.
+    #[doc(hidden)]
+    pub fn quota_clock_forward(&self, ms: i64) {
+        self.app.agents.quota_clock_forward(ms);
+    }
+
     /// Graceful stop: peers, agents (sessions stay resumable), browsers, usage log, server.
     /// Idempotent; returns after everything stopped or the internal timeouts expired.
     pub async fn shutdown(&self) {

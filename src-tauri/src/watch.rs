@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use coocoo_proto::bus::BusEvent;
-use coocoo_proto::{AgentStatus, events};
+use coocoo_proto::{AgentStatus, QuotaEvent, events};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -394,6 +394,18 @@ impl Fleet {
                 let body = need.and_then(|n| n.project_name).unwrap_or_default();
                 alert.then(|| Effect::Notify { title: "Urgent: needs you now".to_owned(), body })
             }
+            events::QUOTA_UPDATED => {
+                let QuotaEvent { provider, until, agents, over } = parse(json)?;
+                let until = jiff::Timestamp::from_millisecond(until).ok()?.to_zoned(jiff::tz::TimeZone::system());
+                let now = jiff::Zoned::now();
+                let until = until.strftime(if until.date() == now.date() { "%H:%M" } else { "%b %-d, %H:%M" });
+                let who = if agents.len() == 1 { "1 agent".to_owned() } else { format!("{} agents", agents.len()) };
+                // That work goes on is no news for somebody who has nothing to do.
+                (!over).then(|| Effect::Notify {
+                    title: format!("{provider}: limit reached until {until}"),
+                    body: format!("{who} paused. Coocoo has the work go on by itself then."),
+                })
+            }
             events::HOST_UPDATED => {
                 let info: HostLite = parse(json)?;
                 let was_online = self.online.insert(info.id.clone(), info.online).unwrap_or(false);
@@ -694,6 +706,10 @@ mod tests {
         let urgent = Effect::Notify { title: "Urgent: needs you now".into(), body: "Shop".into() };
         assert_eq!(fleet.on_event(events::NEEDS_UPDATED, "h1".into(), &need(true)), Some(urgent));
         assert_eq!(fleet.on_event(events::NEEDS_UPDATED, "h1".into(), &need(false)), None);
+
+        let quota = |over: bool| json!({ "event": "quota.updated", "host": "h1", "data": { "provider": "p", "until": 1, "agents": ["a", "b"], "over": over } }).to_string();
+        assert!(matches!(fleet.on_event(events::QUOTA_UPDATED, "h1".into(), &quota(false)), Some(Effect::Notify { title, body }) if title.starts_with("p: limit reached until ") && body.starts_with("2 agents paused")));
+        assert_eq!(fleet.on_event(events::QUOTA_UPDATED, "h1".into(), &quota(true)), None);
 
         let message = poll(json!({ "hold": true, "message": { "title": "1 thing for you today", "body": "1 finished turn", "hash": "#/", "tag": "morning" } }));
         assert_eq!(fleet.on_poll(message), Some(Effect::Notify { title: "1 thing for you today".into(), body: "1 finished turn".into() }));

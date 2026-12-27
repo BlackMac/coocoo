@@ -1084,7 +1084,7 @@ End your turn now with a one-line note; Coocoo restarts your session and tells y
     pub(crate) fn restart_for_secrets_when_idle(&self, agent: &Arc<Agent>) {
         let names = {
             let mut st = agent.state.lock();
-            if st.secret_restart.is_empty() || !st.is_live() || st.busy() || !st.requests.is_empty() || !st.subagents.is_empty() {
+            if st.secret_restart.is_empty() || !st.is_live() || st.busy() || st.summary.paused.is_some() || !st.requests.is_empty() || !st.subagents.is_empty() {
                 return;
             }
             std::mem::take(&mut st.secret_restart)

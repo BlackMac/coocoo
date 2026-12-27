@@ -3,15 +3,22 @@
 import type { AgentSummary } from './protocol';
 
 /** Display state, in triage order. */
-export type AgentState = 'needs' | 'error' | 'working' | 'review' | 'idle' | 'hibernated' | 'archived';
+export type AgentState = 'needs' | 'error' | 'working' | 'paused' | 'review' | 'idle' | 'hibernated' | 'archived';
 
 export function agentState(a: AgentSummary): AgentState {
   if (a.status === 'waiting' || a.pendingRequests > 0) return 'needs';
   if (a.status === 'error') return 'error';
+  if (a.paused) return 'paused';
   if (a.status === 'running' || a.status === 'starting') return 'working';
   if (a.status === 'stopped') return 'archived';
   if (a.unread) return 'review';
   return a.status === 'hibernated' ? 'hibernated' : 'idle';
+}
+
+/** "01:30", or "31 Dec, 01:30" when that is more than half a day off. */
+export function limitEnd(until: number, now = Date.now()): string {
+  const day = until - now < 12 * 3_600_000 ? {} : ({ day: 'numeric', month: 'short' } as const);
+  return new Date(until).toLocaleString(undefined, { ...day, hour: '2-digit', minute: '2-digit' });
 }
 
 type Named = Pick<AgentSummary, 'title' | 'role' | 'fleet' | 'improver'>;
@@ -90,6 +97,7 @@ export const STATE_LABEL: Record<AgentState, string> = {
   needs: 'Needs you',
   error: 'Error',
   working: 'Working',
+  paused: 'Paused',
   review: 'Ready for review',
   idle: 'Idle',
   hibernated: 'Hibernated',
@@ -100,16 +108,18 @@ export const STATE_RANK: Record<AgentState, number> = {
   needs: 0,
   error: 1,
   working: 2,
-  review: 3,
-  idle: 4,
-  hibernated: 5,
-  archived: 6,
+  paused: 3,
+  review: 4,
+  idle: 5,
+  hibernated: 6,
+  archived: 7,
 };
 
 /** Overview groups: errors sit with "Needs you", archived with "Hibernated". */
 export const GROUPS: { id: string; label: string; states: AgentState[] }[] = [
   { id: 'needs', label: 'Needs you', states: ['needs', 'error'] },
   { id: 'working', label: 'Working', states: ['working'] },
+  { id: 'paused', label: 'Paused at a limit', states: ['paused'] },
   { id: 'review', label: 'Ready for review', states: ['review'] },
   { id: 'idle', label: 'Idle', states: ['idle'] },
   { id: 'hibernated', label: 'Hibernated & archived', states: ['hibernated', 'archived'] },

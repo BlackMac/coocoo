@@ -85,12 +85,12 @@ impl Command for SetEventFilter {
 
 /// `prompt` with [`Delivery`]: the generated command's `StreamingBehavior` lacks `aside`.
 #[derive(Serialize)]
-struct Prompt {
-    message: String,
+pub(crate) struct Prompt {
+    pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    images: Option<Vec<ImageContent>>,
+    pub images: Option<Vec<ImageContent>>,
     #[serde(rename = "streamingBehavior")]
-    delivery: Delivery,
+    pub delivery: Delivery,
 }
 
 impl Command for Prompt {
@@ -780,6 +780,15 @@ impl Agents {
             if st.generation != generation || st.deleted {
                 return;
             }
+            if st.summary.paused.is_some() {
+                // The next process goes on once the limit is over, as after hibernation.
+                let (proc, requests) = st.take_process(Life::Hibernated);
+                drop(st);
+                tracing::warn!(agent = %agent.id, %message, "process of a paused agent ended");
+                drop(proc);
+                self.requests_dropped(agent, &requests);
+                return self.changed(agent);
+            }
             let taken = st.take_process(Life::Crashed);
             st.summary.error = Some(message.clone());
             st.summary.unread = true;
@@ -1010,6 +1019,41 @@ impl LiveSink<'_> {
         }
     }
 
+    /// The turn, or a part of it, ended: at a limit whose end is known the agent pauses. `failed`:
+    /// with an error, which `error` says if omp's own did not.
+    fn pause_at_limit(&self, failed: bool, error: Option<&str>) {
+        let mut known = None;
+        if !failed || !self.update(|st| {
+            known = st.limit.take();
+            true
+        }) {
+            return;
+        }
+        match known.or_else(|| self.agents.limit_in(error?)) {
+            Some(until) => {
+                self.agents.limit_hit(self.agent, until);
+            }
+            // Something else went wrong: that is no pause any more.
+            None if error.is_some() => {
+                self.update(|st| st.summary.paused.take().is_some());
+            }
+            None => {}
+        }
+    }
+
+    /// The turn is over: what is due then. A paused one is not.
+    fn turn_over(&self, due: Option<crate::report::Ended>) {
+        let (agents, agent) = (self.agents, self.agent);
+        agents.schedule_refresh(agent, true);
+        if agent.state.lock().summary.paused.is_none() {
+            agents.run_ended(agent);
+            agents.round_ended(agent);
+            agents.report_turn_over(agent, due);
+            agents.restart_for_secrets_when_idle(agent);
+            agents.wake_late_runs();
+        }
+    }
+
     fn turn_ended(&self, turn: Turn) {
         self.agents.record_agent(self.agent, "turn.end", |event| {
             event.ms(now_ms() - turn.started_at).meta("stop", turn.stop.as_str()).meta("tools", turn.tools)
@@ -1106,6 +1150,7 @@ impl Sink for LiveSink<'_> {
                 let mut started = false;
                 if self.update(|st| {
                     started = st.on_agent_start();
+                    st.run_since = agents.quota.now();
                     st.outbox.turn_began();
                     true
                 }) {
@@ -1147,6 +1192,7 @@ impl Sink for LiveSink<'_> {
                 }
             }
             Effect::PromptResult { request, status, settled, error } => {
+                self.pause_at_limit(status == PromptStatus::Error, error.as_deref());
                 // Dropped by omp and sent again: that is no outcome of the turn.
                 let again = self.update(|_| true) && agents.prompt_over(agent, request.as_deref(), Some(status), settled, error.as_deref());
                 let status = if again { PromptStatus::Completed } else { status };
@@ -1168,16 +1214,14 @@ impl Sink for LiveSink<'_> {
                     }
                     agents.note_quiet(agent, quiet);
                     if finished {
-                        agents.schedule_refresh(agent, true);
-                        agents.run_ended(agent);
-                        agents.round_ended(agent);
-                        agents.report_turn_over(agent, due);
-                        agents.restart_for_secrets_when_idle(agent);
+                        self.turn_over(due);
                     }
                     agents.changed(agent);
                 }
             }
             Effect::Settled => {
+                // A run its own job began has no prompt whose result would say so.
+                self.pause_at_limit(true, None);
                 if self.update(|_| true) {
                     agents.prompt_over(agent, None, None, true, None);
                 }
@@ -1194,11 +1238,7 @@ impl Sink for LiveSink<'_> {
                     }
                     agents.note_quiet(agent, quiet);
                     if finished {
-                        agents.schedule_refresh(agent, true);
-                        agents.run_ended(agent);
-                        agents.round_ended(agent);
-                        agents.report_turn_over(agent, due);
-                        agents.restart_for_secrets_when_idle(agent);
+                        self.turn_over(due);
                     }
                     agents.changed(agent);
                 }
@@ -1286,10 +1326,21 @@ impl Sink for LiveSink<'_> {
                 }
             }
             Effect::Answer(answer) => {
+                let limit = match &answer {
+                    Some((PromptStatus::Error, Some(error))) => agents.limit_in(error),
+                    _ => None,
+                };
                 self.update(|st| {
-                    st.answered = answer;
+                    st.limit = limit;
+                    // At a limit nothing was answered.
+                    st.answered = answer.filter(|_| limit.is_none());
                     false
                 });
+            }
+            Effect::Responded => {
+                if self.update(|_| true) {
+                    agents.model_answered(agent);
+                }
             }
             Effect::Refresh => agents.schedule_refresh(agent, false),
             Effect::TodosCleared => {
@@ -1333,14 +1384,19 @@ impl Sink for LiveSink<'_> {
             }
             Effect::RetryStart { attempt } => {
                 if self.update(|st| {
-                    st.answered = None;
+                    (st.answered, st.limit) = (None, None);
                     true
                 }) {
                     agents.record_agent(agent, "retry.start", |event| event.meta("attempt", attempt));
                 }
             }
-            Effect::RetryEnd { ok } => {
-                if self.update(|_| true) {
+            Effect::RetryEnd { ok, error } => {
+                let limit = error.filter(|_| !ok).and_then(|error| agents.limit_in(&error));
+                if self.update(|st| {
+                    // More exact than the failed request: another login may be free earlier.
+                    st.limit = limit;
+                    true
+                }) {
                     agents.record_agent(agent, "retry.end", |event| event.meta("ok", ok));
                 }
             }

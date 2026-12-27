@@ -12,7 +12,7 @@ fn work(n: u32, secs: f64) -> String {
     format!("NEWS-{n}\nRUN [{{\"sleep\": {secs}}}]")
 }
 
-fn send(host: Option<&str>, agent: &str, mode: &str, message: String) -> Value {
+pub(super) fn send(host: Option<&str>, agent: &str, mode: &str, message: String) -> Value {
     let mut args = json!({ "agentId": agent, "mode": mode, "message": message });
     if let Some(host) = host {
         args["host"] = json!(host);
@@ -21,7 +21,7 @@ fn send(host: Option<&str>, agent: &str, mode: &str, message: String) -> Value {
 }
 
 /// The `NEWS-<n>` in each of `reports`.
-fn news(reports: &[String]) -> Vec<Vec<&str>> {
+pub(super) fn news(reports: &[String]) -> Vec<Vec<&str>> {
     reports.iter().map(|r| r.split_whitespace().filter(|w| w.starts_with("NEWS-")).collect()).collect()
 }
 

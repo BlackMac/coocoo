@@ -2,7 +2,7 @@
   import { fleet } from '../lib/fleet.svelte';
   import { now } from '../lib/clock.svelte';
   import { href } from '../lib/router.svelte';
-  import { agentState, STATE_LABEL } from '../lib/status';
+  import { agentState } from '../lib/status';
   import { ui } from '../lib/ui.svelte';
   import { Network, Settings } from '../lib/icons';
   import DelegationChip from './DelegationChip.svelte';
@@ -85,7 +85,7 @@
         <div class="row head">
           <span class="name ellipsis" title={agent && fleet.nameOf(agent)}>{agent ? fleet.nameOf(agent) : 'Coordinator'}</span>
           {#if agent}<RoleChip {agent} />{/if}
-          {#if st}<span class="pill" data-state={st}>{STATE_LABEL[st]}</span>{/if}
+          {#if st}<span class="pill" data-state={st}>{agent ? fleet.stateLabel(agent) : ''}</span>{/if}
           {#if delegated}<DelegationChip d={delegated} />{/if}
           <span class="faint ellipsis" class:bad={c.lastRound?.outcome === 'failed'} title={rounds}>{rounds}</span>
         </div>
@@ -189,7 +189,8 @@
     font-size: var(--fs-xs);
     font-weight: 500;
   }
-  .pill[data-state='working'] {
+  .pill[data-state='working'],
+  .pill[data-state='paused'] {
     background: var(--blue-soft);
     color: var(--blue);
   }

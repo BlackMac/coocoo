@@ -104,6 +104,8 @@ pub mod events {
     pub const FORUM_SETTINGS: &str = "forum.settings";
     /// `NeedsEvent` — an entry of “Needs you” was added, changed or closed, or something was put off.
     pub const NEEDS_UPDATED: &str = "needs.updated";
+    /// `QuotaEvent` — a provider's limit pauses agents of this host, or they go on again.
+    pub const QUOTA_UPDATED: &str = "quota.updated";
     /// `FleetState` — which Fleet Coordinator this host follows, or (on its own host) how far it
     /// reaches, changed.
     pub const FLEET_UPDATED: &str = "fleet.updated";

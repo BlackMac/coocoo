@@ -404,7 +404,11 @@ impl Agents {
                     agents.run_due_schedules();
                     agents.run_due_rounds();
                     agents.settle_forum();
-                    let next = agents.schedules.lock().iter().filter_map(|s| s.next_run_at).chain(agents.next_round_due()).chain(agents.forum_due()).min();
+                    let now = now_ms();
+                    let runs = agents.schedules.lock().iter().filter_map(|s| s.next_run_at).chain(agents.next_round_due()).min();
+                    // Still due: a limit holds it back, whose end wakes this.
+                    let runs = runs.map(|at| if at <= now { now + MAX_SLEEP.as_millis() as i64 } else { at });
+                    let next = runs.into_iter().chain(agents.forum_due()).min();
                     // While draining for a restart nothing starts; the next daemon catches up.
                     if agents.draining.load(std::sync::atomic::Ordering::Acquire) {
                         Some(MAX_SLEEP)
@@ -426,16 +430,20 @@ impl Agents {
     }
 
     /// Start every due run. Each schedule moves on to its next time (a one-off one is disabled)
-    /// before its run starts, so none runs twice and missed runs collapse into one.
+    /// before its run starts, so none runs twice and missed runs collapse into one. One that a
+    /// provider's limit holds back stays due.
     fn run_due_schedules(self: &Arc<Self>) {
         if self.draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let now = now_ms();
+        let is_due = |s: &Schedule| s.next_run_at.is_some_and(|at| at <= now);
+        let mut runs: Vec<Schedule> = self.schedules.lock().iter().filter(|s| is_due(s)).cloned().collect();
+        runs.retain(|s| !self.run_held(&s.id, s.agent_id.as_deref(), s.model.as_deref()));
         let due = self.edit_schedules(|list| {
             let mut due = Vec::new();
             let mut changed = Vec::new();
-            for s in list.iter_mut().filter(|s| s.next_run_at.is_some_and(|at| at <= now)) {
+            for s in list.iter_mut().filter(|s| is_due(s) && runs.iter().any(|r| r.id == s.id)) {
                 due.push(s.clone());
                 if s.at.is_some() {
                     s.enabled = false;
@@ -511,7 +519,7 @@ impl Agents {
         // A scheduled prompt never queues behind (or steers) a running answer.
         if matches!(summary.status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::Waiting) {
             run.outcome = RunOutcome::Skipped;
-            run.message = Some(if summary.status == AgentStatus::Waiting { "the agent was waiting for an answer" } else { "the agent was busy" }.to_owned());
+            run.message = Some(if summary.paused.is_some() { "the agent is paused at a limit of its model provider" } else if summary.status == AgentStatus::Waiting { "the agent was waiting for an answer" } else { "the agent was busy" }.to_owned());
             return run;
         }
         if let Err(err) = self.refuse_while_draining() {

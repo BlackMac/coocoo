@@ -305,6 +305,12 @@ impl Agents {
             "agents.create" => ok(self.create(params(p)?).await?),
             "agents.prompt" => self.prompt(params(p)?).await,
             "agents.abort" => self.abort(params(p)?).await,
+            "agents.resume" => {
+                let IdParams { id } = params(p)?;
+                let agent = self.get(&id)?;
+                self.resume_now(&agent)?;
+                ok(agent.summary())
+            }
             "agents.removeQueued" => self.remove_queued(params(p)?).await,
             "agents.respond" => self.respond(params(p)?).await,
             "agents.timeline" => self.timeline(params(p)?).await,
@@ -312,7 +318,11 @@ impl Agents {
                 let IdParams { id } = params(p)?;
                 let agent = self.get(&id)?;
                 let st = agent.state.lock();
-                Ok(json!({ "status": st.summary.status, "text": st.last_output, "requests": st.dialogs().collect::<Vec<_>>() }))
+                let mut output = json!({ "status": st.summary.status, "text": st.last_output, "requests": st.dialogs().collect::<Vec<_>>() });
+                if let Some(paused) = &st.summary.paused {
+                    output["paused"] = json!(paused);
+                }
+                Ok(output)
             }
             "agents.markRead" => {
                 let IdParams { id } = params(p)?;
@@ -585,6 +595,7 @@ impl Agents {
             improver: false,
             awaiting: Vec::new(),
             wait: None,
+            paused: None,
         };
         let mut state = State::new(summary, if p.dormant { Life::Hibernated } else { Life::Starting });
         state.title_from = Some(title_from);
@@ -756,7 +767,7 @@ impl Agents {
             return Err(err);
         }
         let mut result = json!({});
-        if queued {
+        if queued || agent.state.lock().summary.paused.is_some() {
             result["queued"] = json!(true);
         }
         if p.report.is_some() {
@@ -827,7 +838,9 @@ impl Agents {
 
     async fn abort(&self, p: IdParams) -> ApiResult<Value> {
         let agent = self.get(&p.id)?;
-        if let Some(client) = agent.client() {
+        // Jobs of it may still run.
+        let paused = self.stop_paused(&agent).await && !agent.state.lock().busy();
+        if let Some(client) = agent.client().filter(|_| !paused) {
             self.hold_outbox(&agent).await;
             call(client, AbortCommand {}).await?;
         }
@@ -853,7 +866,11 @@ impl Agents {
         };
         if let Some(ours) = ours {
             let gone = matches!(removed, Ok(true));
-            agent.state.lock().outbox.withdrawn(&ours.id, gone);
+            {
+                let mut st = agent.state.lock();
+                st.outbox.withdrawn(&ours.id, gone);
+                st.nothing_waits();
+            }
             let (me, target) = (self.me.upgrade(), agent.clone());
             let settle = move || {
                 outbox::save(&target);
@@ -1000,6 +1017,7 @@ impl Agents {
         self.push_item(&agent, ItemKind::Notice, format!("Model: {model}")).await;
         // The new model may lack the level of the old one.
         self.read_thinking(&agent).await;
+        self.model_chosen(&agent);
         self.changed(&agent);
         ok(agent.summary())
     }

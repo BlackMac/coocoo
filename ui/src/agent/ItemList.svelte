@@ -70,7 +70,7 @@
         if (last?.kind === 'tools') last.items.push(it);
         else out.push({ kind: 'tools', items: [it], id: `t:${it.id}` });
       } else if (it.kind === 'error') {
-        const error = parseError(it.text ?? '', it.ts);
+        const error = parseError(it.text ?? '');
         if (last?.kind === 'error' && last.errors[0].key === error.key) {
           last.items.push(it);
           last.errors.push(error);

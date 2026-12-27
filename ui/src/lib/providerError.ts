@@ -2,7 +2,8 @@
 // A provider failure arrives as `400 {"type":"error","error":{"message":…},"request_id":…}`
 // plus a `raw-http-request=<path>` line, and again wrapped in `Retries exhausted: <reason>.
 // Original error: …` once omp gives up retrying. Both carry the same provider message, which
-// becomes the text; everything else goes to the details.
+// becomes the text; everything else goes to the details. When a limit ends the daemon reads: such an
+// agent is paused (`AgentSummary.paused`), not failed.
 
 import type { TimelineItem } from './protocol';
 
@@ -20,8 +21,6 @@ export interface ProviderError {
   message?: string;
   /** A rate limit or usage quota: another model or a later retry helps. */
   limit: boolean;
-  /** When a limit lifts, if the provider says so. */
-  retryAt?: Date;
   details: ErrorDetail[];
   /** Equal for errors with the same cause (a failed request and its exhausted retries). */
   key: string;
@@ -30,14 +29,10 @@ export interface ProviderError {
 const RETRIES = /^Retries exhausted:\s*/;
 const ORIGINAL = /^([\s\S]*?)\s*Original error:\s*/;
 const LOG = /^raw-http-request=(.*)$/gm;
+const WAIT = /\s*retry-after-ms=\d+\s*$/;
 const HTTP = /^(\d{3})\s+([[{][\s\S]*[\]}])$/;
 const RATE = /rate.?limit|too many requests/i;
 const QUOTA = /usage limit|quota|resource.?exhausted|credit balance|billing/i;
-/** `2026-11-01 at 00:00 UTC`, `2026-11-01T00:00:00Z`, `2026-11-01 00:00 GMT`. */
-const AT = /(\d{4}-\d{2}-\d{2})(?:T|\s+at\s+|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(?:UTC|GMT|Z)/i;
-/** `Try again in ~158 min`, `try again in 20s`. */
-const IN = /try again in\s*~?\s*(\d+(?:\.\d+)?)\s*(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b/i;
-const UNIT_MS: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000 };
 /** Details in display order; the long response body last. */
 const ORDER = ['Retry', 'HTTP status', 'Error type', 'Request ID', 'Request log', 'Response'];
 
@@ -45,19 +40,7 @@ type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : undefined);
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 
-function retryAt(text: string, at: number): Date | undefined {
-  const abs = AT.exec(text);
-  if (abs) {
-    const d = new Date(`${abs[1]}T${abs[2].padStart(2, '0')}:${abs[3]}:${abs[4] ?? '00'}Z`);
-    if (!Number.isNaN(d.getTime())) return d;
-  }
-  const rel = IN.exec(text);
-  if (rel) return new Date(at + Number(rel[1]) * UNIT_MS[rel[2][0].toLowerCase()]);
-  return undefined;
-}
-
-/** `at`: when the error happened (Unix ms), for relative times like "try again in 20 min". */
-export function parseError(text: string, at = Date.now()): ProviderError {
+export function parseError(text: string): ProviderError {
   const details: ErrorDetail[] = [];
   let rest = text.trim();
   // The prompt's own error may carry the retry reason without the `Retries exhausted:` prefix.
@@ -68,7 +51,7 @@ export function parseError(text: string, at = Date.now()): ProviderError {
   if (original?.[1]) details.push({ label: 'Retry', value: `Gave up: ${original[1]}` });
   else if (retries) details.push({ label: 'Retry', value: 'All attempts failed' });
   for (const m of rest.matchAll(LOG)) details.push({ label: 'Request log', value: m[1].trim() });
-  rest = rest.replace(LOG, '').trim();
+  rest = rest.replace(LOG, '').replace(WAIT, '').trim();
 
   let message = rest;
   let status: string | undefined;
@@ -95,16 +78,11 @@ export function parseError(text: string, at = Date.now()): ProviderError {
 
   const hay = `${message} ${type ?? ''}`;
   const limit = status === '429' || RATE.test(hay) || QUOTA.test(hay);
-  const lifts = limit ? retryAt(message, at) : undefined;
-  // A reset later today needs no date.
-  const today = lifts?.toDateString() === new Date().toDateString();
-  const reset = lifts?.toLocaleString(undefined, today ? { hour: '2-digit', minute: '2-digit' } : { day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   details.sort((a, b) => ORDER.indexOf(a.label) - ORDER.indexOf(b.label));
   return {
-    title: limit ? `${QUOTA.test(hay) ? 'API limit reached' : 'Rate limit reached'}${reset ? ` — available again ${today ? 'at' : 'on'} ${reset}` : ''}` : message,
+    title: limit ? (QUOTA.test(hay) ? 'API limit reached' : 'Rate limit reached') : message,
     message: limit ? message : undefined,
     limit,
-    retryAt: lifts,
     details,
     key: message.replace(/\s+/g, ' '),
   };

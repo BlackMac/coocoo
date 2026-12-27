@@ -363,6 +363,9 @@ export interface AgentSummary {
   awaiting?: string[];
   /** What it waits for right now in a `wait` or `coocoo_wait` call; its status stays `running`. */
   wait?: ToolWait;
+  /** A provider's limit holds it back until `until`; its status stays `running` or `starting`.
+   *  `turn`: a turn was interrupted, else only messages wait. */
+  paused?: { provider: string; until: number; since: number; turn?: boolean };
 }
 
 /** An image sent with a card (`boards.cardAdd`/`cardUpdate`): PNG, JPEG, GIF or WebP, ≤ 5 MiB. */
@@ -1837,6 +1840,8 @@ export interface Methods {
    *  and gets the prompt the fresh one started with. */
   'agents.keepContext': [{ id: string }, AgentSummary];
   'agents.abort': [{ id: string }, Ok];
+  /** A paused agent goes on now, whatever is known of the limit. */
+  'agents.resume': [{ id: string }, AgentSummary];
   /** `removed: false` when the message was delivered meanwhile. */
   'agents.removeQueued': [{ id: string; queue: 'steering' | 'followUp'; message: string }, { removed: boolean }];
   'agents.respond': [{ id: string; requestId: string; response: UiResponse }, Ok];
@@ -2042,6 +2047,8 @@ export interface Events {
   'improver.updated': ImproverState;
   'improver.post': ImproverPost;
   'improver.order': ImproverOrder;
+  /** A provider's limit pauses these agents (titles) until then, or (`over`) they go on. */
+  'quota.updated': { provider: string; until: number; agents: string[]; over: boolean };
   /** `alert`: it just became urgent. `later`: all of it, when it changed. */
   'needs.updated': { need?: Need; alert?: boolean; later?: Record<string, number> };
   /** Without its replies. */

@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 mod circles;
 mod improver;
+mod quota;
 mod reports;
 
 const STEP: Duration = Duration::from_secs(20);
@@ -28,10 +29,22 @@ const STEP: Duration = Duration::from_secs(20);
 /// in its directory it has jobs running. What it was started with and
 /// its tools and prompts it appends to a file `.record` in its directory, if there is one. Its models think at
 /// low or high only; `medium` becomes `low`.
+///
+/// It asks its model before the steps, at a step `{"think"}` and for the answer. While there is a file
+/// `limit` next to the script (`{"error", "wait", "models"?}`, also written by a step `{"limit": …}`)
+/// that fails, is noted in `hits`, and `/retry` goes on there, also in another process, as omp's does.
+/// `{"mark": name}` adds a line to a file, `usage` prints the file `usage.json`.
 const SCRIPTED_OMP: &str = r#"#!/usr/bin/env python3
 import json, os, queue as lines_queue, re, sys, threading, time
 class Aborted(Exception):
     pass
+class Limit(Exception):
+    pass
+HERE = os.path.dirname(os.path.abspath(sys.argv[0]))
+if len(sys.argv) > 1 and sys.argv[1] == "usage":
+    sys.stdout.write(open(os.path.join(HERE, "usage.json")).read())
+    sys.exit(0)
+FAILED = os.path.join(HERE, "failed-" + os.environ.get("COOCOO_AGENT_ID", ""))
 lines, later = lines_queue.Queue(), []
 def pump():
     for line in sys.stdin:
@@ -43,6 +56,15 @@ def arg(name):
 def real(level):
     return {"minimal": "low", "medium": "low", "xhigh": "high", "max": "high"}.get(level, level)
 level, in_turn, dialog = real(arg("--thinking")), False, None
+model = arg("--model")
+def think():
+    path = os.path.join(HERE, "limit")
+    if not os.path.exists(path):
+        return
+    limit = json.load(open(path))
+    if model in limit.get("models", [model]):
+        open(os.path.join(HERE, "hits"), "a").write(os.environ["COOCOO_AGENT_ID"] + "\n")
+        raise Limit(limit)
 def record(what):
     if os.path.exists(".record"):
         open(".record", "a").write(json.dumps(what, ensure_ascii=False) + "\n")
@@ -60,7 +82,7 @@ def read(timeout=None):
         sys.exit(0)
     return msg
 def handle(msg):
-    global level, dialog
+    global level, dialog, model
     kind, rid = msg.get("type"), msg.get("id")
     if kind in ("host_tool_result", "extension_ui_response"):
         return msg
@@ -71,6 +93,7 @@ def handle(msg):
     if kind == "get_available_models":
         data = {"models": [{"provider": "p", "id": "small"}, {"provider": "p", "id": "big"}]}
     if kind == "set_model":
+        model = msg["provider"] + "/" + msg["modelId"]
         data = {"provider": msg["provider"], "id": msg["modelId"], "name": "m", "api": "x", "baseUrl": "", "reasoning": True, "input": [],
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}, "contextWindow": None, "maxTokens": None}
     if kind == "set_thinking_level":
@@ -87,8 +110,9 @@ def handle(msg):
         data = {"removed": bool(found)}
     if kind == "prompt":
         record({"prompt": msg["message"]})
-        data = {"agentInvoked": True}
-        queue.append(msg)
+        data = {"agentInvoked": msg["message"] != "/retry" or os.path.exists(FAILED)}
+        if data["agentInvoked"]:
+            queue.append(msg)
     send({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
     if kind == "abort" and in_turn:
         if dialog:
@@ -107,6 +131,14 @@ def step(s):
         return None
     n += 1
     rid = "s%d" % n
+    if "think" in s:
+        return think()
+    if "limit" in s:
+        json.dump(s["limit"], open(os.path.join(HERE, "limit"), "w"))
+        return None
+    if "mark" in s:
+        open(os.path.join(HERE, s["mark"]), "a").write("x")
+        return None
     if "sleep" in s:
         end = time.time() + s["sleep"]
         while time.time() < end:
@@ -153,12 +185,26 @@ while True:
     n += 1
     mid = "m%d" % n
     user = {"role": "user", "content": [{"type": "text", "text": msg["message"]}], "timestamp": 1}
+    task, said, pending = msg["message"], [], []
+    lines_left = task.splitlines()
     send({"type": "agent_start"})
     send({"type": "turn_start"})
-    send({"type": "message_start", "message": user, "messageId": "u" + mid})
-    send({"type": "message_end", "message": user, "messageId": "u" + mid})
-    said, in_turn, status = [], True, "completed"
-    for line in msg["message"].splitlines():
+    if task == "/retry":
+        before = json.load(open(FAILED))
+        os.remove(FAILED)
+        task, said, lines_left = before["task"], before["said"], ["RUN " + json.dumps(before["steps"])] if before["steps"] else []
+    else:
+        send({"type": "message_start", "message": user, "messageId": "u" + mid})
+        send({"type": "message_end", "message": user, "messageId": "u" + mid})
+    in_turn, status, limit = True, "completed", None
+    try:
+        think()
+    except Limit as e:
+        limit = e.args[0]
+        pending = [s for l in lines_left if l.startswith("RUN ") for s in json.loads(l[4:])]
+        said += [l[4:] for l in lines_left if l.startswith("SAY ")]
+        lines_left = []
+    for line in lines_left:
         if "The restart cut off your previous turn" in line and os.path.exists(".cut"):
             line = open(".cut").read()
         if ("Coocoo restarted your session" in line or "Continue the task you paused" in line) and os.path.exists(".after"):
@@ -172,15 +218,40 @@ while True:
             time.sleep(0.05)
             open(".cut", "w").write(line)
             try:
-                said += [r for r in map(step, json.loads(line[4:])) if r]
+                pending, got = json.loads(line[4:]), []
+                while pending:
+                    r = step(pending[0])
+                    pending.pop(0)
+                    if r:
+                        got.append(r)
+                said += got
+            except Limit as e:
+                limit, said = e.args[0], said + got
             except Aborted:
                 status = "aborted"
             if os.path.exists(".cut"):
                 os.remove(".cut")
-            if status == "aborted":
+            if status == "aborted" or limit:
                 break
     in_turn = False
-    text = "\n".join(said) or " ".join(sorted(set(re.findall(r"NEWS-\d+", msg["message"])))) or "ok"
+    if status == "completed" and not limit:
+        try:
+            think()
+        except Limit as e:
+            limit = e.args[0]
+    if limit:
+        json.dump({"task": task, "said": said, "steps": pending}, open(FAILED, "w"))
+        error = limit["error"] + (" retry-after-ms=%d" % limit["wait"] if "wait" in limit else "")
+        failed = {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": error}
+        send({"type": "message_end", "message": failed, "messageId": mid})
+        if "wait" in limit:
+            send({"type": "auto_retry_end", "success": False, "attempt": 1, "finalError": "Provider requested %dms wait, exceeds retry.maxDelayMs (300000ms). Original error: %s" % (limit["wait"], error)})
+        send({"type": "agent_end", "messages": [user, failed]})
+        send({"type": "prompt_result", "id": msg["id"], "agentInvoked": True, "status": "error", "sessionSettled": not job, "error": {"message": error, "retryable": True}})
+        if not job:
+            send({"type": "session_settled"})
+        continue
+    text = "\n".join(said) or " ".join(sorted(set(re.findall(r"NEWS-\d+", task)))) or "ok"
     final = says(mid, text)
     send({"type": "agent_end", "messages": [user, final]})
     send({"type": "prompt_result", "id": msg["id"], "agentInvoked": True, "status": status, "sessionSettled": not job})

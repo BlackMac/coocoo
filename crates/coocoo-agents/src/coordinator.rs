@@ -554,15 +554,19 @@ impl Agents {
 
     /// Start every due round. Each coordinator moves on to its next time before its round
     /// starts, so none runs twice and rounds missed while the daemon was down collapse into one.
-    /// A removed project's coordinator gets no round and no next time.
+    /// A removed project's coordinator gets no round and no next time. A round that a provider's
+    /// limit holds back stays due.
     pub(crate) fn run_due_rounds(self: &Arc<Self>) {
         if self.draining.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let now = now_ms();
+        let is_due = |c: &Coordinator| c.next_round_at.is_some_and(|at| at <= now);
+        let mut rounds: Vec<Coordinator> = self.coordinators.lock().iter().filter(|c| is_due(c)).cloned().collect();
+        rounds.retain(|c| !self.run_held(&format!("round:{}", c.project_id), Some(&c.agent_id), None));
         let due = self.edit_coordinators(|list| {
             let (mut due, mut changed) = (Vec::new(), Vec::new());
-            for c in list.iter_mut().filter(|c| c.next_round_at.is_some_and(|at| at <= now)) {
+            for c in list.iter_mut().filter(|c| is_due(c) && rounds.iter().any(|r| r.project_id == c.project_id)) {
                 due.push(c.clone());
                 c.next_round_at = next_round(c, now);
                 changed.push(c.project_id.clone());
@@ -641,6 +645,7 @@ impl Agents {
             AgentStatus::Stopped => return end(run, RunOutcome::Failed, "the coordinator's agent is archived"),
             // A round never queues behind (or steers) a running answer.
             AgentStatus::Waiting => return end(run, RunOutcome::Skipped, "the coordinator was waiting for an answer"),
+            _ if summary.paused.is_some() => return end(run, RunOutcome::Skipped, "the coordinator is paused at a limit of its model provider"),
             AgentStatus::Starting | AgentStatus::Running => return end(run, RunOutcome::Skipped, "the coordinator was busy"),
             AgentStatus::Idle | AgentStatus::Error | AgentStatus::Hibernated => {}
         }

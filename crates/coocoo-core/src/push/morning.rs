@@ -131,12 +131,12 @@ impl PushSubscription {
             && match kind {
                 "needs_you" | "urgent" => self.prefs.needs_you,
                 "finished" => self.prefs.finished && !self.holds_finished(),
-                "failed" => self.prefs.finished,
+                "failed" | "paused" | "resumed" => self.prefs.finished,
                 _ => false,
             }
     }
 
-    fn local(&self, now: i64) -> Zoned {
+    pub(super) fn local(&self, now: i64) -> Zoned {
         let zone = self.prefs.time_zone.as_deref().and_then(|name| TimeZone::get(name).ok()).unwrap_or_else(TimeZone::system);
         Timestamp::from_millisecond(now).unwrap_or_default().to_zoned(zone)
     }
@@ -361,7 +361,7 @@ impl Push {
         }
         let found = collect(app, &day, until).await;
         let items = arrange(found.items.clone(), &sub.prefs);
-        let payload = text(&found, &items, sub).map(|(title, body)| Payload { title, body, hash: "#/".to_owned(), tag: "morning".to_owned(), always: true });
+        let payload = text(&found, &items, sub).map(|(title, body)| Payload { title, body, hash: "#/".to_owned(), tag: "morning".to_owned(), always: true, silent: false });
         Some((day, payload, found.asked))
     }
 
