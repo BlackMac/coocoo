@@ -7,6 +7,7 @@
 - **Checks**: `cargo test -p <crate> -j 4`, `cargo clippy --workspace --exclude coocoo-desktop
   --all-targets -j 4` (one known warning in `coocoo-core/src/push.rs`), `cd ui && npm run check`, `npm test` (Swarm view, Improver examples, what texts of agents may load),
   `npm run test:browser` after changes to HTML drafts (Chrome and Playwright's WebKit).
+  The desktop app: `. ~/.local/share/coocoo-sysroot/env.sh`, then `cargo test -p coocoo-desktop -j 4`.
   `cargo` may need `export PATH="$HOME/.cargo/bin:$PATH"`. The host has 16 GB: keep `-j 4`.
 - **Trying it out**: `cd ui && npm run build`, `cargo build -p coocoo-cli -j 4`, then
   `COOCOO_HOME=$PWD/target/<name>-home target/debug/coocoo token` (creates the config; never print
