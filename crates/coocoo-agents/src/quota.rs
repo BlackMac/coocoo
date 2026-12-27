@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use coocoo_proto::util::{now_ms, read_json, write_json_atomic};
+use coocoo_proto::util::{now_ms, read_json, write_json_private};
 use coocoo_proto::{AgentPause, AgentSummary, ApiError, ApiResult, ItemKind, QuotaEvent, events};
 use omp_rpc::{Client, PromptStatus};
 use parking_lot::Mutex;
@@ -292,14 +292,9 @@ impl Quota {
         if std::mem::take(&mut locks.moved) {
             self.wake.notify_one();
         }
-        if let Err(err) = write_json_atomic(&self.file, &locks.stored) {
+        // With the key in it others could try which accounts the marks stand for.
+        if let Err(err) = write_json_private(&self.file, &locks.stored) {
             tracing::warn!(%err, "cannot save the limits of the model providers");
-        }
-        #[cfg(unix)]
-        {
-            // With the key in it others could try which accounts the marks stand for.
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.file, std::fs::Permissions::from_mode(0o600));
         }
         result
     }
@@ -419,7 +414,7 @@ impl Agents {
             return;
         }
         for lock in over.iter().filter(|l| l.told.is_some()) {
-            let mut agents = self.concerned(lock, false);
+            let mut agents = self.concerned(lock);
             let title = agent.summary().title;
             if !agents.contains(&title) {
                 agents.insert(0, title);
@@ -434,15 +429,16 @@ impl Agents {
         self.emitter.emit(events::QUOTA_UPDATED, &QuotaEvent { provider: lock.provider.clone(), until: lock.until, agents, over, low: false, pool: None });
     }
 
-    /// Titles of the agents `lock` pauses, with `at_work` also of those that are about to run into it.
-    fn concerned(&self, lock: &Lock, at_work: bool) -> Vec<String> {
+    /// Titles of the agents `lock` pauses, and of those at work on its models: they are about to run
+    /// into it or, once it is over, went on and have no answer yet.
+    fn concerned(&self, lock: &Lock) -> Vec<String> {
         let mut agents: Vec<AgentSummary> = self
             .agents
             .read()
             .values()
             .filter_map(|agent| {
                 let st = agent.state.lock();
-                (st.summary.paused.is_some() || (at_work && st.busy())).then(|| st.summary.clone())
+                (st.summary.paused.is_some() || st.busy() || st.continues).then(|| st.summary.clone())
             })
             .collect();
         agents.retain(|a| split(a.model.as_deref()).is_some_and(|(provider, id)| lock.covers(provider, id)));
@@ -696,7 +692,7 @@ impl Agents {
             self.check_logins(provider);
         }
         for lock in untold {
-            let agents = self.concerned(&lock, true);
+            let agents = self.concerned(&lock);
             if agents.is_empty() {
                 // Known from another host, and nobody here needs it yet.
                 self.quota.edit(|q| q.stored.locks.iter_mut().filter(|l| l.provider == lock.provider && l.since == lock.since).for_each(|l| l.told = None));

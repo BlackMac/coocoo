@@ -36,9 +36,10 @@ impl Shop {
         Shop { home, daemon, ui, project, c, w }
     }
 
-    /// The coordinator hands `w` work whose second half runs into a limit of `hours`.
+    /// The coordinator hands `w` work whose second half runs into a limit of `hours`. That half takes
+    /// so long that others which go on later answer before it.
     async fn interrupted(&mut self, hours: i64) {
-        let steps = json!([{ "mark": "first" }, { "limit": limit(hours) }, { "think": 1 }, { "mark": "second" }]);
+        let steps = json!([{ "mark": "first" }, { "limit": limit(hours) }, { "think": 1 }, { "sleep": 1 }, { "mark": "second" }]);
         let (c, w) = (self.c.clone(), self.w.clone());
         self.ui.result(None, &c, send(None, &w, "followUp", format!("NEWS-1\nRUN {steps}"))).await;
         self.paused(&w).await;
@@ -147,7 +148,7 @@ async fn an_interrupted_turn_goes_on_after_the_limit() {
     assert!(s.ui.chat(None, &c, "assistant").await.contains(&"NEWS-5".to_owned()));
     assert_eq!(s.ui.chat(None, &fresh, "assistant").await, ["NEWS-6"]);
     let told = events.event("quota.updated", |_| true).await;
-    assert!(told["over"] == true && told["agents"].as_array().unwrap().contains(&json!("w")), "{told}");
+    assert!(told["over"] == true && told["agents"].as_array().unwrap().contains(&json!("w")), "who goes on without an answer so far counts: {told}");
     s.daemon.shutdown().await;
 }
 

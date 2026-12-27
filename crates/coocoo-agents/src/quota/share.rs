@@ -11,7 +11,7 @@
 //! - A peer link goes one way: a host asks the ones it is linked to, those it is linked from ask it
 //!   on `quota.changed`. A host without the method is left alone.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use coocoo_proto::insights::current_peer;
@@ -242,7 +242,21 @@ impl Locks {
         }
         let changed = said.key < shared.key;
         if changed {
-            *shared = Shared { key: said.key, mine: Facts { version: shared.mine.version, blocks: Vec::new() }, ..Shared::default() };
+            // What was heard about this host's own logins stays true, under their new marks. The rest
+            // comes again, so what is kept is a little older than it.
+            let ids = self.seen.iter().flat_map(|(provider, seen)| seen.logins.iter().filter_map(move |l| Some((provider, l.id.as_ref()?))));
+            let marks: HashMap<String, String> = ids.map(|(provider, id)| (mark(&shared.key, provider, id), mark(&said.key, provider, id))).collect();
+            let old = std::mem::take(shared);
+            let renamed = |f: Facts| {
+                let blocks = f.blocks.into_iter().filter_map(|b| Some(Block { login: marks.get(&b.login)?.clone(), ..b }));
+                Facts { version: f.version - 1, blocks: blocks.collect() }
+            };
+            *shared = Shared {
+                key: said.key,
+                mine: Facts { version: old.mine.version, blocks: Vec::new() },
+                heard: old.heard.into_iter().map(|(host, facts)| (host, renamed(facts))).collect(),
+                void: old.void.into_iter().filter_map(|(login, since)| Some((marks.get(&login)?.clone(), since))).collect(),
+            };
             self.news = true;
         }
         for (host, facts) in said.hosts {
@@ -376,18 +390,34 @@ mod tests {
         q.active("anthropic", model).map(|l| l.until)
     }
 
+    /// Whoever has the smallest key: the others change theirs at some point.
     #[test]
     fn a_limit_elsewhere_counts_when_it_blocks_every_login_here() {
+        for order in 0..256 {
+            let ranks = [order & 3, order >> 2 & 3, order >> 4 & 3, order >> 6];
+            if (0..4).all(|rank| ranks.contains(&rank)) {
+                a_limit_elsewhere_counts(ranks);
+            }
+        }
+    }
+
+    fn a_limit_elsewhere_counts(ranks: [u32; 4]) {
         let (mut home, mut a, mut b, mut c) = (host(&["x"]), host(&["x"]), host(&["x", "y"]), host(&["z"]));
+        for (q, rank) in [&mut home, &mut a, &mut b, &mut c].into_iter().zip(ranks) {
+            q.stored.shared.key = format!("{rank:040}");
+        }
         blocked(&mut a, "opus", Reach::Provider, 3 * HOUR, 10);
         // Through `home`, whichever way the links go.
         meet(("home", &mut home), ("a", &mut a), 20);
+        assert_eq!(held(&home, "opus"), Some(3 * HOUR));
         meet(("home", &mut home), ("b", &mut b), 20);
+        assert_eq!(held(&home, "opus"), Some(3 * HOUR), "another key frees nobody: {ranks:?}");
         meet(("c", &mut c), ("home", &mut home), 20);
+        assert_eq!(held(&home, "opus"), Some(3 * HOUR), "another key frees nobody: {ranks:?}");
         meet(("home", &mut home), ("a", &mut a), 21);
         meet(("home", &mut home), ("b", &mut b), 21);
         meet(("c", &mut c), ("home", &mut home), 21);
-        assert_eq!((held(&home, "haiku"), held(&b, "opus"), held(&c, "opus")), (Some(3 * HOUR), None, None));
+        assert_eq!((held(&home, "haiku"), held(&b, "opus"), held(&c, "opus")), (Some(3 * HOUR), None, None), "{ranks:?}");
         // `y` is blocked, too, for one tier only: `b` has nothing left for that one, until `y` is back.
         log_in(&mut c, &["y"]);
         blocked(&mut c, "claude-fable-5", Reach::Pool("fable".into()), 2 * HOUR, 30);
