@@ -417,6 +417,7 @@ async fn a_limit_counts_on_every_host_with_the_same_login() {
         }
         // What the hosts keep of each other names no account.
         let kept = std::fs::read_to_string(f.home_a.0.join("data/quota.json")).unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(f.home_a.0.join("data/quota.json")).unwrap().permissions()) & 0o777, 0o600);
         assert!(kept.contains(&b) && !kept.contains("example.com") && !kept.contains("\"one"), "{kept}");
         std::fs::remove_file(f.home_b.0.join("limit")).unwrap();
         f.b.quota_clock_forward(2 * HOUR + 3_000);

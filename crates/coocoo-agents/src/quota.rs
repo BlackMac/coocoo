@@ -295,6 +295,12 @@ impl Quota {
         if let Err(err) = write_json_atomic(&self.file, &locks.stored) {
             tracing::warn!(%err, "cannot save the limits of the model providers");
         }
+        #[cfg(unix)]
+        {
+            // With the key in it others could try which accounts the marks stand for.
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.file, std::fs::Permissions::from_mode(0o600));
+        }
         result
     }
 
@@ -756,7 +762,12 @@ impl Agents {
             return;
         }
         self.handle().spawn(async move {
-            let read = if usage::valid_provider(&provider) { me.usage_of(&provider, JUST_NOW).await.map(|_| ()) } else { Ok(me.logins_read(&provider, None)) };
+            let read = if usage::valid_provider(&provider) {
+                me.usage_of(&provider, JUST_NOW).await.map(|_| ())
+            } else {
+                me.logins_read(&provider, None);
+                Ok(())
+            };
             me.quota.locks.lock().asking.remove(&provider);
             match read {
                 // Known already: only the limits did not see it yet.

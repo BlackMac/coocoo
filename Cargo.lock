@@ -859,6 +859,7 @@ version = "0.27.0"
 dependencies = [
  "base64 0.22.1",
  "coocoo-proto",
+ "hmac",
  "jiff",
  "libc",
  "omp-rpc",
@@ -866,6 +867,7 @@ dependencies = [
  "quick-xml",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
  "unicode-segmentation",

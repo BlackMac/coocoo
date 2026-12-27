@@ -316,10 +316,38 @@ session, whoever sent it (the user, an agent, a report, a schedule, a card).
 9. The user may let one agent go on at once (`agents.resume`), stop it (`agents.abort`: its turn then
    ended as aborted) or give it another model, with which it goes on if that one is free.
 10. The user is told once per limit, with its end and the agents concerned, and once, silently and in place
-   of that message, when work goes on (`quota.updated`); not about limits shorter than 5 minutes.
+   of that message, when work goes on (`quota.updated`); not about limits shorter than 5 minutes. Hosts
+   that share a login each say so. Whoever turns that into notifications (push, the UI, the desktop app)
+   makes one message of it: ends less than 5 minutes apart are the same limit, a further host only
+   changes the message silently, and work goes on once it does on all of them.
+11. A limit also counts on linked hosts with the same login: a host holds a model back when *every* login
+   it has itself is blocked for it, by whichever hosts, until the first of them is free; with one more
+   login it goes on. When the host that ran into the limit goes on, so do the others; an answer from the
+   model here counts more than what others say. A host that was offline learns it when it is linked again.
 
-A paused agent has `AgentSummary.paused` = `{ provider, until, since, turn? }` (Unix ms; `turn`: a turn
-of it was interrupted, else only messages wait) and the status of an agent at work, `running`, or
+*Among linked hosts* (`quota.exchange`): each host publishes which of its logins are blocked, for which
+models, since when and until when, and passes on what it heard, so it does not matter which way the
+links go. A login is named by an HMAC-SHA256 of its account under a random key. The key is made by the
+hosts themselves and only exchanged over links (hosts that meet keep the smaller one), so nobody else
+can find the account out by trying addresses or numbers. Accounts, addresses and the used share never
+leave the host this way. A login for which omp names no account is not compared. Hosts up to 0.27 do
+not know the method and behave as before.
+
+*Short of the limit*, from `omp usage`:
+
+- **Short windows** (less than a day, such as 5 hours): when no login has more than the reserve left
+  (`quota.settings`, 10 % unless changed, 0 switches it off), what starts by itself waits until the
+  window ends: scheduled runs and rounds stay due, and an agent that another agent starts is created but
+  waits with its first prompt (`paused.reserve`; the tool's answer says so). What the user starts or
+  writes, what runs already, messages to existing agents and reports go on. A message from the user or
+  `agents.resume` starts a waiting agent at once.
+- **Longer windows** hold nothing back. The user is told once per window when less than 10 % is left on
+  every login (`quota.updated` with `low`).
+- The numbers lag. Before such a start they are read again when they are older than 3 minutes and half of
+  the window was used, or older than 30 minutes. If omp has no numbers, nothing waits.
+
+A paused agent has `AgentSummary.paused` = `{ provider, until, since, turn?, reserve? }` (Unix ms; `turn`: a turn
+of it was interrupted, else only messages wait; `reserve`: no limit is reached yet) and the status of an agent at work, `running`, or
 `starting` without a process, so clients and hosts that do not know `paused` do not take it for finished.
 Subagents have no pause of their own: their failure is a tool result, and the agent itself pauses at its
 next request.
@@ -1180,6 +1208,9 @@ compare? (default true: also the equally long period before `from`) }`.
 | `insights.swarm` | `{ days (1–90) }` (per host) | `SwarmPart` — the asked host's own part of the Swarm view, see “Swarm” below: `{ from, to, logSince?, logEnabled, agents: [{ id, projectId?, turns, api?, last?, startedBy?: "user" \| "api" \| "agent" \| "schedule" \| "coordinator", parentId? }], messages: [{ from? (absent: the user), to, count }] }` |
 | `insights.events` | `InsightsQuery & { limit? (10 000) }` | `{ events: InsightEvent[], truncated, hosts }` — the recorded log, oldest first, newest `limit` kept |
 | `insights.track` | `{ clientId, device, events: [{ ts, kind ("ui.…"), agentId?, projectId?, cardId?, meta? }] }` | `{}` — client events, recorded by the home daemon (≤ 500 per call; meta values are cut to short strings, numbers and booleans) |
+| `quota.usage` | – (per host) | `QuotaUsage[]` = `{ provider, fetchedAt, windows: UsageCapacity[], held?: { until, reserve? } }` — the providers that agents of this host use and that have windows of time, the shortest first; `held`: agents are held back until then, with `reserve` only what starts by itself. Read at most 5 minutes ago |
+| `quota.settings` | `{ reservePercent? }` (per host) | `{ reservePercent }` — how much of a short window is kept for the user, 0 (nothing) to 90; kept in `quota.json` |
+| `quota.exchange` | `{ key, hosts: { [hostId]: { version, blocks } } }` | the same — only over peer links: what each side knows about blocked logins, see “Exhausted quota” |
 | `insights.settings` | `{ enabled?, retentionDays? }` (per host) | `{ enabled, retentionDays, logSince?, bytes }` — `[insights]` in `config.toml`; switching off drops buffered events |
 | `insights.clear` | – (per host) | same as `insights.settings` — deletes the log files |
 | `insights.analyze` | `{ projectId, from, to, tzOffset, focus? }` (on the project's host) | `AgentSummary` — starts the pattern-analysis agent with a fixed prompt: read the insights with `coocoo_insights`, compare with the code read-only, add 3–7 evidence-backed inbox cards with `kanban_add`, implement nothing. `lastAnalyze` counts its cards and how many left the inbox |
@@ -1343,7 +1374,8 @@ are shown in, with `Connection-Allowlist: ()`, which blocks all connections in b
 | `fleet.mail` | `{ hostId }` — something waits here for agents of that linked host | all (for its daemon) |
 | `improver.updated` | `ImproverState` — the Improver of this host was switched, changed, or its reach did | all |
 | `improver.finding` / `improver.post` / `improver.order` | `Finding` / `ImproverPost` / `ImproverOrder` — new or changed | all |
-| `quota.updated` | `{ provider, until, agents: title[], over }` — a provider's limit pauses the agents of this host until then (Unix ms), or (`over`) they go on, see “Exhausted quota” | all |
+| `quota.updated` | `{ provider, until, agents: title[], over, low?, pool? }` — a provider's limit pauses the agents of this host until then (Unix ms), or (`over`) they go on; `low`: nobody is paused, but less than 10 % is left of a window of days (`pool`: of these models only), see “Exhausted quota” | all |
+| `quota.changed` | `{}` — what this host knows about limits changed: a linked host asks with `quota.exchange` | all |
 | `needs.updated` | `{ need?, alert?, later? }` — an entry of “Needs you” was added, changed or closed (`alert`: it just became urgent), or the whole `later` map changed | all |
 | `forum.thread` | `ForumThread` without its replies — opened, answered, renewed or closed | all |
 | `forum.removed` | `{ id }` — the user deleted the thread | all |

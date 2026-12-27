@@ -417,13 +417,17 @@
     }
     /* Little width: a title gets a second line before it is cut. */
     h1 :global(.ie) {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.25;
+    }
+    /* Not on the button: WebKit then ends a title that just fits with “…”. */
+    h1 :global(.ie > span) {
       display: -webkit-box;
       -webkit-box-orient: vertical;
       -webkit-line-clamp: 2;
       line-clamp: 2;
-      white-space: normal;
-      overflow-wrap: anywhere;
-      line-height: 1.25;
+      overflow: hidden;
     }
   }
   .hot {
