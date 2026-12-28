@@ -192,14 +192,14 @@ impl App {
         *self.shutdown.borrow()
     }
 
-    /// Starts a link for every configured peer.
-    pub fn start_peers(self: &Arc<Self>) {
+    /// The links of the configured peers, not started: known as offline.
+    pub fn load_peers(self: &Arc<Self>) {
         let configs = self.config.lock().peers.clone();
-        let links: Vec<_> = configs.into_iter().map(|cfg| PeerLink::new(self, cfg, true)).collect();
-        for link in &links {
-            link.start();
-        }
-        self.peers.write().extend(links);
+        self.peers.write().extend(configs.into_iter().map(|cfg| PeerLink::new(self, cfg, true)));
+    }
+
+    pub fn start_peers(&self) {
+        self.peers.read().iter().for_each(|link| link.start());
     }
 
     pub fn stop_peers(&self) {

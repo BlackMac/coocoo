@@ -199,7 +199,8 @@ pub(crate) struct Launched {
 }
 
 const PORT_FILE: &str = "DevToolsActivePort";
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Long enough for a host at its limit; one that ends sooner is noticed at once.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Launch Chromium in its own process group and wait for `DevToolsActivePort`.
 pub(crate) async fn launch(exe: &Path, user_data_dir: &Path, headless: bool) -> ApiResult<Launched> {

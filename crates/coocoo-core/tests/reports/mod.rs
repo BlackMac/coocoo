@@ -13,6 +13,16 @@ fn work(n: u32, secs: f64) -> String {
     format!("NEWS-{n}\nRUN [{{\"sleep\": {secs}}}]")
 }
 
+/// The same, until it may go on ([`go`]).
+fn held(n: u32) -> String {
+    format!("NEWS-{n}\nRUN [{{\"until\": \"go-{n}\"}}]")
+}
+
+/// The agents of `home` with [`held`] work `n` answer.
+fn go(home: &Home, n: u32) {
+    home.let_go(&format!("go-{n}"));
+}
+
 pub(super) fn send(host: Option<&str>, agent: &str, mode: &str, message: String) -> Value {
     let mut args = json!({ "agentId": agent, "mode": mode, "message": message });
     if let Some(host) = host {
@@ -75,11 +85,12 @@ async fn an_answer_is_reported_although_the_next_message_waits() {
     let mut s = Shop::new("next").await;
     let (c, d) = (s.c.clone(), s.d.clone());
     // The user's message waits, then those of two owners, one of them for the second time.
-    s.hand(&c, "followUp", work(1, 1.0)).await;
+    s.hand(&c, "followUp", held(1)).await;
     s.say(work(2, 0.1)).await;
     s.hand(&d, "followUp", work(3, 0.1)).await;
     s.hand(&c, "aside", work(4, 0.1)).await;
     s.say(work(5, 0.1)).await;
+    go(&s.home, 1);
     let got = s.got(&d, 1).await;
     assert_eq!(news(&got), [["NEWS-3"]], "{got:?}");
     // Two answers may come in one message, each whole and in order.
@@ -93,9 +104,10 @@ async fn an_answer_is_reported_although_the_next_message_waits() {
 async fn an_answer_from_another_host_is_reported_although_the_next_message_waits() {
     let mut f = Fleet::new("next").await;
     let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
-    f.ui.result(None, &x, send(Some(&b), &c, "followUp", work(1, 1.0))).await;
+    f.ui.result(None, &x, send(Some(&b), &c, "followUp", held(1))).await;
     f.ui.ok(Some(&b), "agents.prompt", json!({ "id": c, "message": work(2, 0.3) })).await;
     f.ui.result(None, &x, send(Some(&b), &c, "followUp", work(3, 0.3))).await;
+    go(&f.home_b, 1);
     // In one message or two, depending on whether the owner is in a turn.
     let deadline = tokio::time::Instant::now() + STEP;
     let got = loop {
@@ -152,8 +164,9 @@ async fn an_answer_survives_a_restart_while_the_next_message_waits() {
 async fn a_crash_is_reported_to_those_whose_message_was_read() {
     let mut s = Shop::new("crash").await;
     let (c, d) = (s.c.clone(), s.d.clone());
-    s.hand(&c, "followUp", "RUN [{\"sleep\": 0.8}, {\"die\": true}]".into()).await;
+    s.hand(&c, "followUp", "RUN [{\"until\": \"go-1\"}, {\"die\": true}]".into()).await;
     s.hand(&d, "followUp", work(2, 0.1)).await;
+    go(&s.home, 1);
     let got = s.got(&c, 1).await;
     assert!(got.len() == 1 && got[0].contains("ended with an error]\n\nError: omp exited unexpectedly"), "{got:?}");
     assert_eq!(news(&s.got(&d, 1).await), [["NEWS-2"]]);
@@ -165,18 +178,25 @@ async fn a_crash_is_reported_to_those_whose_message_was_read() {
 async fn waiting_collects_the_answer_to_ones_own_message() {
     let mut s = Shop::new("wait").await;
     let (c, w) = (s.c.clone(), s.w.clone());
-    s.say(work(1, 1.0)).await;
+    s.say(held(1)).await;
     let wait = json!({ "tool": "coocoo_wait", "args": { "agentId": w, "reason": "result" } });
     let mut steps = send(None, &w, "followUp", work(2, 0.5));
     steps.as_array_mut().unwrap().extend(send(None, &w, "followUp", work(3, 0.1)).as_array().unwrap().clone());
     steps.as_array_mut().unwrap().push(wait);
     s.ui.run(None, &c, steps).await;
-    s.ui.until(None, "agents.get", json!({ "id": w }), |a| a["queuedFollowUp"].is_array() && a["summary"]["status"] == "running").await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    s.say(work(4, 1.5)).await;
+    let outbox = s.home.0.join("data/agents").join(&w).join("outbox.json");
+    let deadline = tokio::time::Instant::now() + STEP;
+    while !std::fs::read_to_string(&outbox).is_ok_and(|text| text.contains("NEWS-2") && text.contains("NEWS-3")) {
+        assert!(tokio::time::Instant::now() < deadline, "both wait");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // It does not wait for this one.
+    s.say(held(4)).await;
+    go(&s.home, 1);
     let said = s.ui.idle(None, &c).await;
     let answer: Value = serde_json::from_str(&said[said.find("{\n").unwrap()..]).unwrap();
     assert_eq!((&answer["text"], &answer["earlierAnswers"]), (&json!("NEWS-3"), &json!(["NEWS-2"])), "{answer}");
+    go(&s.home, 4);
     s.ui.idle(None, &w).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!s.ui.chat(None, &c, "user").await.iter().any(|t| t.starts_with("[Report from")), "collected");
@@ -189,12 +209,14 @@ async fn an_answer_with_work_in_the_background_is_not_the_final_one() {
     let mut s = Shop::new("background").await;
     let c = s.c.clone();
     let flag = s.home.0.join("work/.background");
-    s.hand(&c, "followUp", work(1, 0.8)).await;
+    s.hand(&c, "followUp", held(1)).await;
     std::fs::write(&flag, "").unwrap();
-    s.say(work(2, 0.8)).await;
+    s.say(held(2)).await;
+    go(&s.home, 1);
     let first = s.ui.reports(&c, 1).await;
     assert!(first[0].contains("NEWS-1") && first[0].contains("its next answer about this is reported too"), "{first:?}");
     std::fs::remove_file(flag).unwrap();
+    go(&s.home, 2);
     assert_eq!(news(&s.got(&c, 2).await), [["NEWS-1"], ["NEWS-2"]]);
     s.daemon.shutdown().await;
 }
@@ -204,13 +226,14 @@ async fn an_answer_with_work_in_the_background_is_not_the_final_one() {
 async fn the_owner_learns_that_its_message_was_never_read() {
     let mut s = Shop::new("unread").await;
     let (c, w) = (s.c.clone(), s.w.clone());
-    s.say(work(1, 1.0)).await;
+    s.say(held(1)).await;
     s.hand(&c, "followUp", work(2, 0.1)).await;
     let message = std::fs::read_to_string(s.home.0.join("data/agents").join(&w).join("outbox.json")).unwrap();
     let message: Value = serde_json::from_str(&message).unwrap();
     let text = message[0]["sent"]["text"].as_str().unwrap();
     let removed = s.ui.ok(None, "agents.removeQueued", json!({ "id": w, "queue": "followUp", "message": text })).await;
     assert_eq!(removed["removed"], true);
+    go(&s.home, 1);
     let got = s.got(&c, 1).await;
     assert!(got.len() == 1 && got[0].contains("ended with an error]\n\nError: your message did not reach it"), "{got:?}");
     s.daemon.shutdown().await;

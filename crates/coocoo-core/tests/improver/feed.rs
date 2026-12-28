@@ -148,11 +148,12 @@ async fn an_order_says_what_became_of_it() {
 
     // Busy, it does not have the order yet; then it has, and then it is done. Given and followed on
     // the other host.
-    p.ui.run(None, &i, json!([{ "sleep": 3 }])).await;
+    p.ui.run(None, &i, json!([{ "until": "go-order" }])).await;
     p.ui.until(None, "agents.output", json!({ "id": i }), |o| o["status"] == "running").await;
     let order = p.on_b.ok(Some(&a), "improver.orderAdd", json!({ "text": "Look at the tests.", "postId": post })).await;
     let id = order["id"].as_str().unwrap().to_owned();
     assert!(order.get("takenAt").is_none(), "{order}");
+    p.home_a.let_go("go-order");
     let taken = p.on_b.event("improver.order", |o| o["id"] == json!(id) && o["takenAt"].is_i64()).await;
     assert!(taken.get("doneAt").is_none(), "{taken}");
     p.ui.idle(None, &i).await;

@@ -13,12 +13,12 @@ fn message(host: Option<&str>, agent: &str, message: &str, notice: bool) -> Valu
     steps
 }
 
-/// Hands `NEWS-<n>` to an agent of its own, which takes `secs`. That one works in a directory of its
+/// Hands [`held`] work to an agent of its own. That one works in a directory of its
 /// own below `home`: there its steps survive a restart.
-fn delegated(home: &Home, n: u32, secs: f64) -> String {
+fn delegated(home: &Home, n: u32) -> String {
     let dir = home.0.join(format!("worker-{n}"));
     std::fs::create_dir_all(&dir).unwrap();
-    format!("Task\nRUN {}", json!([{ "tool": "coocoo_spawn", "args": { "prompt": work(n, secs), "title": "worker", "cwd": dir } }]))
+    format!("Task\nRUN {}", json!([{ "tool": "coocoo_spawn", "args": { "prompt": held(n), "title": "worker", "cwd": dir } }]))
 }
 
 /// While the daemon is down: its restart cut off the workers of [`delegated`], which do their steps
@@ -60,11 +60,12 @@ async fn answered(ui: &mut Client, host: Option<&str>, agent: &str, n: u32) {
     ui.idle(host, agent).await;
 }
 
-/// Everything `agent` got, once nothing is owed to it.
-async fn all_reports(ui: &mut Client, agent: &str) -> Vec<String> {
+/// Everything `agent` got, at least `n` reports, once nothing is owed to it.
+async fn all_reports(ui: &mut Client, agent: &str, n: usize) -> Vec<String> {
+    ui.reports(agent, n).await;
     ui.until(None, "agents.get", json!({ "id": agent }), |a| a["summary"].get("awaiting").is_none() && a["summary"]["status"] == "idle").await;
-    // A report may just have been taken in.
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // One too many may be on its way.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     ui.idle(None, agent).await;
     ui.reports(agent, 0).await
 }
@@ -75,12 +76,13 @@ async fn turns(ui: &mut Client, agent: &str) -> usize {
 
 /// `owner` (on the first daemon) sends the coordinator `to`, for whom an agent works, a notice.
 async fn a_notice_stays_one(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str) {
-    ui.ok(host, "agents.prompt", json!({ "id": to, "message": delegated(home, 9, 2.0) })).await;
+    ui.ok(host, "agents.prompt", json!({ "id": to, "message": delegated(home, 9) })).await;
     ui.idle(host, to).await;
     let said = ui.result(None, owner, message(host, to, "The tests moved. NEWS-1", true)).await;
     assert!(said.contains("No answer or report comes back") && !said.contains("reports to you"), "{said}");
     let before = turns(ui, owner).await;
     answered(ui, host, to, 1).await;
+    go(home, 9);
     // Neither its answer nor the result of what goes on there comes back.
     answered(ui, host, to, 9).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -93,7 +95,7 @@ async fn a_notice_stays_one(ui: &mut Client, home: &Home, owner: &str, host: Opt
     // The same without `notice` is work.
     let said = ui.result(None, owner, message(host, to, "NEWS-2", false)).await;
     assert!(said.contains("reports to you by itself"), "{said}");
-    assert_eq!(news(&all_reports(ui, owner).await), [["NEWS-2"]]);
+    assert_eq!(news(&all_reports(ui, owner, 1).await), [["NEWS-2"]]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -108,9 +110,10 @@ async fn a_notice_brings_no_report_and_no_turn() {
     f.stop().await;
 }
 
-/// `owner`'s order is at work at the coordinator `to`: what that says to others stays there.
-async fn other_topics_stay(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str, secs: f64) {
-    ui.result(None, owner, message(host, to, &delegated(home, 7, secs), false)).await;
+/// `owner`'s order is at work at the coordinator `to`, with the [`held`] work 7: what that says to
+/// others stays there.
+async fn other_topics_stay(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str) {
+    ui.result(None, owner, message(host, to, &delegated(home, 7), false)).await;
     // Its answer to the order itself.
     assert!(ui.reports(owner, 1).await[0].contains("its next answer about this is reported too"));
     ui.ok(host, "agents.prompt", json!({ "id": to, "message": "NEWS-1" })).await;
@@ -133,15 +136,17 @@ fn result_came(got: &[String]) {
 async fn answers_about_other_topics_are_not_reported() {
     let mut s = Shop::new("topics").await;
     let (c, d) = (s.c.clone(), s.d.clone());
-    other_topics_stay(&mut s.ui, &s.home, &c, None, &d, 3.0).await;
-    let got = all_reports(&mut s.ui, &c).await;
+    other_topics_stay(&mut s.ui, &s.home, &c, None, &d).await;
+    go(&s.home, 7);
+    let got = all_reports(&mut s.ui, &c, 2).await;
     result_came(&got);
     assert!(got[1].contains("NEWS-7"), "{got:?}");
     s.daemon.shutdown().await;
     let mut f = Fleet::new("topics").await;
     let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
-    other_topics_stay(&mut f.ui, &f.home_b, &x, Some(&b), &c, 3.0).await;
-    let got = all_reports(&mut f.ui, &x).await;
+    other_topics_stay(&mut f.ui, &f.home_b, &x, Some(&b), &c).await;
+    go(&f.home_b, 7);
+    let got = all_reports(&mut f.ui, &x, 2).await;
     result_came(&got);
     assert!(got[1].contains("NEWS-7"), "{got:?}");
     f.stop().await;
@@ -153,16 +158,18 @@ async fn everybody_is_told_of_the_own_order() {
     let mut f = Fleet::new("own").await;
     let (_, e) = f.ui.project(None, &f.home_a, "third").await;
     let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
-    f.ui.result(None, &x, message(Some(&b), &c, &delegated(&f.home_b, 1, 1.5), false)).await;
+    f.ui.result(None, &x, message(Some(&b), &c, &delegated(&f.home_b, 1), false)).await;
     f.ui.reports(&x, 1).await;
-    f.ui.result(None, &e, message(Some(&b), &c, &delegated(&f.home_b, 2, 4.0), false)).await;
+    f.ui.result(None, &e, message(Some(&b), &c, &delegated(&f.home_b, 2), false)).await;
     f.ui.reports(&e, 1).await;
-    let got = all_reports(&mut f.ui, &x).await;
+    go(&f.home_b, 1);
+    let got = all_reports(&mut f.ui, &x, 2).await;
     assert!(got.len() == 2 && got[1].contains("NEWS-1") && got[1].contains("finished its turn]") && got[1].contains(ELSEWHERE), "{got:?}");
     assert_eq!(f.ui.reports(&e, 1).await.len(), 1, "not about its order");
-    let got = all_reports(&mut f.ui, &e).await;
+    go(&f.home_b, 2);
+    let got = all_reports(&mut f.ui, &e, 2).await;
     assert!(got.len() == 2 && got[1].contains("NEWS-2") && !got[1].contains("NEWS-1") && !got[1].contains("(Coocoo:"), "{got:?}");
-    assert_eq!(all_reports(&mut f.ui, &x).await.len(), 2);
+    assert_eq!(all_reports(&mut f.ui, &x, 2).await.len(), 2);
     f.stop().await;
 }
 
@@ -171,30 +178,35 @@ async fn everybody_is_told_of_the_own_order() {
 async fn a_restart_changes_nothing_about_whom_an_answer_is_for() {
     let mut s = Shop::new("kept").await;
     let (c, d) = (s.c.clone(), s.d.clone());
-    other_topics_stay(&mut s.ui, &s.home, &c, None, &d, 3.0).await;
+    other_topics_stay(&mut s.ui, &s.home, &c, None, &d).await;
+    at_work(&s.home, 7).await;
     s.daemon.shutdown().await;
     cut_off(&s.home);
     s.daemon = s.home.start("127.0.0.1:0").await;
     s.ui = Client::connect(&s.daemon).await;
-    result_came(&all_reports(&mut s.ui, &c).await);
+    go(&s.home, 7);
+    result_came(&all_reports(&mut s.ui, &c, 2).await);
     s.daemon.shutdown().await;
 
     let mut f = Fleet::new("kept").await;
     let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
-    other_topics_stay(&mut f.ui, &f.home_b, &x, Some(&b), &c, 3.0).await;
+    other_topics_stay(&mut f.ui, &f.home_b, &x, Some(&b), &c).await;
+    at_work(&f.home_b, 7).await;
     let addr = f.b.local_addr().to_string();
     f.b.shutdown().await;
     cut_off(&f.home_b);
     f.b = f.home_b.start(&addr).await;
     f.ui.online(&b).await;
-    result_came(&all_reports(&mut f.ui, &x).await);
+    go(&f.home_b, 7);
+    result_came(&all_reports(&mut f.ui, &x, 2).await);
     f.stop().await;
 }
 
-/// `to`, which has work of others under way on its own host and on `far`, answers `owner`: in its
+/// `to`, which has work of others under way on its own host (1) and as `far` says (2, on the host of
+/// `far_home`), answers `owner`: in its
 /// turn, and with `coocoo_send` on the way when `sends`. After that `owner` hears nothing more.
-async fn an_answered_message_is_over(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str, far: Value, sends: bool) {
-    ui.ok(host, "agents.prompt", json!({ "id": to, "message": delegated(home, 1, 3.0) })).await;
+async fn an_answered_message_is_over(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str, far: Value, far_home: &Home, sends: bool) {
+    ui.ok(host, "agents.prompt", json!({ "id": to, "message": delegated(home, 1) })).await;
     ui.idle(host, to).await;
     ui.ok(host, "agents.prompt", json!({ "id": to, "message": format!("Task\nRUN {far}") })).await;
     ui.idle(host, to).await;
@@ -202,7 +214,7 @@ async fn an_answered_message_is_over(ui: &mut Client, home: &Home, owner: &str, 
     let reply = send(hello["host"]["id"].as_str().filter(|_| host.is_some()), owner, "followUp", "NEWS-5".into());
     let question = if sends { format!("Two questions\nRUN {reply}") } else { "Tell me when that is done. NEWS-5".to_owned() };
     ui.result(None, owner, message(host, to, &question, false)).await;
-    let got = all_reports(ui, owner).await;
+    let got = all_reports(ui, owner, 1).await;
     assert!(got.len() == 1 && got[0].contains("finished its turn]") && got[0].contains(ELSEWHERE), "{got:?}");
     assert_eq!(got[0].contains("NEWS-5"), !sends, "{got:?}");
     let busy = ui.ok(host, "agents.get", json!({ "id": to })).await;
@@ -210,7 +222,9 @@ async fn an_answered_message_is_over(ui: &mut Client, home: &Home, owner: &str, 
     let before = turns(ui, owner).await;
     assert_eq!(before, if sends { 3 } else { 2 });
     ui.ok(host, "agents.prompt", json!({ "id": to, "message": "NEWS-6" })).await;
-    for n in [6, 1, 2] {
+    answered(ui, host, to, 6).await;
+    for (n, at) in [(1, home), (2, far_home)] {
+        go(at, n);
         answered(ui, host, to, n).await;
     }
     ui.until(host, "agents.get", json!({ "id": to }), |a| a["summary"].get("awaiting").is_none() && a["summary"]["status"] == "idle").await;
@@ -223,16 +237,16 @@ async fn an_answered_message_is_over_while_others_have_work_there() {
     for sends in [true, false] {
         let mut s = Shop::new("over").await;
         let (c, d, w) = (s.c.clone(), s.d.clone(), s.w.clone());
-        let far = send(None, &w, "followUp", work(2, 3.5));
-        an_answered_message_is_over(&mut s.ui, &s.home, &c, None, &d, far, sends).await;
+        let far = send(None, &w, "followUp", held(2));
+        an_answered_message_is_over(&mut s.ui, &s.home, &c, None, &d, far, &s.home, sends).await;
         s.daemon.shutdown().await;
         let mut f = Fleet::new("over").await;
         // Its other work is on the owner's host.
         Client::connect(&f.b).await.link(&f.a.ws_url(), &f.a.token).await;
         let (_, e) = f.ui.project(None, &f.home_a, "third").await;
-        let far = send(Some(&f.a.host_id.clone()), &e, "followUp", work(2, 3.5));
+        let far = send(Some(&f.a.host_id.clone()), &e, "followUp", held(2));
         let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
-        an_answered_message_is_over(&mut f.ui, &f.home_b, &x, Some(&b), &c, far, sends).await;
+        an_answered_message_is_over(&mut f.ui, &f.home_b, &x, Some(&b), &c, far, &f.home_a, sends).await;
         f.stop().await;
     }
 }
@@ -243,12 +257,13 @@ async fn what_an_older_coocoo_left_open_ends() {
     let mut s = Shop::new("left").await;
     let (c, d) = (s.c.clone(), s.d.clone());
     // Older than the message, so nothing of it is for that one.
-    s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": delegated(&s.home, 1, 8.0) })).await;
+    s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": delegated(&s.home, 1) })).await;
     s.ui.idle(None, &d).await;
     s.ui.result(None, &c, message(None, &d, "NEWS-5", false)).await;
     s.ui.reports(&c, 1).await;
-    s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": delegated(&s.home, 2, 3.0) })).await;
+    s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": delegated(&s.home, 2) })).await;
     s.ui.idle(None, &d).await;
+    at_work(&s.home, 1).await;
     at_work(&s.home, 2).await;
     s.daemon.shutdown().await;
     // As 0.26.0 wrote it: still owed, and not noted what is for whom.
@@ -268,7 +283,8 @@ async fn what_an_older_coocoo_left_open_ends() {
     s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": "NEWS-6" })).await;
     answered(&mut s.ui, None, &d, 6).await;
     assert_eq!(s.ui.reports(&c, 1).await.len(), 1, "the later work may be for it");
-    let got = all_reports(&mut s.ui, &c).await;
+    go(&s.home, 2);
+    let got = all_reports(&mut s.ui, &c, 2).await;
     assert!(got.len() == 2 && got[1].contains(LEFT_OUT) && !got[1].contains("NEWS-"), "{got:?}");
     assert_eq!(s.ui.ok(None, "agents.get", json!({ "id": d })).await["summary"]["awaiting"].as_array().map(Vec::len), Some(1));
     s.daemon.shutdown().await;

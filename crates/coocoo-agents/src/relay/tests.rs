@@ -65,8 +65,13 @@ pub(crate) struct Omp {
 }
 
 impl Omp {
+    /// `None`: nothing came for long, even on a busy machine.
     pub(crate) fn next(&self) -> Option<Value> {
-        self.frames.recv_timeout(Duration::from_millis(500)).ok()
+        self.frames.recv_timeout(Duration::from_secs(20)).ok()
+    }
+
+    pub(crate) fn gets_nothing(&self) -> bool {
+        self.frames.recv_timeout(Duration::from_millis(500)).is_err()
     }
 }
 
@@ -362,7 +367,7 @@ async fn the_first_answer_wins() {
     assert!(late.is_err());
     assert!(agents.answer_for_user("c", Manages::Project, "w", "q1", json!({ "value": "staging" })).is_err());
     assert_eq!(omp.next().unwrap()["value"], "prod");
-    assert!(omp.next().is_none(), "answered once");
+    assert!(omp.gets_nothing(), "answered once");
     assert_eq!(reports(&c)[0].text.as_deref(), Some("The user answered the request you passed on in its own chat: prod"));
 
     // The other way round: the copy first, the original's chat second.
@@ -372,7 +377,7 @@ async fn the_first_answer_wins() {
     agents.handle_method("agents.respond", json!({ "id": "c", "requestId": copy, "response": { "cancelled": true } })).await.unwrap();
     assert!(agents.handle_method("agents.respond", json!({ "id": "w", "requestId": "q2", "response": { "value": "prod" } })).await.is_err());
     assert_eq!(omp.next().unwrap()["cancelled"], true);
-    assert!(omp.next().is_none());
+    assert!(omp.gets_nothing());
     let _ = std::fs::remove_dir_all(root);
 }
 

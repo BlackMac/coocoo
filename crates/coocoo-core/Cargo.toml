@@ -45,5 +45,6 @@ http-body-util = "0.1"
 jiff = "0.2"
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 ece = { version = "2.2", default-features = false, features = ["serializable-keys", "backend-test-helper"] }
 rusqlite = { version = "0.40", features = ["bundled"] }

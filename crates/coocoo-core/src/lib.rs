@@ -107,6 +107,8 @@ impl Daemon {
         let host_id = config.host_id.clone();
         let token = config.token.clone();
         let app = App::new(paths, config, emitter.clone(), Subsystems { workspace, stats, terminals, agents, browser, insights }, listen_state);
+        // Before the agents ask for the linked hosts: with none they would settle for this one.
+        app.load_peers();
         app.agents.set_orchestrator(Arc::new(Orch {
             app: Arc::downgrade(&app),
             host_id: host_id.clone(),

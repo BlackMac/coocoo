@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use coocoo_core::{Daemon, DaemonOptions, ListenOverride};
+use coocoo_core::Daemon;
 use coocoo_proto::{Paths, util};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
 mod circles;
+mod common;
 mod feed;
 mod pages;
 mod improver;
@@ -26,7 +27,7 @@ const STEP: Duration = Duration::from_secs(20);
 
 /// An omp whose “model” does what a line `RUN [steps]` of the prompt says, in order:
 /// `{"tool", "args"}` calls a host tool, `{"ask": {select payload}}` opens a dialog, `{"sleep"}`
-/// waits, `{"die"}` ends the process, `{"later": [secs, text]}` leaves a job running whose result it says by
+/// waits, `{"until": name}` does until there is a file `name` next to the script ([`Home::let_go`]), `{"die"}` ends the process, `{"later": [secs, text]}` leaves a job running whose result it says by
 /// itself then; a line `SAY <text>` has it say that. Its answer is what the steps returned, one per line, else every `NEWS-<n>` in the prompt,
 /// or `ok`. Told that a restart cut it off, it does the steps again. While a file `.background` is
 /// in its directory it has jobs running. What it was started with and
@@ -137,7 +138,8 @@ def until(kind, rid):
 def step(s):
     global n, dialog, job
     if "later" in s:
-        job = (time.time() + s["later"][0], s["later"][1])
+        after, text = s["later"]
+        job = (after if isinstance(after, str) else time.time() + after, text)
         return None
     n += 1
     rid = "s%d" % n
@@ -161,6 +163,10 @@ def step(s):
             else:
                 later.append(msg)
         return None
+    if "until" in s:
+        while not os.path.exists(os.path.join(HERE, s["until"])):
+            step({"sleep": 0.05})
+        return None
     if "die" in s:
         os._exit(3)
     if "ask" in s:
@@ -183,9 +189,12 @@ while True:
         if not job:
             handle(read())
             continue
+        named = isinstance(job[0], str)
         try:
-            handle(read(max(job[0] - time.time(), 0.001)))
+            handle(read(0.05 if named else max(job[0] - time.time(), 0.001)))
         except lines_queue.Empty:
+            if named and not os.path.exists(os.path.join(HERE, job[0])):
+                continue
             text, job = job[1], None
             n += 1
             send({"type": "agent_start"})
@@ -288,9 +297,13 @@ impl Home {
         Home(dir)
     }
 
+    /// Agents at a step `{"until": name}` go on.
+    fn let_go(&self, name: &str) {
+        std::fs::write(self.0.join(name), "").unwrap();
+    }
+
     async fn start(&self, listen: &str) -> Arc<Daemon> {
-        let listen = ListenOverride::CommandLine(listen.parse().unwrap());
-        Daemon::start(DaemonOptions { paths: Paths::under(self.0.clone()), listen: Some(listen) }).await.unwrap()
+        common::start(Paths::under(self.0.clone()), listen).await
     }
 }
 
@@ -305,6 +318,8 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<T
 struct Client {
     ws: Ws,
     next: u64,
+    /// The events that came while the latest request was under way: often those it caused.
+    seen: Vec<Value>,
 }
 
 impl Client {
@@ -320,13 +335,14 @@ impl Client {
     }
 
     async fn open(url: &str) -> Client {
-        Client { ws: tokio_tungstenite::connect_async(url).await.unwrap().0, next: 1 }
+        Client { ws: tokio_tungstenite::connect_async(url).await.unwrap().0, next: 1, seen: Vec::new() }
     }
 
     async fn request(&mut self, mut frame: Value) -> Result<Value, Value> {
         let id = self.next;
         self.next += 1;
         frame["id"] = json!(id);
+        self.seen.clear();
         self.ws.send(Message::Text(frame.to_string().into())).await.unwrap();
         let wait = async {
             loop {
@@ -337,6 +353,9 @@ impl Client {
                         Some(err) => Err(err.clone()),
                         None => Ok(got["result"].clone()),
                     };
+                }
+                if got["event"].is_string() {
+                    self.seen.push(got);
                 }
             }
         };
@@ -404,13 +423,19 @@ impl Client {
         }
     }
 
-    /// The data of the next event `name` that `wanted` accepts (after `system.subscribe`).
+    /// The data of the next event `name` since the latest request was sent that `wanted` accepts
+    /// (after `system.subscribe`).
     async fn event(&mut self, name: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+        let fits = |event: &Value| event["event"] == name && wanted(&event["data"]);
+        if let Some(at) = self.seen.iter().position(fits) {
+            return self.seen.drain(..=at).next_back().unwrap()["data"].take();
+        }
+        self.seen.clear();
         let wait = async {
             loop {
                 let Message::Text(text) = self.ws.next().await.expect("socket closed").unwrap() else { continue };
                 let event: Value = serde_json::from_str(text.as_str()).unwrap();
-                if event["event"] == name && wanted(&event["data"]) {
+                if fits(&event) {
                     return event["data"].clone();
                 }
             }
@@ -1918,17 +1943,20 @@ async fn a_report_from_another_host_arrives_once() {
     assert!(asked[0].contains("passes your final answer"));
 
     // The link breaks while the other works.
-    f.ui.result(None, &x, send(&f.c, json!([{ "sleep": 1.0 }]))).await;
+    let mut on_b = Client::connect(&f.b).await;
+    f.ui.result(None, &x, send(&f.c, json!([{ "until": "go-link" }]))).await;
     f.link.send_replace(false);
-    tokio::time::sleep(Duration::from_millis(1800)).await;
+    f.home_b.let_go("go-link");
+    on_b.idle(None, &f.c).await;
     assert_eq!(f.ui.reports(&x, 1).await.len(), 1);
     f.link.send_replace(true);
     assert_eq!(f.ui.reports(&x, 2).await.len(), 2);
 
     // The owner's daemon restarts meanwhile.
-    f.ui.result(None, &x, send(&f.c, json!([{ "sleep": 1.0 }]))).await;
+    f.ui.result(None, &x, send(&f.c, json!([{ "until": "go-owner" }]))).await;
     f.a.shutdown().await;
-    tokio::time::sleep(Duration::from_millis(1800)).await;
+    f.home_b.let_go("go-owner");
+    on_b.idle(None, &f.c).await;
     f.a = f.home_a.start("127.0.0.1:0").await;
     f.ui = Client::connect(&f.a).await;
     assert_eq!(f.ui.reports(&x, 3).await.len(), 3);
@@ -1944,8 +1972,10 @@ async fn a_report_from_another_host_arrives_once() {
     f.ui.until(Some(&b), "agents.get", json!({ "id": f.c }), |a| a["summary"]["status"] == "idle").await;
 
     // A coordinator that hands the work on is not finished yet.
-    let spawn = json!([{ "tool": "coocoo_spawn", "args": { "prompt": "RUN [{\"sleep\": 0.8}]", "title": "worker" } }]);
+    let spawn = json!([{ "tool": "coocoo_spawn", "args": { "prompt": "RUN [{\"until\": \"go-worker\"}]", "title": "worker" } }]);
     f.ui.result(None, &x, send(&f.c, spawn)).await;
+    f.ui.reports(&x, 5).await;
+    f.home_b.let_go("go-worker");
     let reports = f.ui.reports(&x, 6).await;
     assert!(reports[4].contains("agents still work on this"), "{}", reports[4]);
     assert!(reports[5].contains("finished its turn]"), "{}", reports[5]);

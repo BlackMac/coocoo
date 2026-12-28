@@ -13,6 +13,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::{self, Message};
 
+mod common;
+
 const STEP: Duration = Duration::from_secs(20);
 
 struct TempHome(PathBuf);
@@ -43,7 +45,7 @@ impl Drop for TempHome {
 }
 
 async fn start(home: &TempHome, listen: &str) -> Arc<Daemon> {
-    Daemon::start(DaemonOptions { paths: home.paths(), listen: Some(coocoo_core::ListenOverride::CommandLine(listen.parse().unwrap())) }).await.unwrap()
+    common::start(home.paths(), listen).await
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -62,6 +64,10 @@ impl Client {
     }
 
     async fn call(&mut self, host: Option<&str>, method: &str, params: Value) -> Result<Value, Value> {
+        self.call_within(STEP, host, method, params).await
+    }
+
+    async fn call_within(&mut self, limit: Duration, host: Option<&str>, method: &str, params: Value) -> Result<Value, Value> {
         let id = self.next;
         self.next += 1;
         let mut req = json!({ "id": id, "method": method, "params": params });
@@ -82,7 +88,7 @@ impl Client {
                 }
             }
         };
-        tokio::time::timeout(STEP, wait).await.unwrap_or_else(|_| panic!("{method} timed out"))
+        tokio::time::timeout(limit, wait).await.unwrap_or_else(|_| panic!("{method} timed out"))
     }
 
     async fn next_frame(&mut self) -> Value {
@@ -917,8 +923,9 @@ async fn remote_browser_stream() {
     let mut viewer2 = Client::connect(&a).await;
     viewer1.call(None, "hosts.add", json!({ "kind": "direct", "url": b.ws_url(), "token": b.token })).await.unwrap();
 
+    // It starts the browser.
     let tab = viewer1
-        .call(Some(&b_id), "browser.open", json!({ "profile": "default", "url": format!("http://{}/", b.local_addr()) }))
+        .call_within(Duration::from_secs(45), Some(&b_id), "browser.open", json!({ "profile": "default", "url": format!("http://{}/", b.local_addr()) }))
         .await
         .unwrap();
     let target_id = tab["targetId"].as_str().unwrap().to_owned();

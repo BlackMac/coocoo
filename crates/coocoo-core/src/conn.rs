@@ -28,6 +28,8 @@ const MAX_GIT: usize = 16;
 const WRITE_BATCH: usize = 64;
 const PING_EVERY: Duration = Duration::from_secs(30);
 const DEAD_AFTER_MS: i64 = 90_000;
+/// How long a connection over an address that went away is kept for the answers it still waits for.
+const LAST_ANSWERS: Duration = Duration::from_secs(10);
 
 pub(crate) async fn run(app: Arc<App>, socket: WebSocket, scope_local: bool, addr: ConnAddr) {
     let id = app.next_conn_id();
@@ -45,22 +47,25 @@ pub(crate) async fn run(app: Arc<App>, socket: WebSocket, scope_local: bool, add
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut shutdown = app.shutdown.subscribe();
     let mut bound = app.listen.bound.subscribe();
+    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     tracing::debug!(conn = id, "connection opened");
 
     tokio::select! {
         _ = write_loop(&mut ws_tx, &mut rx, &last_seen) => {}
-        _ = read_loop(&app, &mut ws_rx, &sink, &state, &last_seen) => {}
+        _ = read_loop(&app, &mut ws_rx, &sink, &state, &last_seen, &permits) => {}
         _ = forward_bus(bus, &sink, &state, &app.resync) => {}
         _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => {
             let _ = tokio::time::timeout(Duration::from_secs(1), ws_tx.send(Message::Close(None))).await;
         }
         // Network access was switched off: connections over the address that went away end
-        // (after the switch's own reply had a moment to go out).
+        // (once what they asked for is answered, the switch itself too, and had a moment to go out).
         _ = async {
             let _ = bound.wait_for(|bound| !crate::network::covers(*bound, addr.local)).await;
+            let _ = tokio::time::timeout(LAST_ANSWERS, permits.acquire_many(MAX_IN_FLIGHT as u32)).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
         } => {
             tracing::info!(conn = id, local = %addr.local, "closing connection: the daemon no longer listens there");
+            let _ = tokio::time::timeout(Duration::from_secs(1), ws_tx.send(Message::Close(None))).await;
         }
     }
     app.conn_closed(id);
@@ -121,8 +126,8 @@ async fn read_loop(
     sink: &ConnSink,
     state: &Arc<ConnState>,
     last_seen: &AtomicI64,
+    permits: &Arc<Semaphore>,
 ) {
-    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let git = Arc::new(Semaphore::new(MAX_GIT));
     // The last `agents.prompt` per agent; it is over when its sender is dropped.
     let mut prompts: HashMap<(Option<String>, String), oneshot::Receiver<()>> = HashMap::new();

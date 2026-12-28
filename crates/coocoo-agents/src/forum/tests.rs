@@ -285,7 +285,7 @@ async fn a_mention_reaches_a_working_agent_and_waits_for_an_idle_one() {
     let frame = busy_omp.next().expect("the working agent is told");
     assert_eq!((frame["type"].as_str(), frame["streamingBehavior"].as_str()), (Some("prompt"), Some("aside")));
     assert!(frame["message"].as_str().unwrap().contains("Who knows the scheduler?"));
-    assert!(idle_omp.next().is_none(), "nothing is sent to the idle agent");
+    assert!(idle_omp.gets_nothing(), "nothing is sent to the idle agent");
     {
         let st = idle.state.lock();
         assert!(!st.busy() && st.summary.status == AgentStatus::Idle && st.mentions.len() == 1);

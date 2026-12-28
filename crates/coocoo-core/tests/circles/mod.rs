@@ -44,11 +44,18 @@ async fn goes_round_once(ui: &mut Client, places: &[(Option<&str>, &Home)], tag:
     for (host, id) in &circle {
         ui.until(*host, "agents.get", json!({ "id": id }), |a| a["summary"].get("awaiting").is_none() && a["summary"]["status"] == "idle").await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let before = count(ui, &circle).await;
-    assert!(before <= (if disturbed { 8 } else { 6 }) * circle.len(), "{tag}: {before} reports");
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert_eq!(count(ui, &circle).await, before, "{tag}: the reports go on");
+    // The last ones may be on their way: until none came for a while.
+    let deadline = tokio::time::Instant::now() + STEP;
+    let (mut before, mut since) = (0, tokio::time::Instant::now());
+    while since.elapsed() < Duration::from_millis(1500) {
+        let n = count(ui, &circle).await;
+        assert!(n <= (if disturbed { 8 } else { 6 }) * circle.len(), "{tag}: {n} reports");
+        assert!(tokio::time::Instant::now() < deadline, "{tag}: the reports go on");
+        if n != before {
+            (before, since) = (n, tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn reports(ui: &mut Client, host: Option<&str>, id: &str) -> Vec<String> {

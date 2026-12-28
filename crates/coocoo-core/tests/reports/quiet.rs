@@ -15,9 +15,9 @@ fn hand_out(home: &Home, messages: &[String]) -> Value {
     json!(steps)
 }
 
-/// Says `text` after `secs`; in the report a coordinator does what such a line tells it, too.
-fn says(text: &str, secs: f64) -> String {
-    format!("SAY {text}\nRUN [{{\"sleep\": {secs}}}]")
+/// Says `text` once `n` may ([`go`]); in the report a coordinator does what such a line tells it, too.
+fn says(text: &str, n: u32) -> String {
+    format!("SAY {text}\nRUN [{{\"until\": \"go-{n}\"}}]")
 }
 
 /// The agent's answers in order, each with the number of reports when it is quiet. What is quiet
@@ -58,16 +58,20 @@ fn of<'a>(answers: &'a [(String, Option<u64>)], part: &str) -> &'a Option<u64> {
 async fn interim_reports_are_quiet_and_what_the_user_waits_for_is_not() {
     let mut s = Shop::new("quiet").await;
     let d = s.d.clone();
-    let order = hand_out(&s.home, &[work(1, 0.5), work(2, 1.5), work(3, 5.0)]);
+    let order = hand_out(&s.home, &[held(1), held(2), held(3)]);
     s.ui.run(None, &d, order).await;
-    answered(&mut s.ui, None, &d, "NEWS-2").await;
+    for n in [1, 2] {
+        go(&s.home, n);
+        answered(&mut s.ui, None, &d, &format!("NEWS-{n}")).await;
+    }
     s.ui.ok(None, "agents.prompt", json!({ "id": d, "message": "How far are you? NEWS-9" })).await;
     // Another order, which is done before the first one.
     answered(&mut s.ui, None, &d, "NEWS-9").await;
     let other = hand_out(&s.home, &[work(4, 0.2)]);
     s.ui.run(None, &d, other).await;
     let got = answered(&mut s.ui, None, &d, "NEWS-4").await;
-    assert!(!got.iter().any(|(text, _)| text.contains("NEWS-3")), "too slow: {got:?}");
+    assert!(!got.iter().any(|(text, _)| text.contains("NEWS-3")), "{got:?}");
+    go(&s.home, 3);
     let got = answered(&mut s.ui, None, &d, "NEWS-3").await;
     assert_eq!(got[0].1, None, "the answer to the order");
     assert_eq!((of(&got, "NEWS-1"), of(&got, "NEWS-2")), (&Some(1), &Some(1)), "{got:?}");
@@ -90,17 +94,26 @@ async fn what_may_need_the_user_is_never_quiet() {
     let ask = json!([{ "ask": { "title": "Which color?", "options": ["red", "blue"] } }]);
     // One after the other, while the first agent works on the same order all the time.
     let messages = [
-        work(8, 15.0),
-        "RUN [{\"sleep\": 0.1}, {\"die\": true}]".to_owned(),
-        says("SAY Which one, A or B?", 1.0),
-        says(&format!("RUN {entry}"), 2.0),
-        says(&format!("RUN {ask}"), 3.0),
-        work(5, 5.5),
+        held(8),
+        "RUN [{\"until\": \"go-1\"}, {\"die\": true}]".to_owned(),
+        says("SAY Which one, A or B?", 2),
+        says(&format!("RUN {entry}"), 3),
+        says(&format!("RUN {ask}"), 4),
+        held(5),
     ];
     let steps = hand_out(&s.home, &messages);
     s.ui.run(None, &d, steps).await;
+    go(&s.home, 1);
+    s.ui.reports(&d, 1).await;
+    for (n, part) in [(2, "Which one"), (3, "Added to the user's list")] {
+        go(&s.home, n);
+        answered(&mut s.ui, None, &d, part).await;
+    }
+    go(&s.home, 4);
     let request = s.ui.request_in(None, &d).await;
     s.ui.ok(None, "agents.respond", json!({ "id": d, "requestId": request["id"], "response": { "value": "blue" } })).await;
+    answered(&mut s.ui, None, &d, "answer: blue").await;
+    go(&s.home, 5);
     let got = answered(&mut s.ui, None, &d, "NEWS-5").await;
     assert_eq!(of(&got, "NEWS-5"), &Some(1), "{got:?}");
     assert_eq!(got.iter().filter(|(_, quiet)| quiet.is_some()).count(), 1, "{got:?}");
@@ -117,8 +130,11 @@ async fn what_may_need_the_user_is_never_quiet() {
 async fn reports_from_another_host_are_quiet_until_the_result() {
     let mut f = Fleet::new("quiet").await;
     let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
-    let task = hand_out(&f.home_b, &[work(1, 1.0), work(2, 3.0)]);
+    let task = hand_out(&f.home_b, &[held(1), held(2)]);
     f.ui.run(None, &x, send(Some(&b), &c, "followUp", format!("Task\nRUN {task}"))).await;
+    go(&f.home_b, 1);
+    answered(&mut f.ui, None, &x, "NEWS-1").await;
+    go(&f.home_b, 2);
     let there = answered(&mut f.ui, Some(&b), &c, "NEWS-2").await;
     assert_eq!((of(&there, "NEWS-1"), of(&there, "NEWS-2")), (&Some(1), &None), "{there:?}");
     let here = answered(&mut f.ui, None, &x, "NEWS-2").await;

@@ -477,7 +477,9 @@ async fn it_picks_the_host_with_room() {
     }
     p.on_b.until(None, "improver.get", json!({}), |s| s["role"]["hostId"] == json!(b)).await;
     let i = p.on_b.ok(None, "improver.get", json!({})).await["role"]["agentId"].as_str().unwrap().to_owned();
-    assert!(p.on_b.chat(None, &i, "notice").await.join("\n").contains("Came from imp-host-a"));
+    // Notices are written in the background.
+    let came = |page: &Value| page["items"].as_array().unwrap().iter().any(|i| i["kind"] == "notice" && i["text"].as_str().unwrap().contains("Came from imp-host-a"));
+    p.on_b.until(None, "agents.timeline", json!({ "id": i, "limit": 2000 }), came).await;
     p.stop().await;
 }
 
