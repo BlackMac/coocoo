@@ -879,6 +879,10 @@ impl Agents {
             store.set_home(home.clone())?;
             home
         };
+        if self.improver_rule_apply()? {
+            let me = self.clone();
+            self.handle().spawn(async move { me.sync_hosts(Lead::Improver).await });
+        }
         let rules = self.coordinator_rules(&home.project_id).await?.text;
         let differ = if rules.trim() == bundle.rules.trim() { "" } else { " The rules there were changed since the copy this host started with; the ones here count, the others stay in its folder there." };
         if let Some(agent) = self.coordinator(&home.project_id).ok().and_then(|c| self.get(&c.agent_id).ok()) {

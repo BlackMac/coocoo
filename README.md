@@ -176,7 +176,9 @@ Stats tab itself reads omp's own `~/.omp/stats.db` (read-only); its frustration 
 prompt texts from there, only of prompts a person wrote; prompts through the API, where Coocoo
 cannot tell a person from a program, are counted apart. For tool errors by omp version (agents ask
 with `coocoo_insights`), Coocoo also reads omp's session files, but keeps only versions, call ids
-and a rough class per error in `<data dir>/insights/tool-facts.json`.
+and a rough class per error in `<data dir>/insights/tool-facts.json`. How often you only agreed to what
+an agent asked (`decisions` there) is counted anew from the chats each time; agents that ask for it see
+short excerpts, nothing of it is stored.
 
 ## Project actions
 
@@ -423,6 +425,14 @@ Until you do, there is no agent, nothing runs, and nothing about it stands in an
   round. An order in the field at the top wakes it at once; below it stands what became of it. Off, or
   while its host is out of reach, the posts stay readable. The bar shows costs, agents at work and
   memory; `?` is unknown, `≥` means a host is missing.
+- **Fewer needless questions:** it counts how often you only answer “yes, do as you say”, in chats, dialogs
+  and *Needs you*, sets apart what is yours to decide anyway (releases, publishing, deletions, money,
+  access, safety), and reads the rest. When harmless ones pile up, it proposes a short rule in the feed
+  that lets agents decide those themselves. You see the exact text and accept or decline it; in no mode
+  does it put a rule in force itself. An accepted rule goes to Coocoo's agents on all linked hosts with
+  their next start, while the Improver is on. It is written into no file, so `~/.omp/agent/AGENTS.md` stays
+  as it is, and you can end it in the feed or in Config. Two weeks later the Improver counts again, also how
+  often you took back what an agent had decided.
 - **Its host:** with several linked hosts you pick one, or *Automatic*. Then Coocoo compares free memory,
   load and how often each host was off or asleep over the last days, and says in one sentence where it
   runs and why. It moves only for a lasting reason, once a week at most, never while it works, and takes

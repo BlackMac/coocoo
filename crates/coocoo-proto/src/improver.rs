@@ -321,6 +321,29 @@ pub enum Reaction {
     Less,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleState {
+    /// Waits for the user.
+    Proposed,
+    /// In force while the Improver is on; one at most.
+    Accepted,
+    Declined,
+    /// It was in force until the user ended it or accepted another one.
+    Ended,
+}
+
+/// A rule for all agents that the Improver proposes and only the user puts in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostRule {
+    /// Word for word what the agents get.
+    pub text: String,
+    pub state: RuleState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<i64>,
+}
+
 /// A post of the Improver for the user (also the payload of `improver.post`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -343,6 +366,8 @@ pub struct ImproverPost {
     /// The finding it is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<PostRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<Reaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -149,6 +149,18 @@
     }
   }
 
+  async function endRule() {
+    busy = true;
+    try {
+      await fleet.call('improver.rule', { accept: false }, hostId);
+      ui.toast('success', 'The rule is no longer in force', 'Agents start without it from now on.');
+    } catch (err) {
+      ui.error('Could not end the rule', err);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function runNow() {
     if (!home) return;
     running = true;
@@ -255,6 +267,15 @@
           {NO_LOCK}
         </span>
       </fieldset>
+
+      {#if known?.role?.rule}
+        <div class="field">
+          <span>Rule for all agents</span>
+          <blockquote>{known.role.rule}</blockquote>
+          <span class="hint">You accepted it in the feed. Every agent of the linked hosts gets it with its instructions while the Improver is on.</span>
+          <span class="acts"><button class="btn sm" type="button" disabled={busy} onclick={endRule}>End this rule</button></span>
+        </div>
+      {/if}
 
       {#if choosable && hosts}
         <fieldset class="modes" disabled={!enabled || moving?.state === 'paused'}>
@@ -411,6 +432,15 @@
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 8px;
+  }
+  blockquote {
+    margin: 0;
+    padding: 9px 12px;
+    border-radius: var(--r);
+    background: var(--bg-2);
+    font-size: var(--fs-sm);
+    white-space: pre-line;
+    overflow-wrap: anywhere;
   }
   .modes input {
     flex: none;

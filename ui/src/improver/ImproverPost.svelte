@@ -7,6 +7,7 @@
 <script lang="ts">
   import { fleet } from '../lib/fleet.svelte';
   import { foreignImages } from '../lib/foreignImages';
+  import { dateTime } from '../lib/format';
   import { renderMarkdown } from '../lib/markdown';
   import { ThumbsDown, ThumbsUp } from '../lib/icons';
 
@@ -18,6 +19,8 @@
     problem,
     onearlier,
     onreact,
+    onrule,
+    deciding,
     onorder,
     demo,
   }: {
@@ -30,6 +33,9 @@
     onearlier?: (id: string) => void;
     /** Absent: it cannot be changed now. */
     onreact?: (reaction: 'more' | 'less') => void;
+    /** The user's word on the rule it proposes. Absent: it cannot be given now. */
+    onrule?: (accept: boolean) => void;
+    deciding?: boolean;
     onorder?: () => void;
     /** Shown in the introduction: not a post of the feed, so nothing can be done with it. */
     demo?: { label?: string; where: string };
@@ -76,6 +82,31 @@
     </figure>
   {/if}
   <p class="text">{post.text}</p>
+  {#if post.rule}
+    {@const { text, state, decidedAt } = post.rule}
+    <section class="rule" aria-label="Proposed rule">
+      <p class="hint">
+        {#if state === 'proposed'}Every agent would get exactly this with its instructions:
+        {:else if state === 'accepted'}In force{decidedAt ? ` since ${dateTime(decidedAt)}` : ''}. Every agent gets this with its instructions:
+        {:else if state === 'declined'}You declined this rule:
+        {:else}No longer in force{decidedAt ? ` since ${dateTime(decidedAt)}` : ''}:{/if}
+      </p>
+      <blockquote>{text}</blockquote>
+      <div class="acts">
+        {#if state === 'accepted'}
+          <button class="btn sm" type="button" disabled={!onrule || deciding} onclick={() => onrule?.(false)}>End this rule</button>
+        {:else}
+          <button class="btn sm" class:primary={state === 'proposed'} type="button" disabled={!onrule || deciding} onclick={() => onrule?.(true)}>
+            {state === 'proposed' ? 'Accept rule' : 'Accept after all'}
+          </button>
+          {#if state === 'proposed'}<button class="btn sm" type="button" disabled={!onrule || deciding} onclick={() => onrule?.(false)}>Decline</button>{/if}
+        {/if}
+      </div>
+      {#if state === 'proposed' || state === 'accepted'}
+        <p class="hint">For Coocoo's agents on all linked hosts, from their next start, while the Improver is on. It is written into no file of yours, and you can end it here or in Config.</p>
+      {/if}
+    </section>
+  {/if}
   {#if post.details}
     {@const html = renderMarkdown(post.details)}
     <details>
@@ -235,6 +266,24 @@
   }
   .text {
     font-size: 14px;
+    line-height: 1.5;
+    white-space: pre-line;
+  }
+  .rule {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: var(--r);
+    background: var(--soft);
+  }
+  .rule .hint {
+    color: var(--text-2);
+  }
+  blockquote {
+    margin: 0;
+    padding-left: 10px;
+    border-left: 2px solid var(--tone);
     line-height: 1.5;
     white-space: pre-line;
   }

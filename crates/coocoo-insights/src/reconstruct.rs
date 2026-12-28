@@ -42,7 +42,7 @@ pub fn events(input: &Input) -> Vec<InsightEvent> {
             || a.prompt_ts.iter().any(|t| sink.span.contains(t));
         // Timelines can be large; an agent without activity in the window has nothing to add.
         if active {
-            for item in timeline(&input.agents_dir.join(&a.id).join("timeline.jsonl")) {
+            for item in items(&input.agents_dir.join(&a.id).join("timeline.jsonl"), wanted) {
                 timeline_events(&mut sink, a, item);
             }
         }
@@ -121,9 +121,9 @@ fn agent_events(sink: &mut Sink, a: &AgentFacts) {
     }
 }
 
-/// The items of a timeline file that can stand for an event, last version per id, in `seq`
-/// order. Missing or unreadable files and lines are skipped.
-fn timeline(path: &Path) -> Vec<TimelineItem> {
+/// The items of a timeline file on `wanted` lines, last version per id, in `seq` order. Missing
+/// or unreadable files and lines are skipped.
+pub(crate) fn items(path: &Path, mut wanted: impl FnMut(&[u8]) -> bool) -> Vec<TimelineItem> {
     let Ok(file) = File::open(path) else {
         return Vec::new();
     };
@@ -141,17 +141,19 @@ fn timeline(path: &Path) -> Vec<TimelineItem> {
     items
 }
 
-/// Whether a timeline line is a notice, error or tool item. Lines are compact serde output in
-/// field order (`seq`, `id`, `ts`, `kind`, …) and quotes inside strings are escaped, so the first
-/// `"kind":"` is the item's own: assistant and thinking text — the bulk of a timeline — is
-/// skipped without parsing.
-fn wanted(line: &[u8]) -> bool {
+/// Where the kind of a timeline line's item begins. Lines are compact serde output in field order
+/// (`seq`, `id`, `ts`, `kind`, …) and quotes inside strings are escaped, so the first `"kind":"`
+/// is the item's own: lines of other kinds are skipped without parsing.
+pub(crate) fn kind_at(line: &[u8]) -> Option<usize> {
     const KEY: &[u8] = b"\"kind\":\"";
+    line.windows(KEY.len()).position(|w| w == KEY).map(|at| at + KEY.len())
+}
+
+/// Whether a timeline line is a notice, error or tool item, which can stand for an event;
+/// assistant and thinking text is the bulk of a timeline.
+fn wanted(line: &[u8]) -> bool {
     const KINDS: [&[u8]; 3] = [b"notice\"", b"error\"", b"tool\""];
-    line.windows(KEY.len()).position(|w| w == KEY).is_some_and(|at| {
-        let rest = &line[at + KEY.len()..];
-        KINDS.iter().any(|kind| rest.starts_with(kind))
-    })
+    kind_at(line).is_some_and(|at| KINDS.iter().any(|kind| line[at..].starts_with(kind)))
 }
 
 fn timeline_events(sink: &mut Sink, a: &AgentFacts, item: TimelineItem) {

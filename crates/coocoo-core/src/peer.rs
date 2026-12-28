@@ -855,6 +855,7 @@ fn request_timeout(method: &str) -> Duration {
         "insights.usage",
         "insights.workflows",
         "insights.tools",
+        "insights.decisions",
         "insights.analyze",
     ];
     if matches!(method, "projects.add" | "fleet.projectAdd") {

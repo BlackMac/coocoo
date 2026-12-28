@@ -835,7 +835,7 @@ hosts that host is linked to. It stays the coordinator of its own project; its
 `AgentSummary.fleet` is `true`.
 
 `FleetState` = `{ role?: FleetRole, hosts?: FleetHost[] }`, `FleetRole` = `{ hostId, hostName,
-projectId, projectName, agentId, since, mode?, seat? (the Improver's) }`, `FleetHost` = `{ hostId, name, state: "joined" |
+projectId, projectName, agentId, since, mode?, seat?, rule? (the Improver's) }`, `FleetHost` = `{ hostId, name, state: "joined" |
 "offline" | "outdated" | "conflict" | "error", other?: FleetRole, error? }`.
 
 | Method | Who | Params | Result |
@@ -1002,7 +1002,8 @@ result?: "helped" | "didNotHelp" | "takenBack" | "dropped", after?: Measure, clo
 text }[] }`, `Measure` = `{ value, source, period }`, `place` = `{ hostId? (absent: every host),
 hostName?, projectId?, projectName? }`. `ImproverPost` = `{ id, at, kind: "finding" | "order" |
 "result" | "question", title, text, metric?: { value, before?, label }, place?, details? (Markdown),
-follows? (post id), finding?, reaction?: "more" | "less", reactedAt?, seenAt? }`. `ImproverOrder` = `{ id, at,
+follows? (post id), finding?, rule?: { text, state: "proposed" | "accepted" | "declined" | "ended",
+decidedAt? }, reaction?: "more" | "less", reactedAt?, seenAt? }`. `ImproverOrder` = `{ id, at,
 text, post?, takenAt? (it reached the Improver), answer?, doneAt? }`.
 
 | Method | Who | Params | Result |
@@ -1022,6 +1023,7 @@ text, post?, takenAt? (it reached the Improver), answer?, doneAt? }`.
 | `improver.feed` | user | `{ limit? (20, ≤ 1000), until? (back to this post at least) }` | `{ posts (latest first), older: n, new: postId[], since?, earlier: { id, at, title }[] (what `posts` go on with, if not among them), orders (≤ 20, open ones first), moreOrders: n, copy?: { hostId, hostName, at } }` — from a host that only has a copy, that copy; see “The feed” |
 | `improver.seen` | user | `{ ids }` | `{}` — the user has these posts on the screen; `conflict` on a host that only has a copy and during a move |
 | `improver.react` | user | `{ postId, reaction: "more" \| "less" \| null }` | `ImproverPost` — `null` takes it back |
+| `improver.rule` | user | `{ postId?, accept }` | `ImproverPost` — accepts the rule of that post, which ends another one in force, or declines or ends it; without `postId` the one in force (`conflict` if there is none). See “A rule for all agents” |
 | `improver.orderAdd` | user | `{ text, postId? }` | `ImproverOrder` — kept, and sent to its chat as `[Order from the user in the Improver's feed, id …]`; `conflict` while it is off |
 | `improver.board` / `improver.cardAdd` | Improver | as `fleet.board` / `fleet.cardAdd` | the same; cards go into the inbox only (`forbidden` otherwise) |
 | `improver.overview`, `improver.findingAdd`, `improver.findingStart`, `improver.findingNote`, `improver.findingClose`, `improver.postAdd`, `improver.orderDone` | Improver | see “Findings and posts” | the changed entry |
@@ -1058,6 +1060,14 @@ text, post?, takenAt? (it reached the Improver), answer?, doneAt? }`.
   `improver.post` and `improver.order` say that it changed. `overview` gives the Improver the 20 latest
   reactions (of `improver.react`) and the open orders, which count as taken from then on; so does an
   order once its message is in the chat.
+- **A rule for all agents.** The Improver can propose one: a post of kind `question` with `rule` (≤ 600
+  characters), one at a time. The stored `rule.text` is that text with a fixed first line and a fixed end,
+  which names what stays the user's to decide (releases, whatever others see, deletions, access, money,
+  safety); it is word for word what agents get. Only a user's origin accepts it, in either mode. The one
+  in force is in the role (`FleetRole.rule`), so every host that follows the Improver has it, an
+  offline one once it is back, and its daemon adds it to the instructions of each agent that starts there, the
+  Improver excepted. It is written into no file, so omp outside Coocoo does not see it. Switched off, the
+  Improver takes it out of force; switched on again, it holds again. A host with an older Coocoo ignores it.
 - **Tools and instructions.** `coocoo_improver` (`action`: overview, findings, finding_add,
   finding_start, finding_note, finding_close, posts, post, orders, order_done), `projectId` and `host`
   for `kanban_list` and `kanban_add`, and in `arrange` `finding` for `coocoo_send` and `coocoo_spawn`.
@@ -1206,6 +1216,7 @@ compare? (default true: also the equally long period before `from`) }`.
 |---|---|---|
 | `insights.usage` | `InsightsQuery` | `UsageReport` — `hosts` (per host: `statsDb`, `syncedAt`, `schema` = omp's `rollup_version`, `statsError`, `logSince`, `logEnabled`), `totals` / `prev` (cost split input/output/cache read/cache write, tokens, requests, failed, aborted, prompts, commits, lines, agents, subagents, activeMs, activeDays, streak, cardsDone), `days` (every local day: cost/tokens/requests per model, commits, prompts, `personPrompts` (those a person wrote; absent from older hosts), flagged, `apiPrompts`, `apiFlagged`, cardsDone), `models` (cacheHit, ttft, tps, failed), `projects`, `agents` (cost by main/subagents/advisor, session files, commits with `match`, `dayCost`, `deleted`), `tools`, `heatmap` (weekday × hour prompts), `frustration` (`prompts` a person wrote in Coocoo and the `flagged` ones among them, with omp's signals; `api`: the same for prompts through the API; `examples` carry the prompt text, ≤ 400 chars), `allModels` |
 | `insights.tools` | `InsightsQuery & { tool? }` | `ToolReport` — tool calls and errors by omp version, see “Tool errors” below: `tools` (per tool over all hosts: `calls`, `errors`, `cancelled`, `classes`, `prev`, and `hosts`/`versions`/`models` each split by that one property), `rows` (every combination of host, tool, version and model), `hosts` as in `insights.usage`, plus `unreadSessions` |
+| `insights.decisions` | `InsightsQuery` (without `model`) | `DecisionReport` — what the user only nodded through, see “Decisions” below: `now` / `prev` (`chat`, `dialog`, `needsYou`: `{ answers, agreed, guarded }` each, `timedOut`, `unreadDialogs`, `afterWork`, `takenBack`, `topics`: agreements per guarded topic), `openCases` and `takenBackCases` (the 40 latest: `{ hostId, agentId, projectId?, ts, channel: "chat" \| "dialog", agent, user }`), `hosts` as in `insights.usage` |
 | `insights.workflows` | `InsightsQuery` | `WorkflowReport` — `kpis` (agents started, prompts per agent, autonomy, needs-you wait, abort rate, agent → commit; with `prev`), `journey` and `kanban` funnels (count, median time to the next stage, `stuck` examples), `shapes`, `sequences` (3–5 step n-grams per agent or 30-min client session), `features`, `friction`, `lastAnalyze`, `logSince`, `events`/`reconstructed` counts. Examples are `ExampleRef { hostId, agentId?, projectId?, cardId?, label?, ts }` |
 | `insights.swarm` | `{ days (1–90) }` (per host) | `SwarmPart` — the asked host's own part of the Swarm view, see “Swarm” below: `{ from, to, logSince?, logEnabled, agents: [{ id, projectId?, turns, api?, last?, startedBy?: "user" \| "api" \| "agent" \| "schedule" \| "coordinator", parentId? }], messages: [{ from? (absent: the user), to, count }] }` |
 | `insights.events` | `InsightsQuery & { limit? (10 000) }` | `{ events: InsightEvent[], truncated, hosts }` — the recorded log, oldest first, newest `limit` kept |
@@ -1261,6 +1272,26 @@ files are left; until the next query their versions and classes are `unknown`. C
 name that is not a plain name becomes `(invalid name)`. Hosts that are offline or too old for the
 method are in `hosts` with `ok: false` and are not in the totals.
 
+**Decisions.** `insights.decisions` reads the timelines of the agents a host still has, with word lists
+instead of a model (German, English, some French, Spanish, Italian, Portuguese and Dutch); other
+languages count as answers that do not only agree. Nothing of it goes into the usage log; the cases carry short
+texts between linked hosts.
+- `chat`: a person's message (see above for who counts as one) that follows an agent's final answer with
+  a question or recommendation in its last 600 characters. `agreed` when it has at most 12 words, all of
+  them words of agreement or filler. What agents pass on to each other is no person's message, so a question
+  that went through a coordinator counts once, where the user answered it.
+- `dialog`: submitted `ask` forms. `agreed` when every field still has the value the form came with and
+  one of its choices was preselected. omp marks a form it submitted after `ask.timeout`: those are in
+  `timedOut` and not in `answers`. Answers of a managing agent do not count, and a copy passed on to
+  another chat is not a second one. `unreadDialogs`: forms longer than the timeline keeps (4 KiB), and
+  the dialogs of omp before 19.
+- `needsYou`: `needs.answer` events of decisions, `agreed` with `meta.recommended`.
+- `guarded`: of `agreed`, those whose question or answer has a word about releases, publishing,
+  deletions, money, access, production or safety. Rough on purpose: one word is enough. `openCases` are
+  the other ones.
+- `takenBack`: of a person's messages after a final answer that asked nothing (`afterWork`), those with a
+  phrase like “undo that” or “without asking”.
+
 **Swarm.** `insights.swarm` counts one host's usage log for the last `days` days. Unlike the other
 queries it is not merged by the home daemon: the client asks every online host by itself, draws what
 is there and never waits for the slowest. Only ids, counts and times are sent; titles, projects and
@@ -1286,7 +1317,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   (`agents.prompt` with `meta.context` when given),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
-  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/agentSet/agentStop/answer/relay`, `improver.set/take/release/react/orderAdd/orderDone/cardAdd/findingAdd/findingStart/findingClose/postAdd`, `insights.analyze`.
+  `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/agentSet/agentStop/answer/relay`, `improver.set/take/release/react/rule/orderAdd/orderDone/cardAdd/findingAdd/findingStart/findingClose/postAdd`, `insights.analyze`.
   `actor` is `user` for a client's request (with `device`, `clientId` from `system.hello`), `agent`
   for a host tool's call (`meta.by` = the agent), and comes with the request when a peer link
   forwards it (`Request.origin`). The daemon's own calls (diff stats, refreshes) are not recorded.

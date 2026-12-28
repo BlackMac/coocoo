@@ -62,6 +62,82 @@ async fn what_is_new_is_the_same_on_every_device() {
     a.shutdown().await;
 }
 
+/// A rule is only proposed; the user puts it in force on every host and ends it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_reaches_all_agents_once_the_user_accepts_it() {
+    let mut f = Fleet::new("improver-rule").await;
+    let b = f.b_id.clone();
+    let b = Some(b.as_str());
+    let (_, i) = on(&mut f.ui, None, json!({ "mode": ARRANGE })).await;
+    const RULE: &str = "Decide the order of small steps yourself.";
+    let post = json!([{ "action": "post", "kind": "question", "title": "Fewer questions?", "text": "19 of 43 were harmless.", "rule": RULE }]);
+    let post = parsed(&f.ui.result(None, &i, own(post)).await);
+    assert_eq!(post["rule"]["state"], json!("proposed"), "{post}");
+    let text = post["rule"]["text"].as_str().unwrap().to_owned();
+    assert!(text.contains(RULE) && text.contains("deletions and production data"), "{text}");
+
+    // What an agent on the other host starts with: `.record` has the text as JSON.
+    let quoted = serde_json::to_string(&text).unwrap();
+    let quoted = quoted.trim_matches('"').to_owned();
+    async fn starts(f: &mut Fleet, host: Option<&str>, project: &str, dir: std::path::PathBuf) -> String {
+        std::fs::write(dir.join(".record"), "").unwrap();
+        let w = f.ui.ok(host, "agents.create", json!({ "projectId": project, "title": "w", "prompt": "hello" })).await["id"].as_str().unwrap().to_owned();
+        f.ui.idle(host, &w).await;
+        std::fs::read_to_string(dir.join(".record")).unwrap()
+    }
+    let (p, dir) = (f.p.clone(), f.home_b.0.join("p"));
+    assert!(!starts(&mut f, b, &p, dir.clone()).await.contains(RULE), "only proposed");
+
+    // Not the Improver's to accept, whatever it may arrange, nor another agent's.
+    let mut peer = Client::peer(&f.a, &f.b_id).await;
+    for origin in [json!({ "actor": "agent", "agentId": i, "improver": ARRANGE }), json!({ "actor": "daemon" }), Value::Null] {
+        let ask = json!({ "method": "improver.rule", "params": { "postId": post["id"], "accept": true }, "origin": origin });
+        assert_eq!(peer.request(ask).await.unwrap_err()["code"], json!("forbidden"), "{origin}");
+    }
+    let accepted = f.ui.ok(None, "improver.rule", json!({ "postId": post["id"], "accept": true })).await;
+    assert_eq!(accepted["rule"]["state"], json!("accepted"), "{accepted}");
+    f.ui.until(b, "improver.get", json!({}), |s| s["role"]["rule"] == json!(text)).await;
+    let told = starts(&mut f, b, &p, dir.clone()).await;
+    assert!(told.contains(&quoted), "word for word: {told}");
+    let overview = f.ui.result(None, &i, own(json!([{ "action": "overview" }]))).await;
+    assert_eq!(parsed(&overview)["rules"][0]["rule"]["state"], json!("accepted"), "{overview}");
+
+    // Off, nothing of it is in any prompt; on again it is back.
+    f.ui.ok(None, "improver.set", json!({ "enabled": false })).await;
+    f.ui.until(b, "improver.get", json!({}), |s| s.get("role").is_none()).await;
+    assert!(!starts(&mut f, b, &p, dir.clone()).await.contains(RULE));
+    let (state, _) = on(&mut f.ui, None, json!({})).await;
+    assert_eq!(state["role"]["rule"], json!(text), "{state}");
+
+    f.ui.ok(None, "improver.rule", json!({ "accept": false })).await;
+    f.ui.until(b, "improver.get", json!({}), |s| s["role"]["agentId"] == json!(i) && s["role"].get("rule").is_none()).await;
+    assert!(!starts(&mut f, b, &p, dir).await.contains(RULE), "ended");
+    assert_eq!(f.ui.call(None, "improver.rule", json!({ "accept": false })).await.unwrap_err()["code"], json!("conflict"));
+    f.stop().await;
+}
+
+/// Counted on both hosts, each from its own chats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_user_only_nods_through_is_counted_on_all_hosts() {
+    let mut f = Fleet::new("improver-nods").await;
+    // A person's client says what it is; without that it counts as a program.
+    f.ui.ok(None, "system.hello", json!({ "client": { "id": "c", "device": "phone" } })).await;
+    let (_, i) = on(&mut f.ui, None, json!({})).await;
+    let (b, hq, p) = (f.b_id.clone(), f.hq.clone(), f.p.clone());
+    for (host, project) in [(None, hq), (Some(b.as_str()), p)] {
+        let w = f.ui.ok(host, "agents.create", json!({ "projectId": project, "title": "w", "prompt": "SAY Shall I add a card?" })).await["id"].as_str().unwrap().to_owned();
+        f.ui.idle(host, &w).await;
+        f.ui.ok(host, "agents.prompt", json!({ "id": w, "message": "Ja, mach wie du sagst" })).await;
+        f.ui.idle(host, &w).await;
+    }
+    let said = f.ui.result(None, &i, json!([{ "tool": "coocoo_insights", "args": { "section": "decisions" } }])).await;
+    let said = parsed(&said);
+    assert_eq!((&said["hosts"][0]["ok"], &said["hosts"][1]["ok"]), (&json!(true), &json!(true)), "{said}");
+    assert_eq!(said["shares"]["now"]["onlyAgreed"], json!("2 of 2 (100 %)"), "{said}");
+    assert_eq!(said["openCases"].as_array().unwrap().len(), 2, "{said}");
+    f.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_order_says_what_became_of_it() {
     let mut p = Pair::new().await;

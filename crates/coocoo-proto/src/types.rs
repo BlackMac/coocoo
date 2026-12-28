@@ -1446,6 +1446,10 @@ pub struct FleetRole {
     /// The Improver's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat: Option<crate::ImproverSeat>,
+    /// The Improver's: the rule the user accepted ([`crate::PostRule`]), which Coocoo's agents on
+    /// this host get with their instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -4,6 +4,7 @@
 //! - [`ledger`]: `<data_dir>/insights/ledger.jsonl`, so deleted agents stay in the statistics.
 //! - [`omp`]: omp's `~/.omp/stats.db` (tokens, cost, tool calls, prompts), read-only.
 //! - [`tools`]: tool calls and errors by omp version, with what only the session files know.
+//! - [`decisions`]: questions the user only nods through, and what they take back.
 //! - [`intro`]: the example from the user's own numbers with which the Improver is introduced.
 //! - [`git`]: commits per project, attributed to agents by [`usage`].
 //! - [`prompts`]: which of omp's user messages a person wrote.
@@ -14,6 +15,7 @@
 //! Every host answers for its own data; the home daemon merges ([`UsageReport::merge`],
 //! [`workflows::mine`]) so the UI and the agent tool get the same numbers.
 
+pub mod decisions;
 pub mod git;
 pub mod intro;
 pub mod ledger;
@@ -264,6 +266,31 @@ impl Insights {
                 deadline: started + tools::ANSWER_WITHIN,
             };
             tools::collect(input, &q, synced)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// This host's part of `insights.decisions` (merge with the others, then
+    /// [`decisions::DecisionReport::finish`]).
+    pub async fn decisions(self: &Arc<Self>, q: Query, ctx: LocalContext) -> decisions::DecisionReport {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let from = if q.compare { q.prev_from() } else { q.from };
+            let input = decisions::Input {
+                host: HostSource {
+                    host_id: ctx.host_id,
+                    name: ctx.host_name,
+                    ok: true,
+                    log_since: me.log.since(),
+                    log_enabled: me.log.enabled(),
+                    ..HostSource::default()
+                },
+                agents_dir: &me.data_dir.join("agents"),
+                ledger: &me.ledger.agents(),
+                events: &me.log.read(from.saturating_sub(prompts::QUEUED_MS), q.to),
+            };
+            decisions::collect(input, &q)
         })
         .await
         .unwrap_or_default()

@@ -29,6 +29,8 @@
   /** Older than a week is shown on demand: the feed has an end. */
   let older = $state(false);
   let problems = $state<Record<string, string>>({});
+  /** The post whose rule is being decided. */
+  let deciding = $state('');
   /** Posts that came in above what the user reads. */
   let above = $state<string[]>([]);
   let scroller = $state<HTMLDivElement>();
@@ -132,6 +134,19 @@
     }
   }
 
+  async function decide(post: ImproverPost, accept: boolean) {
+    if (deciding) return;
+    deciding = post.id;
+    delete problems[post.id];
+    try {
+      post.rule = (await fleet.call('improver.rule', { postId: post.id, accept }, source)).rule;
+    } catch (err) {
+      problems[post.id] = `Not saved: ${err instanceof Error ? err.message : err}`;
+    } finally {
+      deciding = '';
+    }
+  }
+
   const titleOf = (id: string) => (posts.find((p) => p.id === id) ?? feed?.earlier.find((p) => p.id === id))?.title;
   function continued(p: ImproverPost) {
     const title = p.follows && titleOf(p.follows);
@@ -186,6 +201,8 @@
         problem={problems[p.id]}
         onearlier={show}
         onreact={fixed ? undefined : (r) => react(p, r)}
+        onrule={fixed ? undefined : (accept) => decide(p, accept)}
+        deciding={!!deciding}
         onorder={() => orders?.about(p)}
       />
     {/each}

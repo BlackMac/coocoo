@@ -748,6 +748,8 @@ export interface FleetRole {
   mode?: ImproverMode;
   /** The Improver's: of one and the same (`line`), the highest `term` is the one that counts. */
   seat?: { line: string; term: number };
+  /** The Improver's: the rule the user accepted, in the instructions of every agent on the host. */
+  rule?: string;
 }
 
 /** A linked host as the Fleet Coordinator's daemon sees it. */
@@ -811,6 +813,8 @@ export interface ImproverPost {
   /** Id of the earlier post it goes on with. */
   follows?: string;
   finding?: string;
+  /** A rule for all agents it proposes; `text` is word for word what they get once it is accepted. */
+  rule?: { text: string; state: 'proposed' | 'accepted' | 'declined' | 'ended'; decidedAt?: number };
   reaction?: 'more' | 'less';
   reactedAt?: number;
   seenAt?: number;
@@ -1971,6 +1975,8 @@ export interface Methods {
   /** The user looks at the feed and sees these posts. */
   'improver.seen': [{ ids: string[] }, Empty];
   'improver.react': [{ postId: string; reaction: 'more' | 'less' | null }, ImproverPost];
+  /** Accepts the rule of a post, or declines or ends it; without `postId` the one in force. */
+  'improver.rule': [{ postId?: string; accept: boolean }, ImproverPost];
   'improver.orderAdd': [{ text: string; postId?: string }, ImproverOrder];
   'improver.orders': [{ offset?: number; limit?: number }, { orders: ImproverOrder[]; more: number }];
   /** Open entries and those closed since `closedSince`. `later`: until when dialogs (`request:<id>`)

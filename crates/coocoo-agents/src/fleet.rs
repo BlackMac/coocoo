@@ -661,6 +661,7 @@ impl Agents {
             since: now_ms(),
             mode: None,
             seat: None,
+            rule: None,
         };
         self.store_role(Lead::Fleet, Some(role))?;
         agent.state.lock().summary.fleet = true;

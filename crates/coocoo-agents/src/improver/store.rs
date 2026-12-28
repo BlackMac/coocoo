@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use coocoo_proto::util::{new_id, read_json, write_json_atomic};
 use coocoo_proto::{
     ApiError, ApiResult, Finding, FindingNote, FindingResult, FindingState, HandedOut, ImproverHome, ImproverOrder, ImproverPlace, ImproverPost,
-    ImproverFeed, EarlierPost, ImproverPostKind, ImproverVisit, Measure, PostMetric, Reaction,
+    ImproverFeed, EarlierPost, ImproverPostKind, ImproverVisit, Measure, PostMetric, PostRule, Reaction, RuleState,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -24,6 +24,11 @@ const MAX_POST: usize = 240;
 const MAX_DETAILS: usize = 8000;
 const MAX_TEXT: usize = 2000;
 const MAX_LINE: usize = 300;
+/// It is in the instructions of every agent.
+const MAX_RULE: usize = 600;
+/// Around every rule, so that the user reads all of what the agents get.
+const RULE_HEAD: &str = "Rule for all agents in Coocoo, accepted by the user: ";
+const RULE_LIMITS: &str = "\nWhatever this rule says, these stay the user's to decide: releases, deployments, merges that deploy, and restarts of running services; whatever others see or receive; deletions and production data; access, permissions and secrets; money; people's safety. What the user and the project's rules say goes first.";
 /// Looking again within this time goes on with the same visit.
 const VISIT_GAP: i64 = 30 * 60_000;
 /// Orders that come along with the feed.
@@ -56,6 +61,7 @@ pub(super) struct NewPost {
     pub details: Option<String>,
     pub follows: Option<String>,
     pub finding: Option<String>,
+    pub rule: Option<String>,
 }
 
 /// The given texts, trimmed, or one refusal that names every missing one.
@@ -241,8 +247,9 @@ impl Store {
             let entry = match self.posts.get(&theirs.id) {
                 Some(ours) => {
                     let seen_at = ours.seen_at.into_iter().chain(theirs.seen_at).min();
+                    let rule = [&ours.rule, &theirs.rule].into_iter().flatten().max_by_key(|r| r.decided_at).cloned();
                     let later = if theirs.reacted_at > ours.reacted_at { theirs } else { ours.clone() };
-                    ImproverPost { seen_at, ..later }
+                    ImproverPost { seen_at, rule, ..later }
                 }
                 None => theirs,
             };
@@ -492,6 +499,16 @@ impl Store {
         if let Some(id) = &finding {
             self.finding(id)?;
         }
+        let rule = given(new.rule);
+        if let Some(rule) = &rule {
+            limit("rule", rule, MAX_RULE)?;
+            if new.kind != Some(ImproverPostKind::Question) {
+                return Err(ApiError::invalid("not posted: a `rule` is for the user to accept or decline, so its post is a `question`"));
+            }
+            if let Some(open) = self.posts.values().find(|p| p.rule.as_ref().is_some_and(|r| r.state == RuleState::Proposed)) {
+                return Err(ApiError::conflict(format!("not posted: the rule in “{}” ({}) still waits for the user's answer, and there is one at a time", open.title, open.id)));
+            }
+        }
         if self.posts_on(now, day) >= MAX_POSTS {
             return Err(ApiError::conflict(format!("not posted: at most {MAX_POSTS} posts a day, and today has that many. Keep it for tomorrow if it still matters then")));
         }
@@ -506,6 +523,7 @@ impl Store {
             details,
             follows,
             finding,
+            rule: rule.map(|rule| PostRule { text: format!("{RULE_HEAD}{rule}{RULE_LIMITS}"), state: RuleState::Proposed, decided_at: None }),
             reaction: None,
             reacted_at: None,
             seen_at: None,
@@ -523,6 +541,56 @@ impl Store {
     pub(super) fn react(&mut self, id: &str, reaction: Option<Reaction>, now: i64) -> ApiResult<ImproverPost> {
         let post = self.posts.get(id).ok_or_else(|| ApiError::not_found(format_args!("post {id}")))?;
         self.put_post(ImproverPost { reaction, reacted_at: Some(now), ..post.clone() })
+    }
+
+    // ─── rules ────────────────────────────────────────────────────────────────────────────
+
+    /// The post whose rule is in force. Two hosts that were apart may bring one each: the latest counts.
+    fn rule_post(&self) -> Option<&ImproverPost> {
+        let accepted = |p: &&ImproverPost| p.rule.as_ref().is_some_and(|r| r.state == RuleState::Accepted);
+        self.posts.values().filter(accepted).max_by_key(|p| p.rule.as_ref().and_then(|r| r.decided_at))
+    }
+
+    pub(super) fn rule(&self) -> Option<String> {
+        Some(self.rule_post()?.rule.as_ref()?.text.clone())
+    }
+
+    /// The user accepts the rule of post `id`, which ends another one in force, or does not want it
+    /// (any more); without `id` the one in force. The posts that changed, that one first.
+    pub(super) fn decide_rule(&mut self, id: Option<&str>, accept: bool, now: i64) -> ApiResult<Vec<ImproverPost>> {
+        let post = match id {
+            Some(id) => self.posts.get(id).filter(|p| p.rule.is_some()).ok_or_else(|| ApiError::not_found(format_args!("a rule in post {id}")))?,
+            None => self.rule_post().ok_or_else(|| ApiError::conflict("no rule of the Improver is in force"))?,
+        }
+        .clone();
+        let was = post.rule.as_ref().map(|r| r.state);
+        let state = match (accept, was) {
+            (true, _) => RuleState::Accepted,
+            (false, Some(RuleState::Accepted | RuleState::Ended)) => RuleState::Ended,
+            (false, _) => RuleState::Declined,
+        };
+        if was == Some(state) {
+            return Ok(vec![post]);
+        }
+        let mut changes = vec![(post.id, state)];
+        // All others, also when one is ended that hid an older one.
+        let others = self.posts.values().filter(|p| p.id != changes[0].0 && p.rule.as_ref().is_some_and(|r| r.state == RuleState::Accepted));
+        let others: Vec<_> = others.map(|p| (p.id.clone(), RuleState::Ended)).collect();
+        if accept || was == Some(RuleState::Accepted) {
+            // First: cut off in between, none is in force rather than two.
+            for (id, state) in &others {
+                self.set_rule(id, *state, now)?;
+            }
+            changes.extend(others);
+        }
+        let first = self.set_rule(&changes[0].0, state, now)?;
+        Ok(std::iter::once(first).chain(changes[1..].iter().filter_map(|(id, _)| self.posts.get(id).cloned())).collect())
+    }
+
+    fn set_rule(&mut self, id: &str, state: RuleState, now: i64) -> ApiResult<ImproverPost> {
+        let post = self.posts.get(id).cloned().ok_or_else(|| ApiError::not_found(format_args!("post {id}")))?;
+        let rule = post.rule.clone().map(|r| PostRule { state, decided_at: Some(now), ..r });
+        self.put_post(ImproverPost { rule, ..post })
     }
 
     // ─── what the user has seen ───────────────────────────────────────────────────────────
@@ -770,6 +838,47 @@ mod tests {
         store.react(&first.id, Some(Reaction::Less), 30).unwrap();
         assert_eq!(Store::load(&dir).posts().last().unwrap().reaction, Some(Reaction::Less));
         assert_eq!(store.react(&first.id, None, 31).unwrap().reaction, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_rule_is_in_force_and_only_as_the_user_decides() {
+        let dir = temp();
+        let mut store = Store::load(&dir);
+        let day = |at: i64| Some(at.to_string());
+        let rule = |kind, text: &str| NewPost { kind: Some(kind), rule: some(text), ..post("t") };
+        assert_eq!(store.add_post(rule(ImproverPostKind::Finding, "Decide."), 1, day).unwrap_err().code, "invalid_params");
+        assert!(store.add_post(rule(ImproverPostKind::Question, &"x".repeat(601)), 1, day).unwrap_err().message.contains("at most 600"));
+        let one = store.add_post(rule(ImproverPostKind::Question, "Decide the order."), 1, day).unwrap().id;
+        assert!(store.add_post(rule(ImproverPostKind::Question, "Another."), 2, day).unwrap_err().message.contains("one at a time"));
+        assert_eq!((store.rule(), store.decide_rule(None, false, 2).unwrap_err().code), (None, "conflict".to_owned()));
+
+        let state = |store: &Store, id: &str| store.posts[id].rule.as_ref().unwrap().state;
+        store.decide_rule(Some(&one), true, 3).unwrap();
+        let text = Store::load(&dir).rule().unwrap();
+        assert!(text.contains("accepted by the user: Decide the order.\n") && text.contains("deletions") && Some(&text) == store.posts[&one].rule.as_ref().map(|r| &r.text), "{text}");
+        // Another one takes its place.
+        let two = store.add_post(rule(ImproverPostKind::Question, "Decide less."), 4, day).unwrap().id;
+        assert_eq!(store.rule(), Some(text), "still the first");
+        let changed = store.decide_rule(Some(&two), true, 5).unwrap();
+        assert_eq!(changed.iter().map(|p| &p.id).collect::<Vec<_>>(), [&two, &one]);
+        assert_eq!((state(&store, &one), store.rule().unwrap().contains("Decide less.")), (RuleState::Ended, true));
+        // An older state from another host changes nothing, a later one does.
+        let theirs = |at| ImproverPost { rule: Some(PostRule { text: "x".into(), state: RuleState::Ended, decided_at: Some(at) }), ..store.posts[&two].clone() };
+        let (older, later) = (theirs(4), theirs(6));
+        store.import(Entries { posts: vec![older], ..Entries::default() }).unwrap();
+        assert!(store.rule().is_some());
+        store.import(Entries { posts: vec![later], ..Entries::default() }).unwrap();
+        assert_eq!(store.rule(), None);
+        // Ended by hand, without naming it; a declined one can still be accepted.
+        store.decide_rule(Some(&one), true, 7).unwrap();
+        assert_eq!(store.decide_rule(None, false, 8).unwrap()[0].id, one);
+        assert_eq!((state(&store, &one), store.rule()), (RuleState::Ended, None));
+        let three = store.add_post(rule(ImproverPostKind::Question, "Third."), 9, day).unwrap().id;
+        store.decide_rule(Some(&three), false, 10).unwrap();
+        assert_eq!(state(&store, &three), RuleState::Declined);
+        store.decide_rule(Some(&three), true, 11).unwrap();
+        assert!(store.rule().unwrap().contains("Third."));
         let _ = std::fs::remove_dir_all(dir);
     }
 

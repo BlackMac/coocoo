@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use coocoo_insights::decisions::DecisionReport;
 use coocoo_insights::{Insights, LocalContext, ProjectRef, Query, ToolReport, UsageReport, WorkflowPartial, WorkflowReport, workflows};
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::insights::{Actor, InsightEvent, InsightsSink, LedgerEntry, Origin, slash_name};
@@ -79,6 +80,7 @@ const ACTIONS: &[&str] = &[
     "improver.take",
     "improver.release",
     "improver.react",
+    "improver.rule",
     "improver.orderAdd",
     "improver.orderDone",
     "improver.cardAdd",
@@ -346,6 +348,10 @@ impl App {
                 let q: Query = params(p)?;
                 ok(self.tool_report(q).await)
             }
+            "insights.decisions" => {
+                let q: Query = params(p)?;
+                ok(self.decisions(q).await)
+            }
             "insights.events" => {
                 let EventsParams { query, limit } = params(p)?;
                 ok(self.events(query, limit.unwrap_or(10_000).clamp(1, 200_000)).await)
@@ -478,6 +484,26 @@ impl App {
         }
         let (local, remote) = tokio::join!(local, self.fan_out::<ToolReport>("insights.tools", &q));
         let mut report = ToolReport { query: Some(q.clone()), ..ToolReport::default() };
+        for part in local.into_iter().map(Ok).chain(remote) {
+            match part {
+                Ok(part) => report.merge(part),
+                Err(source) => report.hosts.push(source),
+            }
+        }
+        report.finish();
+        report
+    }
+
+    async fn decisions(self: &Arc<Self>, q: Query) -> DecisionReport {
+        let local = async {
+            let (me, _) = self.targets(q.hosts.as_deref());
+            if me || q.local_only { Some(self.insights.decisions(q.clone(), self.local_context().await).await) } else { None }
+        };
+        if q.local_only {
+            return local.await.unwrap_or_default();
+        }
+        let (local, remote) = tokio::join!(local, self.fan_out::<DecisionReport>("insights.decisions", &q));
+        let mut report = DecisionReport { query: Some(q.clone()), prev: q.compare.then(Default::default), ..DecisionReport::default() };
         for part in local.into_iter().map(Ok).chain(remote) {
             match part {
                 Ok(part) => report.merge(part),
