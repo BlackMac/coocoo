@@ -10,9 +10,34 @@ public/
   inc/             config.php (site URL, repo, legal data, fallback release, measured numbers),
                    bootstrap.php, layout.php, github.php (GitHub API + file cache), ua.php (OS → installer)
   cache/           JSON cache written by PHP; denied to the web, never uploaded or deleted by the deploy
-  assets/          css/site.css, js/site.js, fonts (Inter, JetBrains Mono; OFL), img
+  assets/          css/site.css, js (boot, site, world), fonts (Host Grotesk, Inter, JetBrains Mono; OFL),
+                   img (still pictures of the scenes)
 router.php         local php -S router that mirrors .htaccess
+world/             source of the 3D world: engine, geometry, camera and light (story.js), contents (world.js)
 ```
+
+## The homepage and its 3D world
+
+The homepage is one story in ten scenes (`data-scene` in `index.php`), told by real text in the page.
+Behind it a fixed canvas shows one paper world; the scroll position moves the camera through it. The
+picture follows what Coocoo does: the ring of the logo is a coordinator, a bird is an agent, a small
+table is its own branch, the board is the Forum, a big device is a host, amber is the visitor's word or
+a question for the visitor. The page is one day: dawn, grey factory, noon, dusk, night, morning.
+
+- **Three files.** `boot.js` runs before the first paint and sets `html.live` when WebGL2 is there and
+  neither reduced motion nor data saver is on. `world.js` draws. `site.js` is everything else (the question to
+  answer, tabs, copy buttons), also without 3D.
+- **Without 3D** (no WebGL, no JavaScript, reduced motion, data saver, a lost context, or a device that is too
+  slow) every scene shows a still picture of the same world, `assets/img/scene-<n>-{wide,tall}.webp`.
+- **No library.** The renderer is about 400 lines of WebGL2: instanced meshes built in code, one shadow map,
+  no textures. It lowers its resolution when frames take too long, stops off screen and in hidden tabs.
+- **After changes in `world/`** run `world/build.sh` (esbuild 0.28.2 through `npx`) and commit
+  `public/assets/js/world.js`. When a scene looks different, render its stills again:
+  `node world/stills.mjs http://127.0.0.1:8080/ <Chromium binary>` (needs `playwright-core` where Node
+  finds it, and ImageMagick).
+- **For tests:** `?3d` uses 3D also with a software renderer and never gives up; `?3d&capture` draws only on
+  request, `coocooWorld.draw(5.5, 4)` shows scene 5 at half its way after 4 seconds of flight.
+  `coocooStats()` returns draw calls, triangles and the time spent in JavaScript.
 
 ## Run locally
 
@@ -38,8 +63,10 @@ a page never waits on GitHub more than once. Unauthenticated, GitHub allows 60 r
 per IP, which the cache stays well below. A token is optional: set `COOCOO_GITHUB_TOKEN` on the
 server; never commit it.
 
-On each release, update `fallback_release` in `inc/config.php`. When the README's resource
-measurements change, update `stats` there too.
+On each release, update `fallback_release` in `inc/config.php`. What the homepage says must be true of
+the latest normal release, which is what it offers. `stats` there is measured with the released
+`coocoo` binary and an empty `COOCOO_HOME`: `VmRSS` in `/proc/<pid>/status` after 45 idle seconds,
+then the CPU ticks (`/proc/<pid>/stat`, fields 14 and 15) over another 30.
 
 ## Hetzner setup
 
