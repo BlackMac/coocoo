@@ -560,7 +560,7 @@ impl Agents {
         self.record(|| coocoo_proto::insights::InsightEvent::new(kind).meta("set", role.is_some()));
         if lead == Lead::Improver && role.is_some() {
             // Also once this host follows none any more.
-            self.intros.mark([crate::intros::IMPROVER])?;
+            self.intros.mark(crate::intros::IMPROVER)?;
         }
         self.announce(lead);
         Ok(())

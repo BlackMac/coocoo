@@ -186,15 +186,15 @@ impl App {
     async fn find_example(self: &Arc<Self>) -> Option<Found> {
         let to = now_ms();
         let query = Query { from: to - DAYS * 86_400_000, to, tz_offset: 0, project: None, model: None, tool: None, hosts: None, local_only: false, compare: false };
-        let ((parts, _), tools) = tokio::join!(self.intro_parts(IMPROVER), self.tool_report(query));
-        let waits: Vec<u64> = parts.iter().flat_map(|(_, p)| &p.waits).copied().collect();
+        let (parts, tools) = tokio::join!(self.intro_parts(IMPROVER), self.tool_report(query));
+        let waits: Vec<u64> = parts.known.iter().flat_map(|(_, p)| &p.waits).copied().collect();
         let example = intro::example(&tools.rows, &waits)?;
         let hosts = match &example {
             intro::Example::Tool { tool, .. } => {
                 let has = |id: &str| tools.rows.iter().any(|r| r.host == id && r.tool == *tool && r.now.calls > 0);
                 tools.hosts.into_iter().filter(|h| has(&h.host_id)).map(|h| h.name).collect()
             }
-            intro::Example::Waits { .. } => parts.into_iter().filter(|(_, p)| !p.waits.is_empty()).map(|(name, _)| name).collect(),
+            intro::Example::Waits { .. } => parts.known.into_iter().filter(|(_, p)| !p.waits.is_empty()).map(|(host, _)| host.name).collect(),
         };
         Some(Found { example, hosts, days: DAYS })
     }

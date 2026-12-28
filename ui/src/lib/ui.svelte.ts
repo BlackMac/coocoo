@@ -65,6 +65,8 @@ export type Dialog =
   | { kind: 'improver' }
   /** The introduction of a feature, by its name (the usage log says so too). */
   | { kind: 'intro.improver' }
+  /** The project it is about, unless the user opened it. */
+  | { kind: 'intro.coordinator'; hostId?: string; projectId?: string }
   /** Create (without `name`) or replace a project's secret. */
   | { kind: 'secret'; hostId: string; projectId: string; name?: string };
 
@@ -101,6 +103,8 @@ class Ui {
   #dialog = $state<Dialog | null>(null);
   /** Set by `submitDialog` so the closing setter records a submit instead of a cancel. */
   #submitting = false;
+  /** Set by `introduce`: nobody asked for the dialog. */
+  #auto = false;
   #paletteOpen = $state(false);
   drawerOpen = $state(false);
   panel = $state<{ tab: PanelTab; width: number; open: boolean }>(
@@ -153,8 +157,8 @@ class Ui {
   set dialog(next: Dialog | null) {
     const prev = this.#dialog;
     if (prev && prev !== next) track(this.#submitting ? 'dialog.submit' : 'dialog.cancel', { meta: { dialog: prev.kind } });
-    if (next && prev !== next) track('dialog.open', { meta: { dialog: next.kind } });
-    this.#submitting = false;
+    if (next && prev !== next) track('dialog.open', { meta: { dialog: next.kind, ...(next.kind.startsWith('intro.') && { auto: this.#auto }) } });
+    this.#submitting = this.#auto = false;
     this.#dialog = next;
   }
 
@@ -162,6 +166,12 @@ class Ui {
   submitDialog() {
     this.#submitting = true;
     this.dialog = null;
+  }
+
+  /** Opens the introduction of a feature by itself. */
+  introduce(dialog: Dialog) {
+    this.#auto = true;
+    this.dialog = dialog;
   }
 
   get paletteOpen(): boolean {

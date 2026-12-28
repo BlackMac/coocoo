@@ -2129,7 +2129,7 @@ fn tools_digest(mut report: Value) -> Value {
 /// `insights.workflows` for an agent: everything (`workflows`) or one part of it.
 fn workflow_digest(report: &Value, section: &str) -> Value {
     let keys: &[&str] = match section {
-        "workflows" => &["kpis", "journey", "kanban", "shapes", "sequences", "features", "friction", "logSince"],
+        "workflows" => &["kpis", "journey", "kanban", "shapes", "sequences", "features", "friction", "introductions", "logSince"],
         "friction" => &["friction", "logSince"],
         "features" => &["features", "logSince"],
         _ => &["sequences", "logSince"],
@@ -3144,7 +3144,7 @@ const INSIGHTS_DOC: &str = "Usage statistics of the Coocoo agents on all hosts: 
 `usage`: cost (API equivalent), tokens, requests, prompts, commits and finished cards, per model, project, agent (top 20 by cost) and tool, plus frustration signals with a few flagged prompts (`viaApi`: apart, as a person or a program may have written them); \
 `tools`: calls, errors by class and cancelled calls per tool, omp version, model and host, with the period before (`prev`), over all omp sessions of a host; \
 `decisions`: how often the user only agreed to what agents asked, and how often they took back what an agent had decided, with cases; \
-`workflows`: KPIs, the agent journey (created → prompted → changed files → reviewed → committed → closed), Kanban flow, session shapes, frequent action sequences, feature usage and friction; \
+`workflows`: KPIs, the agent journey (created → prompted → changed files → reviewed → committed → closed), Kanban flow, session shapes, frequent action sequences, feature usage, friction, and what came of the introductions of features (`introductions`); \
 `friction`, `features`, `sequences`: only that part of `workflows`; \
 `events`: the raw usage log (kinds, ids, durations and small metadata; no prompt texts, arguments, paths or file contents). \
 Examples carry hostId, agentId and ts (Unix ms), so you can cite an agent at a moment in its history. Periods are UTC days; data before a host's `logSince` is reconstructed from older records.";

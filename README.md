@@ -283,6 +283,11 @@ host filter: each row shows the project's icon and name, the coordinator's own n
 status dot. Its "…" menu has *Config* (the settings dialog: switch it off, round time, model,
 limit, rules) and *Open Project* (the project's page, its row shown in the *Projects* tree).
 
+- **Its introduction** comes once, at a quiet moment on the Overview, when two agents you started worked in
+  the same project within a day and you have not used a coordinator yet: what it is for, the way to the one
+  the project has (or switching one on), and what its daily round costs. You find it again under *Hosts &
+  Settings → Introductions* and with ⌘K. There you also switch off all introductions; at most one comes a
+  week, for all your devices and linked hosts together.
 - **Its name.** Without a name a coordinator is called after its project (“Webshop coordinator”), also
   when you rename that. It may pick a name for itself, once, in a turn it makes anyway (never one
   just for that); the Fleet Coordinator too. The name is the agent's title: click it in the chat header
@@ -414,7 +419,7 @@ Until you do, there is no agent, nothing runs, and nothing about it stands in an
 - **The introduction** comes once, not per device or host, at a quiet moment on the Overview: what the
   Improver is for, an example counted from your own numbers (no model, no cost), and switching it on. A
   new installation shows it after a week with five days of work. You find it again under *Hosts &
-  Settings → Improver → What is this?* and with ⌘K.
+  Settings → Improver → What is this?* and with ⌘K. *Introductions* there switches all of them off.
 - **Switching on** makes a project *Improver* with its own agent. You pick
   the model and thinking level, the times of its rounds (08:00 and 18:00), and how independent it is. A
   round is skipped when nothing happened since the last one.

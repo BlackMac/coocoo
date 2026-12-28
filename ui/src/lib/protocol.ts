@@ -1767,6 +1767,8 @@ export interface WorkflowReport {
   sequences: WorkflowSequence[];
   features: WorkflowFeature[];
   friction: WorkflowFriction[];
+  /** Introductions that came by themselves (absent: none, or an older host). */
+  introductions?: { name: string; shown: number; accepted: number; dismissed: number; unknown: number; reopened: number; usedWithin14Days?: boolean }[];
   lastAnalyze?: { hostId: string; projectId: string; agentId: string; at: number; cards: number; accepted: number };
 }
 
@@ -2093,7 +2095,11 @@ export interface Methods {
   'improver.example': [Empty | undefined, { example?: ImproverExample; pending?: true }];
   /** Introductions by name. `wait`: ask again, a linked host may still come. */
   'intro.due': [{ name: string }, { due: boolean; wait?: true }];
-  /** This client shows it now, unless it was shown before (`first`). */
+  /** The first of `names` that is due, and the project it is about. */
+  'intro.next': [{ names: string[] }, { name?: string; about?: { hostId: string; projectId: string }; wait?: true }];
+  /** Whether none comes by itself, on all linked hosts; `off` changes it. */
+  'intro.settings': [{ off?: boolean } | undefined, { off: boolean }];
+  /** This client shows it now, unless it or another one was shown meanwhile (`first`). */
   'intro.show': [{ name: string }, { first: boolean }];
   /** What is known, at once; `today` is the caller's last midnight. */
   'improver.costs': [{ today?: number } | undefined, ImproverCosts];

@@ -9,7 +9,7 @@ use coocoo_insights::{Insights, LocalContext, ProjectRef, Query, ToolReport, Usa
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::insights::{Actor, InsightEvent, InsightsSink, LedgerEntry, Origin, slash_name};
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentSummary, ApiError, ApiResult};
+use coocoo_proto::{AgentRole, AgentSummary, ApiError, ApiResult};
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -177,6 +177,10 @@ impl Action {
                 meta.insert("images".into(), p.get("images").and_then(Value::as_array).map_or(0, Vec::len).into());
                 if let Some(name) = slash_name(message) {
                     meta.insert("slash".into(), name.into());
+                }
+                let to = s("id").and_then(|id| app.agents.summary(&id));
+                if to.is_some_and(|a| a.role == Some(AgentRole::Coordinator) && !a.improver) {
+                    meta.insert("coordinator".into(), true.into());
                 }
             }
             "agents.setModel" => {

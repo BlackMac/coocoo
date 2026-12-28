@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 
 use coocoo_proto::AgentSummary;
+use coocoo_proto::insights::Actor;
 use serde::{Deserialize, Serialize};
 
 use crate::Insights;
@@ -106,20 +107,40 @@ pub fn example(rows: &[ToolErrors], waits: &[u64]) -> Option<Example> {
     (waits.len() >= MIN_ANSWERS && long >= MIN_LONG).then(|| Example::Waits { answered: waits.len(), long, median: waits[waits.len() / 2], longest: waits[0] })
 }
 
+/// What introductions need of this host's history ([`Insights::intro`]).
+#[derive(Default)]
+pub struct Use {
+    /// Coocoo is in use for a while: first agent, days with work.
+    pub settled: bool,
+    /// How long each question answered in the last [`DAYS`] days waited (ms).
+    pub waits: Vec<u64>,
+    /// Agents the user wrote to, whatever came of it.
+    pub prompted: HashSet<String>,
+    /// Agents nobody started by hand: a schedule did, or another agent.
+    pub automatic: HashSet<String>,
+}
+
 impl Insights {
-    /// Whether Coocoo is in use on this host for a while (first agent, days with work), and how long
-    /// each question answered in the last [`DAYS`] days waited (ms). Blocking.
-    pub fn intro(&self, live: &[AgentSummary], now: i64) -> (bool, Vec<u64>) {
+    /// Blocking.
+    pub fn intro(&self, live: &[AgentSummary], now: i64) -> Use {
         let created = self.ledger.agents().into_iter().map(|a| a.created_at).chain(live.iter().map(|a| a.created_at));
         let mut at: Vec<i64> = created.collect();
         let first = at.iter().min().copied();
         at.extend(live.iter().map(|a| a.last_activity_at));
-        let events = self.log.read_kinds(now - 90 * DAY, now + 1, Some(&["agents.prompt", "request.answer"]));
-        at.extend(events.iter().map(|e| e.ts));
+        let events = self.log.read_kinds(now - 90 * DAY, now + 1, Some(&["agents.prompt", "request.answer", "agent.created"]));
+        at.extend(events.iter().filter(|e| e.kind != "agent.created").map(|e| e.ts));
         let days: HashSet<i64> = at.into_iter().map(|at| at.div_euclid(DAY)).collect();
         let settled = first.is_some_and(|first| first <= now - SETTLED * DAY) && days.len() >= WORKED;
-        let waits = events.iter().filter(|e| e.kind == "request.answer" && e.ts >= now - DAYS * DAY).filter_map(|e| u64::try_from(e.ms?).ok());
-        (settled, waits.collect())
+        let waits = events.iter().filter(|e| e.kind == "request.answer" && e.ts >= now - DAYS * DAY).filter_map(|e| u64::try_from(e.ms?).ok()).collect();
+        let (mut prompted, mut automatic) = (HashSet::new(), HashSet::new());
+        for e in events {
+            match (e.kind.as_str(), e.agent_id) {
+                ("agents.prompt", Some(id)) if e.actor == Actor::User => prompted.insert(id),
+                ("agent.created", Some(id)) if !matches!(e.meta.get("source").and_then(|s| s.as_str()), None | Some("user" | "card")) => automatic.insert(id),
+                _ => continue,
+            };
+        }
+        Use { settled, waits, prompted, automatic }
     }
 }
 

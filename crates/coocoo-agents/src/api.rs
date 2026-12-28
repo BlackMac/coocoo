@@ -678,7 +678,8 @@ impl Agents {
         };
         let agent = self.get(&p.id)?;
         self.refuse_while_draining()?;
-        if current_origin().is_some_and(|o| o.actor == Actor::User) {
+        let by_user = current_origin().is_some_and(|o| o.actor == Actor::User);
+        if by_user {
             agent.state.lock().wanted_by_user();
         }
         // Held until its turn began: an Improver on its way to another host starts nothing.
@@ -767,6 +768,9 @@ impl Agents {
                 self.coordinator_session_day(&agent.id, day);
             }
             self.begin_rounds(&agent.id);
+            if by_user && self.coordinator_of(&agent.id).is_some() && !self.is_improver(&agent.id) {
+                self.intro_needless(crate::intros::COORDINATOR);
+            }
         }
         // The turn is reserved, so its end comes after this.
         let watched = self.watch(p.report.as_deref(), &agent);

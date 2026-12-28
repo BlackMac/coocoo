@@ -1,5 +1,5 @@
-//! Introducing the Improver on real daemons: once for all linked hosts, when it is time for it, with
-//! an example from the user's own numbers.
+//! Introducing features on real daemons: each once for all linked hosts, when it is time for it, one a
+//! week, none while they are off; and the Improver's example from the user's own numbers.
 //! A test binary of its own, because the daemons read `$HOME/.omp`.
 #![cfg(unix)]
 
@@ -125,10 +125,6 @@ async fn once_for_all_hosts(home: &Path) {
     link(&b, &a).await;
     until("b hears of a", async || due(&b, "improver").await["due"] == true).await;
 
-    // Another introduction is another matter.
-    assert_eq!(ask(&c, "intro.show", json!({ "name": "other" })).await.unwrap(), json!({ "first": true }));
-    assert_eq!((due(&a, "other").await, due(&a, "improver").await), (json!({ "due": false }), json!({ "due": true })));
-
     // `c` is offline when it is shown. Of two devices one shows it.
     let at_c = c.local_addr();
     c.shutdown().await;
@@ -207,10 +203,168 @@ async fn with_an_older_host(home: &Path) {
     let d = dir(home, "newer");
     in_use(&d, 20, 6);
     let a = daemon(&d, None).await;
-    ask(&a, "hosts.add", json!({ "kind": "direct", "url": url, "token": b.token })).await.unwrap();
-    until("due although one cannot say", async || due(&a, "improver").await["due"] == true).await;
+    project(home, &a, "beside-an-older-host", 2).await;
+    assert_eq!(due(&a, "coordinator").await["due"], json!(true));
+    let host = ask(&a, "hosts.add", json!({ "kind": "direct", "url": url, "token": b.token })).await.unwrap();
+    until("linked", async || online(&a, host["id"].as_str().unwrap_or(&b.host_id)).await).await;
+    assert_eq!(due(&a, "improver").await["due"], json!(true), "although one cannot say");
+    assert_eq!(due(&a, "coordinator").await["due"], json!(false), "it may be in use there");
     assert_eq!(first(&a).await, json!(true));
     tokio::join!(a.shutdown(), b.shutdown());
+}
+
+/// The first of all that is due.
+async fn next(daemon: &Daemon) -> Value {
+    ask(daemon, "intro.next", json!({ "names": ["improver", "coordinator"] })).await.unwrap()
+}
+
+/// A project whose user started `agents` agents just now; its id and its coordinator's agent.
+async fn project(home: &Path, daemon: &Daemon, name: &str, agents: usize) -> (String, String) {
+    let path = home.join("work").join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    let project = ask(daemon, "projects.add", json!({ "path": path })).await.unwrap()["id"].as_str().unwrap().to_owned();
+    for i in 0..agents {
+        ask(daemon, "agents.create", json!({ "projectId": project, "title": format!("Agent {i}") })).await.unwrap();
+    }
+    let coordinators = ask(daemon, "coordinators.list", json!({ "projectId": project })).await.unwrap();
+    (project, coordinators[0]["agentId"].as_str().unwrap().to_owned())
+}
+
+fn rules(dir: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(dir.join("data/introduction-rules.json")).unwrap()).unwrap()
+}
+
+/// The last introduction was `days` ago.
+fn shown_ago(dir: &Path, days: i64) {
+    let mut kept = rules(dir);
+    kept["lastShown"] = json!(util::now_ms() - days * DAY);
+    std::fs::write(dir.join("data/introduction-rules.json"), kept.to_string()).unwrap();
+}
+
+async fn one_a_week_in_order(home: &Path) {
+    let (d, e) = (dir(home, "week-a"), dir(home, "week-b"));
+    in_use(&d, 20, 6);
+    let (a, b) = (daemon(&d, None).await, daemon(&e, None).await);
+    let (at_a, at_b) = (a.local_addr(), b.local_addr());
+    link(&a, &b).await;
+    link(&b, &a).await;
+    // Several agents work on the other host.
+    let (p, coordinator) = project(home, &b, "shop", 2).await;
+    let improver = json!({ "name": "improver" });
+    let shop = json!({ "name": "coordinator", "about": { "hostId": b.host_id, "projectId": p } });
+    let of = |name: &'static str| json!({ "names": [name] });
+    until("both are due", async || ask(&a, "intro.next", of("coordinator")).await.unwrap() == shop && next(&a).await == improver).await;
+    assert_eq!(due(&a, "coordinator").await, json!({ "due": true }), "older pages ask one by one");
+    assert_eq!(next(&b).await, improver);
+
+    // The first one is shown: the other waits, on both hosts, also when it is asked for directly.
+    assert_eq!(first(&a).await, json!(true));
+    assert_eq!(next(&a).await, json!({}));
+    until("b is told", async || next(&b).await == json!({})).await;
+    for host in [&a, &b] {
+        assert_eq!(ask(host, "intro.show", json!({ "name": "coordinator" })).await.unwrap(), json!({ "first": false }));
+    }
+    tokio::join!(a.shutdown(), b.shutdown());
+    shown_ago(&d, 6);
+    shown_ago(&e, 6);
+    let (a, b) = (daemon(&d, Some(at_a)).await, daemon(&e, Some(at_b)).await);
+    until("linked again", async || online(&a, &b.host_id).await && online(&b, &a.host_id).await).await;
+    assert_eq!((next(&a).await, next(&b).await), (json!({}), json!({})));
+    tokio::join!(a.shutdown(), b.shutdown());
+    shown_ago(&d, 8);
+    shown_ago(&e, 8);
+    let (a, b) = (daemon(&d, Some(at_a)).await, daemon(&e, Some(at_b)).await);
+    until("a week later", async || next(&a).await == shop && next(&b).await == shop).await;
+
+    // Off for all hosts and introductions, whichever host it is said to.
+    assert_eq!(ask(&b, "intro.settings", Value::Null).await.unwrap(), json!({ "off": false }));
+    assert_eq!(ask(&b, "intro.settings", json!({ "off": true })).await.unwrap(), json!({ "off": true }));
+    until("a is told", async || ask(&a, "intro.settings", Value::Null).await.unwrap() == json!({ "off": true })).await;
+    assert_eq!((next(&a).await, next(&b).await), (json!({}), json!({})));
+    assert_eq!(ask(&a, "intro.show", json!({ "name": "coordinator" })).await.unwrap(), json!({ "first": false }));
+    // What was said later counts, also after a while apart.
+    b.shutdown().await;
+    ask(&a, "intro.settings", json!({ "off": false })).await.unwrap();
+    let b = daemon(&e, Some(at_b)).await;
+    until("b learns it", async || ask(&b, "intro.settings", Value::Null).await.unwrap() == json!({ "off": false }) && next(&b).await == shop).await;
+    until("due again", async || next(&a).await == shop).await;
+
+    // The user writes to a coordinator: no introduction, but the next one need not wait for that.
+    let before = rules(&d)["lastShown"].clone();
+    let _ = ask(&b, "agents.prompt", json!({ "id": coordinator, "message": "Hi" })).await;
+    let told = |dir: &Path| std::fs::read_to_string(dir.join("data/introductions.json")).unwrap().contains("\"coordinator\"");
+    until("both know", async || told(&d) && told(&e)).await;
+    assert_eq!((next(&a).await, next(&b).await, &rules(&d)["lastShown"]), (json!({}), json!({}), &before));
+    tokio::join!(a.shutdown(), b.shutdown());
+}
+
+async fn online(daemon: &Daemon, host: &str) -> bool {
+    ask(daemon, "hosts.list", json!({})).await.unwrap().as_array().unwrap().iter().any(|h| h["id"] == json!(host) && h["online"] == true)
+}
+
+/// Nobody needs to be told what they use.
+async fn not_for_who_has_one(home: &Path) {
+    for (name, used) in [("unused", false), ("written-to", true), ("log-off", true), ("switched-off", true)] {
+        let d = dir(home, name);
+        in_use(&d, 20, 6);
+        let a = daemon(&d, None).await;
+        let (p, coordinator) = project(home, &a, name, 2).await;
+        let coordinator_due = async || ask(&a, "intro.next", json!({ "names": ["coordinator"] })).await.unwrap()["name"] == "coordinator";
+        assert!(coordinator_due().await, "{name}");
+        if name == "switched-off" {
+            // An earlier version did not keep that: only the switch tells.
+            ask(&a, "coordinators.set", json!({ "projectId": p, "enabled": false })).await.unwrap();
+        } else if used {
+            if name == "log-off" {
+                ask(&a, "insights.settings", json!({ "enabled": false })).await.unwrap();
+            }
+            let _ = ask(&a, "agents.prompt", json!({ "id": coordinator, "message": "Hi" })).await;
+        }
+        a.shutdown().await;
+        let _ = std::fs::remove_file(d.join("data/introductions.json"));
+        if name == "log-off" {
+            // It has a session since.
+            let meta = d.join("data/agents").join(&coordinator).join("meta.json");
+            let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+            let summary = if kept.get("summary").is_some() { &mut kept["summary"] } else { &mut kept };
+            summary["sessionFile"] = json!("/s/a.jsonl");
+            std::fs::write(meta, kept.to_string()).unwrap();
+        }
+        let a = daemon(&d, None).await;
+        assert_eq!(ask(&a, "intro.next", json!({ "names": ["coordinator"] })).await.unwrap()["name"] == "coordinator", !used, "{name}");
+        a.shutdown().await;
+    }
+}
+
+/// An agent a schedule started is not one of the user's.
+async fn not_for_scheduled_agents(home: &Path) {
+    let d = dir(home, "scheduled");
+    in_use(&d, 20, 6);
+    let a = daemon(&d, None).await;
+    let (p, _) = project(home, &a, "scheduled", 1).await;
+    let schedule = ask(&a, "schedules.add", json!({ "projectId": p, "name": "Daily", "prompt": "Look around", "cron": "0 8 * * *" })).await.unwrap();
+    ask(&a, "schedules.run", json!({ "projectId": p, "scheduleId": schedule["id"], "id": schedule["id"] })).await.unwrap();
+    let agents = async || ask(&a, "agents.list", json!({})).await.unwrap().as_array().unwrap().iter().filter(|a| a["role"].is_null()).count();
+    until("the run started one", async || agents().await == 2).await;
+    assert_eq!(due(&a, "coordinator").await, json!({ "due": false }));
+    ask(&a, "agents.create", json!({ "projectId": p, "title": "By hand" })).await.unwrap();
+    assert_eq!(due(&a, "coordinator").await, json!({ "due": true }));
+    a.shutdown().await;
+}
+
+/// The names an earlier version kept are read, and stay readable for it.
+async fn after_an_update(home: &Path) {
+    for (name, days, due) in [("updated-lately", 2, false), ("updated-late", 8, true)] {
+        let d = dir(home, name);
+        in_use(&d, 20, 6);
+        let before = json!({ "improver": util::now_ms() - days * DAY }).to_string();
+        std::fs::write(d.join("data/introductions.json"), &before).unwrap();
+        let a = daemon(&d, None).await;
+        project(home, &a, name, 2).await;
+        assert_eq!(next(&a).await["name"] == "coordinator", due, "{name}");
+        a.shutdown().await;
+        assert_eq!(std::fs::read_to_string(d.join("data/introductions.json")).unwrap(), before);
+    }
 }
 
 async fn the_example(home: &Path) {
@@ -237,7 +391,7 @@ async fn the_example(home: &Path) {
 }
 
 #[test]
-fn the_improver_is_introduced_once() {
+fn features_are_introduced_once() {
     let home = std::env::temp_dir().join(format!("coocoo-test-intro-{}", util::new_id()));
     omp_home(&home, 40);
     std::fs::write(home.join("omp"), "#!/bin/sh\nexit 0\n").unwrap();
@@ -248,6 +402,10 @@ fn the_improver_is_introduced_once() {
         once_for_all_hosts(&home).await;
         when_it_is_time(&home).await;
         with_an_older_host(&home).await;
+        one_a_week_in_order(&home).await;
+        not_for_who_has_one(&home).await;
+        not_for_scheduled_agents(&home).await;
+        after_an_update(&home).await;
         the_example(&home).await;
     });
     let _ = std::fs::remove_dir_all(&home);

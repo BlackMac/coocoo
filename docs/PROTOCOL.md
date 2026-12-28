@@ -1229,21 +1229,37 @@ text, post?, takenAt? (it reached the Improver), answer?, doneAt? }`.
 
 ### intro — `coocoo-core`, `coocoo-agents` (introductions of features)
 A feature is introduced to the user once, over all their devices and hosts, under a `name` (1–40 of
-`a-z`, `0-9`, `-`; so far `improver`). Each host keeps the names in `<data_dir>/introductions.json`
-(name → Unix ms) and exchanges them with each linked one whenever it learns a new one or their link comes
-up; names it does not know itself it keeps too. Only two hosts that have not seen each other since can
-both show one. `improver` also counts as shown where the Improver is or was on, or was followed.
+`a-z`, `0-9`, `-`; so far `improver` and `coordinator`, in this order). At most one comes in 7 days, and
+none while the user has them switched off. Each host keeps the names in `<data_dir>/introductions.json`
+(name → Unix ms) and the rules in `introduction-rules.json` (`{ lastShown?, off?: { at, value } }`, the
+later one of two hosts counts), and exchanges both with each linked one whenever it learns something or
+their link comes up; names it does not know itself it keeps too. Only two hosts that have not seen each
+other since can both show one.
+
+What is in use needs no introduction and counts as shown, without a pause of 7 days for the others:
+- `improver` where the Improver is or was on, or was followed.
+- `coordinator` where the user wrote to a project's coordinator (or started a card with one), set one up,
+  changed it or ran its round, where one is switched off, and where one started agents. Messages of agents
+  and rounds do not count. What happened before this was kept is read from the usage log; without a log, a
+  coordinator that ever got a message counts as in use.
+
+`coordinator` waits for its occasion: a project in which at least two agents the user started (themselves
+or with a card) were active within 24 hours. Agents started by a schedule or another agent, archived ones,
+coordinators and projects with a persona do not count.
 
 | Method | Who | Params | Result |
 |---|---|---|---|
-| `intro.due` | all | `{ name }` | `{ due, wait? }` — `due`: neither this host nor a linked one that answers within 5 s has it as shown, and on one of them the first agent is at least 7 days old and work was done on 5 days or more. `wait`: ask again soon, a linked host is offline and the daemon started less than 20 s ago |
-| `intro.show` | user | `{ name }` | `{ first }` — the client shows it now unless `first` is `false`; from then on it counts as shown, however it is closed |
-| `intro.part` | linked daemon | `{ name }` | `{ seen, settled, waits: ms[] }` — one host's part of `intro.due` and `improver.example` |
-| `intro.tell` | linked daemon | `{ seen: name[] }` | the same, of the asked host |
+| `intro.next` | all | `{ names }` | `{ name?, about?: { hostId, projectId }, wait? }` — the first of `names` that is due: neither this host nor a linked one that answers within 5 s has it as shown, on one of them the first agent is at least 7 days old and work was done on 5 days or more, and there is an occasion (`about`, the project with the most agents on any host). All but `improver` come only when every linked host that is online can say whether the feature is in use there; older ones cannot. `wait`: ask again soon, a linked host is offline and the daemon started less than 20 s ago |
+| `intro.due` | all | `{ name }` | `{ due, wait? }` — the same for one name, for older clients |
+| `intro.show` | user | `{ name }` | `{ first }` — the client shows it now unless `first` is `false` (it, or another one, was shown meanwhile, or they were switched off); from then on it counts as shown, however it is closed |
+| `intro.settings` | all; changes: user | `{ off? }` | `{ off }` — the switch for all introductions, on every linked host |
+| `intro.part` | linked daemon | `{ name }` | `{ seen, settled, waits: ms[], knows, about?: { projectId, agents, lastActivityAt } }` — one host's part of `intro.next` and `improver.example` |
+| `intro.tell` | linked daemon | `{ seen: name[], lastShown?, off? }` | the same, of the asked host |
 
 The web UI asks once it knows its hosts, and shows one only on the Overview, with no dialog, menu or text
 begun, and after 10 seconds without input. Its dialog has the kind `intro.<name>`, so the usage log has
-`ui.dialog.open`, `submit` (accepted) and `cancel` (dismissed) for it.
+`ui.dialog.open` (`meta.auto`: whether it came by itself), `submit` (accepted) and `cancel` (dismissed)
+for it, and `introductions` of `insights.workflows` counts them. Nothing of this is kept while the log is off.
 
 ### secrets — `coocoo-agents` (secrets for agents, per project)
 Stored on the project's host in `<data_dir>/secrets/<projectId>.json` (directory 0700, file 0600,
@@ -1333,7 +1349,7 @@ compare? (default true: also the equally long period before `from`) }`.
 | `insights.usage` | `InsightsQuery` | `UsageReport` — `hosts` (per host: `statsDb`, `syncedAt`, `schema` = omp's `rollup_version`, `statsError`, `logSince`, `logEnabled`), `totals` / `prev` (cost split input/output/cache read/cache write, tokens, requests, failed, aborted, prompts, commits, lines, agents, subagents, activeMs, activeDays, streak, cardsDone), `days` (every local day: cost/tokens/requests per model, commits, prompts, `personPrompts` (those a person wrote; absent from older hosts), flagged, `apiPrompts`, `apiFlagged`, cardsDone), `models` (cacheHit, ttft, tps, failed), `projects`, `agents` (cost by main/subagents/advisor, session files, commits with `match`, `dayCost`, `deleted`), `tools`, `heatmap` (weekday × hour prompts), `frustration` (`prompts` a person wrote in Coocoo and the `flagged` ones among them, with omp's signals; `api`: the same for prompts through the API; `examples` carry the prompt text, ≤ 400 chars), `allModels` |
 | `insights.tools` | `InsightsQuery & { tool? }` | `ToolReport` — tool calls and errors by omp version, see “Tool errors” below: `tools` (per tool over all hosts: `calls`, `errors`, `cancelled`, `classes`, `prev`, and `hosts`/`versions`/`models` each split by that one property), `rows` (every combination of host, tool, version and model), `hosts` as in `insights.usage`, plus `unreadSessions` |
 | `insights.decisions` | `InsightsQuery` (without `model`) | `DecisionReport` — what the user only nodded through, see “Decisions” below: `now` / `prev` (`chat`, `dialog`, `needsYou`: `{ answers, agreed, guarded }` each, `timedOut`, `unreadDialogs`, `afterWork`, `takenBack`, `topics`: agreements per guarded topic), `openCases` and `takenBackCases` (the 40 latest: `{ hostId, agentId, projectId?, ts, channel: "chat" \| "dialog", agent, user }`), `hosts` as in `insights.usage` |
-| `insights.workflows` | `InsightsQuery` | `WorkflowReport` — `kpis` (agents started, prompts per agent, autonomy, needs-you wait, abort rate, agent → commit; with `prev`), `journey` and `kanban` funnels (count, median time to the next stage, `stuck` examples), `shapes`, `sequences` (3–5 step n-grams per agent or 30-min client session), `features`, `friction`, `lastAnalyze`, `logSince`, `events`/`reconstructed` counts. Examples are `ExampleRef { hostId, agentId?, projectId?, cardId?, label?, ts }` |
+| `insights.workflows` | `InsightsQuery` | `WorkflowReport` — `kpis` (agents started, prompts per agent, autonomy, needs-you wait, abort rate, agent → commit; with `prev`), `journey` and `kanban` funnels (count, median time to the next stage, `stuck` examples), `shapes`, `sequences` (3–5 step n-grams per agent or 30-min client session), `features`, `friction`, `introductions` (`{ name, shown, accepted, dismissed, unknown, reopened, usedWithin14Days? }` for each that came in the period: closed pages are `unknown`, `reopened` counts the times the user opened it themselves, `usedWithin14Days` is absent until it is known: the user wrote to a coordinator, or the Improver was switched on), `lastAnalyze`, `logSince`, `events`/`reconstructed` counts. Examples are `ExampleRef { hostId, agentId?, projectId?, cardId?, label?, ts }` |
 | `insights.swarm` | `{ days (1–90) }` (per host) | `SwarmPart` — the asked host's own part of the Swarm view, see “Swarm” below: `{ from, to, logSince?, logEnabled, agents: [{ id, projectId?, turns, api?, last?, startedBy?: "user" \| "api" \| "agent" \| "schedule" \| "coordinator", parentId? }], messages: [{ from? (absent: the user), to, count }] }` |
 | `insights.events` | `InsightsQuery & { limit? (10 000) }` | `{ events: InsightEvent[], truncated, hosts }` — the recorded log, oldest first, newest `limit` kept |
 | `insights.track` | `{ clientId, device, events: [{ ts, kind ("ui.…"), agentId?, projectId?, cardId?, meta? }] }` | `{}` — client events, recorded by the home daemon (≤ 500 per call; meta values are cut to short strings, numbers and booleans) |
@@ -1430,7 +1446,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
 (prompt length, image count, a slash command's name, a panel or dialog name, a model). Recorded are:
 - **Actions** with user intent, by the host that executes them, once (nested calls are not
   recorded again): `agents.create/prompt/abort/respond/setModel/setThinking/markRead/rename/hibernate/keepContext/archive/delete`
-  (`agents.prompt` with `meta.context` when given),
+  (`agents.prompt` with `meta.context` when given, and `meta.coordinator` when it goes to a project's coordinator),
   `boards.card*`, `boards.update`, `boards.source*`, `git.commit/merge/push/fetch/fastForward/resetToBase/prCreate/prMerge/worktreeCreate/worktreeRemove`,
   `browser.start/open/navigate/watch/input` (input at most every 10 min per client and profile),
   `terminal.open`, `actions.run`, `projects.add/setPath/remove`, `hosts.add/remove`, `fleet.set/release/configure/rulesSave/round/projectAdd/projectSet/agentSet/agentStop/answer/relay`, `improver.set/take/release/react/rule/orderAdd/orderDone/cardAdd/findingAdd/findingStart/findingClose/postAdd`, `insights.analyze`.

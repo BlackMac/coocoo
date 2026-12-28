@@ -8,6 +8,7 @@
   import { actionDisabled, actionIcon, actionRun, actionsFor, type ActionContext, showRun, startAction } from '../lib/actions';
   import { worktreeOf } from '../lib/git.svelte';
   import { Bot, CornerDownLeft, FolderGit2, Gamepad2, LayoutDashboard, MessagesSquare, Newspaper, Moon, Plus, Search, Server, Settings, Sprout, Waypoints } from '../lib/icons';
+  import { INTRODUCTIONS } from '../introductions';
   import StatusDot from './StatusDot.svelte';
 
   let { onnew }: { onnew: () => void } = $props();
@@ -36,7 +37,7 @@
       { id: 'a:swarm', group: 'Actions', label: 'Swarm', icon: Waypoints, run: () => router.go({ name: 'swarm' }) },
       { id: 'a:forum', group: 'Actions', label: 'Forum', icon: MessagesSquare, run: () => router.go({ name: 'forum' }) },
       ...(fleet.improverShown ? [{ id: 'a:improver', group: 'Actions' as const, label: 'Improver', icon: Sprout, run: () => router.go({ name: 'improver' }) }] : []),
-      { id: 'a:improver-intro', group: 'Actions', label: 'What is the Improver?', icon: Sprout, run: () => (ui.dialog = { kind: 'intro.improver' }) },
+      ...INTRODUCTIONS.map((i) => ({ id: `a:${i.name}-intro`, group: 'Actions' as const, label: i.question, icon: i.icon, run: () => (ui.dialog = i.dialog()) })),
       { id: 'a:vibe', group: 'Actions', label: 'Vibe controller', hint: 'G V', icon: Gamepad2, run: () => router.go({ name: 'vibe' }) },
       { id: 'a:set', group: 'Actions', label: 'Hosts & settings', hint: 'G S', icon: Settings, run: () => router.go({ name: 'settings' }) },
       { id: 'a:proj', group: 'Actions', label: 'Add project…', icon: FolderGit2, run: () => (ui.dialog = { kind: 'addProject' }) },

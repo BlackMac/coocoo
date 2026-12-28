@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use coocoo_proto::insights::{Actor, InsightEvent};
+use coocoo_proto::util::now_ms;
 use coocoo_proto::{Board, Card, CardColumn};
 use serde_json::Value;
 
@@ -18,6 +19,8 @@ const MINUTE_MS: i64 = 60_000;
 /// An interrupted question asked again within this counts as re-asked.
 const REASK_MS: i64 = 10 * MINUTE_MS;
 const LONG_WAIT_MS: i64 = 15 * MINUTE_MS;
+/// Use of a feature this soon after its introduction counts.
+const USED_AFTER_MS: i64 = 14 * 86_400_000;
 /// An abort followed by a prompt this soon was a correction, not giving up.
 const RECOVER_MS: i64 = 2 * MINUTE_MS;
 const QUICK_TURN_MS: i64 = 2 * MINUTE_MS;
@@ -288,9 +291,50 @@ pub fn mine(q: &Query, partials: Vec<WorkflowPartial>) -> WorkflowReport {
         sequences: ctx.sequences(cur),
         features: ctx.features(cur),
         friction: ctx.friction(cur, prev),
+        introductions: introductions(&events, cur, now_ms()),
         last_analyze,
         hosts,
     }
+}
+
+/// What became of the introductions shown in `span`, from the dialogs `intro.<name>`; `events` in
+/// order of time.
+fn introductions(events: &[InsightEvent], span: Span, now: i64) -> Vec<Introduction> {
+    let name = |e: &InsightEvent| Some(meta_str(e, "dialog")?.strip_prefix("intro.")?.to_owned());
+    let mut found: BTreeMap<String, (Introduction, i64)> = BTreeMap::new();
+    for (i, open) in events.iter().enumerate().filter(|(_, e)| e.kind == "ui.dialog.open" && span.has(e.ts)) {
+        let Some(name) = name(open) else { continue };
+        let (it, _) = found.entry(name.clone()).or_insert_with(|| (Introduction { name: name.clone(), ..Introduction::default() }, open.ts));
+        if meta_bool(open, "auto") == Some(false) {
+            it.reopened += 1;
+            continue;
+        }
+        if it.shown == 0 {
+            found.get_mut(&name).expect("just added").1 = open.ts;
+        }
+        let it = &mut found.get_mut(&name).expect("just added").0;
+        it.shown += 1;
+        // The next thing that client does with a dialog.
+        let end = events[i + 1..].iter().find(|e| e.client_id == open.client_id && e.kind.starts_with("ui.dialog."));
+        match end.filter(|e| meta_str(e, "dialog") == meta_str(open, "dialog")).map(|e| e.kind.as_str()) {
+            Some("ui.dialog.submit") => it.accepted += 1,
+            Some("ui.dialog.cancel") => it.dismissed += 1,
+            _ => it.unknown += 1,
+        }
+    }
+    let used = |name: &str, e: &InsightEvent| match name {
+        "coordinator" => e.kind == "agents.prompt" && e.actor == Actor::User && e.ok && meta_bool(e, "coordinator") == Some(true),
+        "improver" => e.kind == "improver.role" && meta_bool(e, "set") == Some(true),
+        _ => false,
+    };
+    let finish = |(mut it, from): (Introduction, i64)| {
+        let end = from + USED_AFTER_MS;
+        let is_used = events.iter().any(|e| (from..end).contains(&e.ts) && used(&it.name, e));
+        // Only what lies in the period is known.
+        it.used_within_14_days = (it.shown > 0 && (is_used || end <= span.to.min(now))).then_some(is_used);
+        it
+    };
+    found.into_values().map(finish).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -1308,6 +1352,51 @@ mod tests {
         assert_eq!(shape("autonomous").commit_rate, Some(0.0));
         assert_eq!(shape("quickQuestion").commit_rate, None);
         assert_eq!(shape("pingPong").prompts_median, 6.0);
+    }
+
+    #[test]
+    fn introductions_count_what_came_of_them() {
+        let ui = |ts: i64, client: &str, what: &str, dialog: &str, auto: Option<bool>| {
+            let mut e = InsightEvent::new(format!("ui.dialog.{what}")).meta("dialog", dialog);
+            (e.ts, e.client_id) = (ts, Some(client.to_owned()));
+            if let Some(auto) = auto { e.meta("auto", auto) } else { e }
+        };
+        let prompt = |ts: i64, coordinator: bool| {
+            let mut e = ev(ts, "agents.prompt", "c").meta("coordinator", coordinator);
+            e.actor = Actor::User;
+            e
+        };
+        let coordinator = "intro.coordinator";
+        let mut events = vec![
+            ui(FROM - 1, "a", "open", coordinator, Some(true)),
+            ui(FROM, "a", "open", "intro.improver", None),
+            ui(FROM + 1, "a", "cancel", "intro.improver", None),
+            ui(FROM + DAY, "a", "open", coordinator, Some(true)),
+            // Another client in between is another matter.
+            ui(FROM + DAY + 1, "b", "cancel", coordinator, None),
+            ui(FROM + DAY + 2, "a", "submit", coordinator, None),
+            ui(FROM + 2 * DAY, "a", "open", coordinator, Some(false)),
+            ui(FROM + 2 * DAY + 1, "a", "cancel", coordinator, None),
+            // The page went away: the next dialog there is another one.
+            ui(FROM + 3 * DAY, "b", "open", coordinator, Some(true)),
+            ui(FROM + 4 * DAY, "b", "open", "newAgent", None),
+        ];
+        let of = |events: &[InsightEvent], days: i64| {
+            let span = Span { from: FROM, to: FROM + days * DAY };
+            introductions(events, span, i64::MAX).into_iter().map(|i| (i.name, [i.shown, i.accepted, i.dismissed, i.unknown, i.reopened], i.used_within_14_days)).collect::<Vec<_>>()
+        };
+        let shown = |used: Option<bool>, improver: Option<bool>| {
+            vec![("coordinator".to_owned(), [2, 1, 0, 1, 1], used), ("improver".to_owned(), [1, 0, 1, 0, 0], improver)]
+        };
+        assert_eq!(of(&events, 10), shown(None, None));
+        assert_eq!(of(&events, 14), shown(None, Some(false)));
+        events.push(prompt(FROM + 5 * DAY, false));
+        events.push(prompt(FROM + 15 * DAY, true));
+        assert_eq!(of(&events, 30), shown(Some(false), Some(false)), "another agent, and too late");
+        events.push(prompt(FROM + 15 * DAY - 1, true));
+        assert_eq!(of(&events, 16), shown(Some(true), Some(false)));
+        // Not over in the real world yet.
+        assert_eq!(introductions(&events, Span { from: FROM, to: FROM + 30 * DAY }, FROM + 2 * DAY)[1].used_within_14_days, None);
     }
 
     #[test]

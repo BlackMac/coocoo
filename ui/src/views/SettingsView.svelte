@@ -8,6 +8,7 @@
   import { ui, type ThemePref } from '../lib/ui.svelte';
   import { Copy, Laptop, Monitor, Moon, Plus, Server, Sun, Trash2, Cloud, Bell, Check, CircleAlert, Download, RefreshCw, RotateCcw, Settings } from '../lib/icons';
   import { desktopUpdate } from '../lib/desktop-update.svelte';
+  import { INTRODUCTIONS } from '../introductions';
   import { EDITORS, defaultSshTarget, editor, isThisComputer, setEditorApp, setSshTarget } from '../lib/editor.svelte';
   import HostDot from '../components/HostDot.svelte';
   import { href } from '../lib/router.svelte';
@@ -18,6 +19,24 @@
   const improver = $derived(fleet.improverRoles[0]);
   /** Between two hosts. */
   const leaving = $derived(Object.values(fleet.improvers).find((s) => s.moving?.state === 'paused')?.moving);
+
+  /** `undefined`: not known yet, or an older daemon without the switch. */
+  let introsOff = $state<boolean>();
+  $effect(() => {
+    if (fleet.conn !== 'open') return;
+    fleet.call('intro.settings', undefined).then(
+      (s) => (introsOff = s.off),
+      () => {},
+    );
+  });
+  async function introduceFeatures(box: HTMLInputElement) {
+    try {
+      introsOff = (await fleet.call('intro.settings', { off: !box.checked })).off;
+    } catch (err) {
+      ui.error('Could not change the introductions', err);
+    }
+    box.checked = !introsOff;
+  }
 
   let reveal = $state(false);
   let notify = $state(notificationsEnabled());
@@ -424,6 +443,25 @@
         </span>
         <button class="btn ghost sm" onclick={() => (ui.dialog = { kind: 'intro.improver' })}>What is this?</button>
         <button class="btn sm" onclick={() => (ui.dialog = { kind: 'improver' })}><Settings size={13} /> Config</button>
+      </div>
+    </section>
+
+    <section>
+      <h2 class="section-title">Introductions</h2>
+      <div class="card pad" style="display:flex;flex-direction:column;gap:12px">
+        {#if introsOff !== undefined}
+          <div class="row">
+            <label class="lbl" for="introduce">Introduce features I do not use yet</label>
+            <label class="switch"><input id="introduce" type="checkbox" checked={!introsOff} onchange={(e) => introduceFeatures(e.currentTarget)} /></label>
+          </div>
+          <span class="muted">Each one once, at most one a week, on the Overview while you are not busy there. For all your devices and linked hosts.</span>
+        {/if}
+        {#each INTRODUCTIONS as intro (intro.name)}
+          <div class="row">
+            <span>{intro.label}</span>
+            <button class="btn sm" aria-label={intro.question} onclick={() => (ui.dialog = intro.dialog())}>Show</button>
+          </div>
+        {/each}
       </div>
     </section>
 

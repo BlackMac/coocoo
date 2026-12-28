@@ -830,8 +830,29 @@ pub struct WorkflowReport {
     pub sequences: Vec<Sequence>,
     pub features: Vec<Feature>,
     pub friction: Vec<Friction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub introductions: Vec<Introduction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_analyze: Option<AnalyzeRun>,
+}
+
+/// What became of the introduction of a feature that came by itself in the period.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Introduction {
+    /// As in `intro.*`.
+    pub name: String,
+    pub shown: u64,
+    pub accepted: u64,
+    pub dismissed: u64,
+    /// The page was closed in the middle.
+    pub unknown: u64,
+    /// The user opened it again themselves.
+    pub reopened: u64,
+    /// Whether the feature was in use within 14 days of the first time it was shown; absent while
+    /// these are not over. That it was does not say why.
+    #[serde(default, rename = "usedWithin14Days", skip_serializing_if = "Option::is_none")]
+    pub used_within_14_days: Option<bool>,
 }
 
 /// Median and p90 of a sample (nearest rank); `None` when empty.

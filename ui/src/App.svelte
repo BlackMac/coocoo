@@ -21,6 +21,7 @@
   import ImproverDialog from './components/ImproverDialog.svelte';
   import ImproverIntro from './improver/ImproverIntro.svelte';
   import FeedDialog from './feed/FeedDialog.svelte';
+  import CoordinatorIntro from './coordinator/CoordinatorIntro.svelte';
   import SecretDialog from './components/SecretDialog.svelte';
   import Overview from './views/Overview.svelte';
   import ProjectView from './views/ProjectView.svelte';
@@ -30,7 +31,7 @@
    import { track } from './lib/track';
   import { introduce } from './lib/intro.svelte';
   import { resumeNotifications } from './lib/notify.svelte';
-  import { ownExample } from './improver/own-example.svelte';
+  import { INTRODUCTIONS } from './introductions';
   import { desktopUpdate } from './lib/desktop-update.svelte';
   // Heavy and rarely opened: loaded on first visit.
   const StatsView = () => import('./views/StatsView.svelte');
@@ -59,7 +60,7 @@
     if (!fleet.ready || introducing) return;
     introducing = true;
     resumeNotifications();
-    void introduce({ name: 'improver', dialog: { kind: 'intro.improver' }, prepare: () => ownExample.load() });
+    void introduce(INTRODUCTIONS);
   });
 
   const route = $derived(router.route);
@@ -219,6 +220,8 @@
     <FeedDialog />
   {:else if ui.dialog?.kind === 'intro.improver'}
     <ImproverIntro />
+  {:else if ui.dialog?.kind === 'intro.coordinator'}
+    <CoordinatorIntro hostId={ui.dialog.hostId} projectId={ui.dialog.projectId} />
   {:else if ui.dialog?.kind === 'improver' || (ui.dialog?.kind === 'coordinator' && fleet.improvers[ui.dialog.hostId]?.home?.projectId === ui.dialog.projectId)}
     <ImproverDialog />
   {:else if ui.dialog?.kind === 'coordinator'}

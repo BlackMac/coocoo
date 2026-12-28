@@ -36,6 +36,7 @@ use tokio::sync::oneshot;
 
 use crate::Agents;
 use crate::cron::{self, Cron};
+use crate::intros::COORDINATOR;
 use crate::state::{Agent, Life};
 use crate::title::TitleFrom;
 
@@ -224,11 +225,15 @@ impl Agents {
                 if self.is_improver_home(&p.project_id) {
                     return Err(ApiError::conflict("this is the Improver's project: switch it on or off and set it up in Settings (`improver.set`)"));
                 }
-                ok(self.coordinator_set(p).await?)
+                let set = self.coordinator_set(p).await?;
+                self.intro_needless(COORDINATOR);
+                ok(set)
             }
             "coordinators.run" => {
                 let ProjectParams { project_id } = params(p)?;
-                ok(self.coordinator_run(&project_id).await?)
+                let ran = self.coordinator_run(&project_id).await?;
+                self.intro_needless(COORDINATOR);
+                ok(ran)
             }
             "coordinators.rules" => {
                 let ProjectParams { project_id } = params(p)?;
@@ -1236,6 +1241,26 @@ mod tests {
             st.summary.session_file = Some("/s/a.jsonl".into());
             st.leave_session(1);
         }), "it left its session");
+    }
+
+    #[tokio::test]
+    async fn only_the_users_message_shows_that_they_know_coordinators() {
+        use coocoo_proto::insights::{Actor, ORIGIN, Origin};
+        let user = || Origin { actor: Actor::User, ..Origin::daemon() };
+        for (id, origin, known) in [("c", user(), true), ("c", Origin::agent("other"), false), ("c", Origin::daemon(), false), ("other", user(), false)] {
+            let (agents, root) = fleet(3);
+            add(&agents, "other", "p", Life::Hibernated, |_| {});
+            assert!(!agents.intro_seen(COORDINATOR));
+            // No process can start here; the message counts all the same.
+            let _ = ORIGIN.scope(origin.clone(), agents.dispatch("agents.prompt", json!({ "id": id, "message": "Hi" }))).await;
+            assert_eq!(agents.intro_seen(COORDINATOR), known, "{id} {:?}", origin.actor);
+            let _ = std::fs::remove_dir_all(root);
+        }
+        // One that handed out work is in use, whoever asked it to.
+        let (agents, root) = fleet(3);
+        add(&agents, "child", "p", Life::Hibernated, |s| s.parent_id = Some("c".into()));
+        assert!(agents.intro_seen(COORDINATOR));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
