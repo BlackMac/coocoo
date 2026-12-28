@@ -17,34 +17,26 @@ return [
     'github_timeout' => 2,
 
     // Hide the star count until the repo has at least this many stars (0 = always show).
-    'stars_min' => 0,
+    'stars_min' => 25,
 
     // Used when GitHub is unreachable and nothing is cached yet. Update on each release.
     'fallback_release' => [
-        'tag' => 'v0.3.0',
-        'name' => 'Coocoo v0.3.0',
-        'published_at' => '2026-10-23T21:56:38Z',
-        'html_url' => 'https://github.com/BlackMac/coocoo/releases/tag/v0.3.0',
+        'tag' => 'v0.28.0',
+        'name' => 'Coocoo v0.28.0',
+        'published_at' => '2026-12-27T14:20:42Z',
+        'html_url' => 'https://github.com/BlackMac/coocoo/releases/tag/v0.28.0',
         'body_html' => '',
         'assets' => [
-            ['name' => 'Coocoo_0.3.0_universal.dmg', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.3.0/Coocoo_0.3.0_universal.dmg', 'size' => 0],
-            ['name' => 'Coocoo_0.3.0_x64-setup.exe', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.3.0/Coocoo_0.3.0_x64-setup.exe', 'size' => 0],
-            ['name' => 'Coocoo_0.3.0_amd64.AppImage', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.3.0/Coocoo_0.3.0_amd64.AppImage', 'size' => 0],
-            ['name' => 'Coocoo_0.3.0_amd64.deb', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.3.0/Coocoo_0.3.0_amd64.deb', 'size' => 0],
+            ['name' => 'Coocoo_0.28.0_universal.dmg', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.28.0/Coocoo_0.28.0_universal.dmg', 'size' => 22201738],
+            ['name' => 'Coocoo_0.28.0_x64-setup.exe', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.28.0/Coocoo_0.28.0_x64-setup.exe', 'size' => 9194637],
+            ['name' => 'Coocoo_0.28.0_amd64.AppImage', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.28.0/Coocoo_0.28.0_amd64.AppImage', 'size' => 89934328],
+            ['name' => 'Coocoo_0.28.0_amd64.deb', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.28.0/Coocoo_0.28.0_amd64.deb', 'size' => 12122952],
         ],
     ],
 
-    // Measured numbers shown on the homepage. Keep in sync with README.md "Resource use".
-    'stats' => [
-        'daemon_rss_mb' => '7.6',
-        'binary_mb' => '5.4',
-        'ui_kb' => '91',
-        'measured' => 'Linux x86_64, release builds, 2026-10-22',
-        'method_url' => 'https://github.com/BlackMac/coocoo#resource-use',
-        'agent_mb' => '150–210',
-        'chromium_mb' => '~350',
-        'hibernate_min' => 15,
-    ],
+    // Measured numbers on the homepage: a fresh install of the released Linux x86_64 binary,
+    // idle for 45 s (VmRSS), then CPU ticks over 30 s. README.md says how to measure again.
+    'stats' => ['version' => '0.28.0', 'daemon_rss_mb' => '8.4', 'measured' => 'December 2026'],
 
     // Impressum / Datenschutz.
     'legal' => [
