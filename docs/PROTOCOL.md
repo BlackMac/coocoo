@@ -66,11 +66,12 @@ Params marked `?` are optional. Return types refer to `types.rs`.
 | `push.poll` | `{ clientId, device?, prefs?, deviceKey?, held?: host id[] }` | `{ hold: bool, message: { title, body, hash, tag, always } \| null }` — a running client asks about every minute. `hold`: finished turns wait for the morning message; `held`: hosts whose finished turns the client held back since it last asked. A client without a push subscription shows its notifications itself: it is registered by this call and gets its morning message here, once. The desktop app's shell asks as `desktop-app` |
 | `push.open` | `{ today: "YYYY-MM-DD", until }` | `{ kind: "urgent" \| "waiting" \| "due" \| "decision" \| "todo" \| "finished", agent, ts, same? }[]` — what is open for the user on this host on that day, which ends at `until` (Unix ms), for a linked host's morning message. `agent`: title; items with the same `same` are one thing |
 | `push.covered` | `{ deviceKey, day, hosts, needsYou, finished }` | `{}` — a linked host's morning message of that day, with everything of `hosts`, reached the device: this host sends it none, unless it is linked to further hosts or the device wants more from it |
-| `push.pushes` | `{ deviceKey, kind: "needs_you" \| "urgent" \| "failed" \| "finished" \| "paused" \| "resumed" }` | `bool` — whether this host itself pushes that at once to the device: a linked host then does not |
+| `push.reminded` | `{ since }` | `Need[]` — open entries the user was reminded of since then, for a linked host that was not there |
+| `push.pushes` | `{ deviceKey, kind: "needs_you" \| "urgent" \| "due" \| "failed" \| "finished" \| "paused" \| "resumed" }` | `bool` — whether this host itself pushes that at once to the device: a linked host then does not |
 | `push.devices` | – | `{ clientId, device, prefs, itself, createdAt, lastSeen }[]` — registered devices, `itself`: without a push subscription (`push.poll`) (endpoints and keys never leave the daemon) |
 | `push.ack` | `{ clientId, visible: bool }` | `{}` — presence: while a client of `clientId` is visible, this daemon pushes nothing to its subscriptions (the tab already shows it), except the morning message. Clients repeat `visible: true` every 30 s; after 90 s without it they count as gone |
 
-Push delivery: each daemon pushes the events of its own agents and of the hosts it is linked to, as a subscription takes only messages signed with the key of the daemon it was made with (`agent.request` → "Agent needs you"; `agent.updated` with `unread` and no open request → "Agent failed", or "Ready for review" for devices without a morning message; `needs.updated` with `alert` → "Urgent: needs you now" with the project's name, for devices with `needsYou`; `quota.updated` → one message about a provider's limit, its end in the device's time and who is paused, for devices with `finished`, replaced silently when work goes on). An ended turn is pushed once until it is read. A device registered with several linked daemons gets every event once if they share its `deviceKey` (`push.pushes`), else, or when a host does not know `push.pushes`, once per daemon. A dialog passed on to another chat is pushed once, with the original, unless the asking host is not linked. What happens while a link is down is not pushed later; it is in the morning message. Payloads carry only the notification title, the agent title (per `agentNames`) and the deep link — never transcript text. A push service answering `404`/`410` prunes the subscription; devices unseen for 90 days are swept every 6 h. The client needs HTTPS and a service worker (`/sw.js`); iOS additionally requires the Home Screen install (the settings view explains this case).
+Push delivery: each daemon pushes the events of its own agents and of the hosts it is linked to, as a subscription takes only messages signed with the key of the daemon it was made with (`agent.request` → "Agent needs you"; `agent.updated` with `unread` and no open request → "Agent failed", or "Ready for review" for devices without a morning message; `needs.updated` with `remind` → "Due at 18:00"; `needs.updated` with `alert` → "Urgent: needs you now" with the project's name, for devices with `needsYou`; `quota.updated` → one message about a provider's limit, its end in the device's time and who is paused, for devices with `finished`, replaced silently when work goes on). An ended turn is pushed once until it is read. A device registered with several linked daemons gets every event once if they share its `deviceKey` (`push.pushes`), else, or when a host does not know `push.pushes`, once per daemon. A dialog passed on to another chat is pushed once, with the original, unless the asking host is not linked. What happens while a link is down is not pushed later; it is in the morning message. Payloads carry only the notification title, the agent title (per `agentNames`) and the deep link — never transcript text. A push service answering `404`/`410` prunes the subscription; devices unseen for 90 days are swept every 6 h. The client needs HTTPS and a service worker (`/sw.js`); iOS additionally requires the Home Screen install (the settings view explains this case).
 
 Morning message: once a day, from `morningAt` in the device's `timeZone`, one notification says what is open on the daemon's own and the linked hosts (`push.open`): how many of what, with `agentNames` the titles of the first two agents, and which hosts are missing. Hosts that are away are named; of hosts that do not know `push.open` only the agents count (`agents.list`), and they are named, too. It opens the overview. Nothing open: no message.
 - The daemon that holds finished turns back for a device sends the message to it, so nothing depends on another host. What was held back before the user chose `atOnce` still comes with one last message.
@@ -561,20 +562,32 @@ A client shows everything that waits for the user on all hosts in one list. Open
 (`AgentDetail.requests`), copies passed on and agents that stopped with an error are in it by
 themselves, from the methods above; what is nowhere else is an entry here, a `Need`, in
 `<data_dir>/needs.json` on the host of the agent that added it: `{ id, hostId, kind: "decision" |
-"todo", projectId?, projectHost?, projectName?, title, reason, options?, recommended?, link?, due?
-(YYYY-MM-DD), pr?, cardId?, urgent? (why), calmed?, solved?: { at, note? }, tell?, author: { id, title },
-snoozedUntil?, createdAt, updatedAt, closed?: { at, why, answer?, note? } }`. All texts are plain text:
-a client shows them without Markdown or images, and a link with where it leads.
+"todo", projectId?, projectHost?, projectName?, title, reason, options?, effects?, recommended?, link?,
+linkLabel?, steps?: { text, link?, linkLabel?, copy? }[], pictures?: { name, mime, caption? }[], worked?, otherwise?,
+after?, due? (YYYY-MM-DD), dueAt?, remindAt?, remindedAt?, pr?, cardId?, urgent? (why), calmed?,
+solved?: { at, note? }, asked?: { at, what, text?, to: { id, title }, reply?: { at, note? } }, tell?,
+author: { id, title }, snoozedUntil?, createdAt, updatedAt, closed?: { at, why, answer?, note? } }`. All
+texts are plain text: a client shows them without Markdown, and a link always with its host, whatever
+`linkLabel` says.
+
+An entry takes the user by the hand: somebody who knows nothing of the agent's work settles it without
+searching. `steps` say what to do (for a decision, what to look at first; `copy` is a value to paste
+there), `effects` what each of `options` leads to (in their order, empty for one that says it itself),
+`worked`, `otherwise` and `after` how it is seen that it worked, what to do if not, and what happens by
+itself then. Refused are a to-do without `steps`, `link`, `pr` and `cardId`, and a decision without
+`effects`; an entry stored before that rule stays valid.
 
 | Method | Who | Params | Result |
 |---|---|---|---|
-| `needs.list` | user, agents | `{ closedSince? }` | `{ needs: Need[], later }` — the open entries and those closed since then; `later` maps `request:<id>` and `agent:<id>` to until when the user put that dialog or stopped agent off. An agent gets the open ones of its project (the Fleet Coordinator: of the host) |
-| `needs.add` | agents | `{ kind, title (≤ 120 characters), reason (≤ 240), options? (decision: 2–4 of ≤ 80), recommended? (decision: one of them), link?, due?, pr?, cardId?, urgent?, tellWhenDone?, projectId?, host? }` | `Need`; `projectId`/`host` (another project, also of a linked host) only from the Fleet Coordinator |
-| `needs.update` | user, agents | `{ id, … }` | `Need` — an agent changes any of these fields (an empty text removes one); the user sends `urgent: ""` (not urgent, for good) or nothing (still relevant) |
+| `needs.list` | user, agents | `{ closedSince? }` | `{ needs: Need[], later, asks: true }` — the open entries and those closed since then; `later` maps `request:<id>` and `agent:<id>` to until when the user put that dialog or stopped agent off. An agent gets the open ones of its project (the Fleet Coordinator: of the host) |
+| `needs.add` | agents | `{ kind, title (≤ 120 characters), reason (≤ 240), options? (decision: 2–4 of ≤ 80), effects? (as many, ≤ 160), recommended? (decision: one of them), link? (≤ 500), linkLabel? (≤ 40), steps? (≤ 8: { text (≤ 200), link?, linkLabel?, copy? (one line, ≤ 1000) }), pictures? (≤ 6: { file, caption? (≤ 80) }, images or HTML of ≤ 5 MiB, copied), worked?, otherwise?, after? (≤ 240 each), due? (a date, or a date and time in the host's zone or with an offset), lead? (minutes, 15), pr?, cardId?, urgent?, tellWhenDone?, projectId?, host? }` | `Need`; `projectId`/`host` (another project, also of a linked host) only from the Fleet Coordinator |
+| `needs.update` | user, agents | `{ id, … }` | `Need` — an agent changes any of these fields (an empty text or list removes one; a list replaces the old one), with `note?` for what the user asked; the user sends `urgent: ""` (not urgent, for good) or nothing (still relevant) |
 | `needs.close` | user, agents | `{ id, note? }` | `Need` — of an urgent entry an agent only reports that it is solved |
 | `needs.answer` | user | `{ id, answer (≤ 4000) }` | `Need`; `conflict` with the first answer once there is one |
-| `needs.reopen` | user | `{ id }` | `Need` — no longer tied to its pull request or card; a new answer says that it replaces the earlier one |
-| `needs.snooze` | user | `{ id? \| requestId? \| agentId?, until? }` | `{}` — without `until` it is back; `conflict` for an urgent entry |
+| `needs.ask` | user | `{ id, what: "doIt" \| "how" \| "text", text? (≤ 4000, with "text") }` | `Need` with `asked`; to-dos only; `conflict` when nobody is there to ask |
+| `needs.picture` | user | `{ id, name }` | `{ mime, data }` (base64) |
+| `needs.reopen` | user | `{ id }` | `Need` — its pull request or card no longer closes it; a new answer says that it replaces the earlier one |
+| `needs.snooze` | user | `{ id? \| requestId? \| agentId?, until? }` | `{}` — without `until` it is back; an entry is back in time for its `due` (see below); `conflict` for an urgent entry and when no time is left |
 | `needs.check` | user | `{}` | `{}` — looks the pull requests of open entries up, at most once a minute |
 
 - **Who.** An agent changes its own entries, a coordinator all of its project on its host. An agent has
@@ -592,17 +605,31 @@ a client shows them without Markdown or images, and a link with where it leads.
   agent is archived or deleted the project's coordinator gets it; without one the decision closes
   (`agentGone`), while to-dos stay. An answer is only a message: permissions, secrets and
   confirmations keep their own dialogs.
+- **Asking back** goes the same way to the same receiver, once, but the entry stays open, and a to-do
+  whose agent is gone and has no coordinator refuses it. The agent answers by changing the entry
+  (`coocoo_needs_you`, action `update`), which sets `asked.reply`; what it changes before it has read
+  the question does not count. `doIt` asks it to do the task itself: a message, no permission.
+- **Time.** With a time of day `due` is the day in the host's zone and `dueAt` the moment, which
+  clients show in the user's zone. At `remindAt` (`lead` minutes earlier) the host stores `remindedAt`
+  and sends `needs.updated` with `remind` (and `alert`, for clients that do not know it), once per entry
+  and never for a closed one; the daemons push it at once, also to devices that get only urgent things
+  at once. A host that was down makes up for it up to 12 hours after `dueAt`; so does one that was not
+  linked at the time (`push.reminded`). Nothing is put off beyond its deadline: with a time it is back
+  at `remindAt`, on its day at 18:00, and after that `needs.snooze` answers `conflict` until it is overdue.
 - **Closing by itself** (`closed.why`): `merged` or `prClosed` with the GitHub pull request, looked up
   with the host's `gh` (`git.prState { url }` → `{ state }`) every 15 minutes while an entry waits for
   one, on `needs.check` and after `git.prMerge`; `cardDone` or `cardGone` with the card of the project's
-  board. The agent hears of `prClosed`, and of a to-do that is done only if it set `tellWhenDone`.
+  board, unless that is on a linked host. The agent hears of `prClosed`, and of a to-do that is done only if it set `tellWhenDone`.
 - **Order**, the same in every client and without a model: urgent entries apart; then what is due today
-  or earlier, dialogs and stopped agents, the rest, the oldest first within each. Three are shown at
-  once; entries with a later `due` and the others follow. “Later” puts something off until eight the next morning.
+  or earlier (by the time of day), dialogs and stopped agents, the rest, the oldest first within each. Three are shown at
+  once; entries with a later `due` and the others follow. “Later” puts something off until eight the next
+  morning, or until its deadline asks for it, and says so.
 - Entries nobody touched for three days are listed in the coordinator's round prompt; without a
   coordinator clients ask after 14 days whether one still matters. Closed ones are kept 14 days.
+- Hosts up to 0.28 send no `asks` and know neither `needs.ask` nor the fields that take the user by the
+  hand; an older client shows title, reason, options and link of an entry that has them.
 - Hosts up to 0.26 answer `unknown_method`: a client shows their dialogs and stopped agents and says so.
-- Usage log: `needs.add/answer/close/reopen/snooze/calm` (`meta.kind`, `urgent`, `why`, and for an answer
+- Usage log: `needs.add/answer/ask/close/reopen/snooze/calm` (`meta.kind`, `urgent`, `why`, and for an answer
   `recommended`: whether it was the recommended one), without any text.
 
 ### feed — `coocoo-agents` (what is finished in the projects)
@@ -1484,7 +1511,7 @@ are shown in, with `Connection-Allowlist: ()`, which blocks all connections in b
 | `quota.updated` | `{ provider, until, agents: title[], over, low?, pool? }` — a provider's limit pauses the agents of this host until then (Unix ms), or (`over`) they go on; `low`: nobody is paused, but less than 10 % is left of a window of days (`pool`: of these models only), see “Exhausted quota” | all |
 | `quota.changed` | `{}` — what this host knows about limits changed: a linked host asks with `quota.exchange` | all |
 | `feed.changed` | `{ unseen: n }` — what the Feed of this host shows changed, or the user saw something of it | all |
-| `needs.updated` | `{ need?, alert?, later? }` — an entry of “Needs you” was added, changed or closed (`alert`: it just became urgent), or the whole `later` map changed | all |
+| `needs.updated` | `{ need?, alert?, remind?, later? }` — an entry of “Needs you” was added, changed or closed (`alert`: it just became urgent; `remind`: its time is near), or the whole `later` map changed | all |
 | `forum.thread` | `ForumThread` without its replies — opened, answered, renewed or closed | all |
 | `forum.removed` | `{ id }` — the user deleted the thread | all |
 | `forum.settings` | `{ projectId, enabled }` | all |

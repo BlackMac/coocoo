@@ -1031,6 +1031,21 @@ export interface ForumThread {
 /** A thread in a list; `excerpt` is where the query was found. */
 export type ForumHit = ForumThread & { excerpt?: string };
 
+/** One thing to do, or to look at first; `copy`: a value the user needs there. */
+export interface NeedStep {
+  text: string;
+  link?: string;
+  linkLabel?: string;
+  copy?: string;
+}
+
+/** A picture or draft in an entry; fetch with `needs.picture`. No name is used twice. */
+export interface NeedPicture {
+  name: string;
+  mime: string;
+  caption?: string;
+}
+
 /** Something an agent of a host needs from the user beyond its open dialogs. Plain text throughout. */
 export interface Need {
   id: string;
@@ -1044,11 +1059,24 @@ export interface Need {
   title: string;
   reason: string;
   options?: string[];
+  /** What each of `options` leads to; empty for one that says it itself. */
+  effects?: string[];
   /** Index into `options`. */
   recommended?: number;
   link?: string;
-  /** `YYYY-MM-DD`. */
+  /** What the agent says is there: shown with the address's host. */
+  linkLabel?: string;
+  steps?: NeedStep[];
+  pictures?: NeedPicture[];
+  /** How the user sees that it worked, what to do if not, and what happens by itself then. */
+  worked?: string;
+  otherwise?: string;
+  after?: string;
+  /** `YYYY-MM-DD`; with a time of day also `dueAt` (Unix ms), of which the user is reminded once, at `remindAt`. */
   due?: string;
+  dueAt?: number;
+  remindAt?: number;
+  remindedAt?: number;
   /** A GitHub pull request, or a card of the project's board: settled, it closes the entry. */
   pr?: string;
   cardId?: string;
@@ -1058,6 +1086,8 @@ export interface Need {
   calmed?: boolean;
   /** Its agent reports an urgent entry as solved; it stays until the user closes it. */
   solved?: { at: number; note?: string };
+  /** The user's last question about a to-do; `reply`: the entry was changed since. */
+  asked?: { at: number; what: 'doIt' | 'how' | 'text'; text?: string; to: AgentRef; reply?: { at: number; note?: string } };
   author: AgentRef;
   snoozedUntil?: number;
   createdAt: number;
@@ -2064,16 +2094,19 @@ export interface Methods {
   'improver.orderAdd': [{ text: string; postId?: string }, ImproverOrder];
   'improver.orders': [{ offset?: number; limit?: number }, { orders: ImproverOrder[]; more: number }];
   /** Open entries and those closed since `closedSince`. `later`: until when dialogs (`request:<id>`)
-   *  and stopped agents (`agent:<id>`) are put off. */
-  'needs.list': [{ closedSince?: number }, { needs: Need[]; later: Record<string, number> }];
+   *  and stopped agents (`agent:<id>`) are put off. `asks`: the host knows `needs.ask`. */
+  'needs.list': [{ closedSince?: number }, { needs: Need[]; later: Record<string, number>; asks?: boolean }];
   /** The first answer counts; it goes to the agent, or its project's coordinator. */
   'needs.answer': [{ id: string; answer: string }, Need];
+  /** A question about a to-do, to the agent or its project's coordinator; `text` with `what: 'text'`. */
+  'needs.ask': [{ id: string; what: 'doIt' | 'how' | 'text'; text?: string }, Need];
+  'needs.picture': [{ id: string; name: string }, { mime: string; data: string }];
   /** Ticks a to-do off, or puts a decision away without an answer. */
   'needs.close': [{ id: string }, Need];
   'needs.reopen': [{ id: string }, Need];
   /** By the user: `urgent: ''` makes it an ordinary one; without a field it is still relevant. */
   'needs.update': [{ id: string; urgent?: '' }, Need];
-  /** One of the ids; without `until` it is back at once. */
+  /** One of the ids; without `until` it is back at once. An entry is back in time for its `due`. */
   'needs.snooze': [{ id?: string; requestId?: string; agentId?: string; until?: number }, Ok];
   /** Looks the pull requests of open entries up now (at most once a minute). */
   'needs.check': [Empty, Ok];
@@ -2160,7 +2193,7 @@ export interface Events {
   /** What the host knows about limits changed. */
   'quota.changed': Empty;
   /** `alert`: it just became urgent. `later`: all of it, when it changed. */
-  'needs.updated': { need?: Need; alert?: boolean; later?: Record<string, number> };
+  'needs.updated': { need?: Need; alert?: boolean; remind?: boolean; later?: Record<string, number> };
   /** Without its replies. */
   'forum.thread': ForumThread;
   'forum.removed': { id: string };

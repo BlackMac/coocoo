@@ -15,7 +15,7 @@
 //! Payloads stay small (notification title/body only, never transcript text): they are
 //! readable on the lock screen.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use base64::Engine as _;
 use coocoo_proto::bus::BusEvent;
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::util::{now_ms, read_json, truncate, write_json_atomic};
-use coocoo_proto::{ApiError, ApiResult, Paths, QuotaEvent, QuotaNews};
+use coocoo_proto::{ApiError, ApiResult, Need, Paths, QuotaEvent, QuotaNews};
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
@@ -205,6 +205,9 @@ pub(crate) struct Push {
     /// `agent.updated`.
     ended: Mutex<HashMap<String, &'static str>>,
     quota: Mutex<QuotaNews>,
+    /// Entries of “Needs you” whose reminder went out from here (id → when), also over a restart
+    /// (`reminded.json`).
+    reminded: Mutex<BTreeMap<String, i64>>,
     client: PushClient,
 }
 
@@ -222,6 +225,7 @@ impl Push {
             .https_or_http()
             .enable_http1()
             .build();
+        let reminded = read_json(&dir.join("reminded.json")).ok().flatten().unwrap_or_default();
         Arc::new(Self {
             store,
             vapid_private,
@@ -231,6 +235,7 @@ impl Push {
             waits: Mutex::default(),
             ended: Mutex::default(),
             quota: Mutex::default(),
+            reminded: Mutex::new(reminded),
             client: Client::builder(TokioExecutor::new()).build(https),
         })
     }
@@ -312,6 +317,11 @@ impl Push {
                 }
                 let title = title_of(&agent_id);
                 self.notify(&from, "needs_you", &agent_id, agent_hash(host_id, &agent_id), &title);
+            }
+            "needs.updated" if data["remind"] == true => {
+                if let Ok(need) = serde_json::from_value::<Need>(data["need"].clone()) {
+                    self.remind(&from, &need);
+                }
             }
             // Only the project's name: what the entry says stays off the lock screen.
             "needs.updated" if data["alert"] == true => {
@@ -406,6 +416,32 @@ impl Push {
                 }
             });
         }
+    }
+
+    /// The time of an entry is near. Once for each, however often this host hears of it.
+    fn remind(self: &Arc<Self>, from: &Source, need: &Need) {
+        let Some(due) = need.due_at else { return };
+        let now = now_ms();
+        {
+            let mut reminded = self.reminded.lock();
+            if reminded.contains_key(&need.id) {
+                return;
+            }
+            reminded.retain(|_, at| *at > now - 2 * 86_400_000);
+            reminded.insert(need.id.clone(), now);
+            if let Err(err) = write_json_atomic(&self.store.with_file_name("reminded.json"), &*reminded) {
+                tracing::warn!(%err, "cannot note a reminder");
+            }
+        }
+        let project = need.project_name.as_deref().unwrap_or_default();
+        self.notify_all(from, "due", |sub| Payload {
+            title: due_text(&sub.local(due), &sub.local(now)),
+            body: if sub.prefs.agent_names { truncate(project, MAX_BODY) } else { String::new() },
+            hash: "#/".to_owned(),
+            tag: format!("due:{}", need.id),
+            always: false,
+            silent: false,
+        });
     }
 
     fn is_present(&self, client_id: &str) -> bool {
@@ -613,6 +649,7 @@ impl Push {
             }
             "push.open" => self.open(app, params(p)?),
             "push.covered" => self.covered(app, params(p)?),
+            "push.reminded" => self.reminded(app, params(p)?),
             "push.pushes" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -653,6 +690,12 @@ fn notification_text(kind: &str, agent: &str) -> (&'static str, String) {
         "failed" => ("Agent failed", agent.to_owned()),
         _ => ("Coocoo", String::new()),
     }
+}
+
+/// Title of a reminder; both times are the device's.
+fn due_text(due: &jiff::Zoned, now: &jiff::Zoned) -> String {
+    let day = if due.date() == now.date() { "%H:%M" } else { "%a %H:%M" };
+    format!("{} {}", if due > now { "Due at" } else { "Was due at" }, due.strftime(day))
 }
 
 /// The one message about a provider's limit; `names`: agents may be named. `local`: the device's time.

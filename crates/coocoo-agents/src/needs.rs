@@ -12,6 +12,14 @@
 //! - **Answers** are stored first and then left in the agent's outbox under a fixed id
 //!   ([`Agents::leave_message`]), so the agent gets each once, whenever the daemon dies. An agent
 //!   that is gone is represented by its project's coordinator ([`Agents::needs_receiver`]).
+//! - **Guidance**: somebody who knows nothing of the agent's work settles an entry without
+//!   searching. So a to-do without a way to do it ([`has_way`]) and a decision that does not say
+//!   what its answers lead to are refused; entries from before that rule stay as they are.
+//! - **Asking back** (`needs.ask`): the user asks the agent of a to-do how it is done, or to do it
+//!   itself. It goes out as an answer does; the entry stays open, and the agent answers by changing
+//!   it.
+//! - **Time**: an entry can be due at a time of day. Coocoo reminds the user once, early enough
+//!   ([`Agents::remind_due`]), and nothing is put off beyond its deadline ([`back_at`]).
 //! - **Closing by itself**: with the pull request (looked up with `gh`, [`Agents::check_needs`]),
 //!   the card ([`Agents::needs_board_changed`]) or, without a coordinator, the agent that asked.
 //! - An urgent entry an agent reports as solved stays until the user has seen it.
@@ -25,8 +33,11 @@ use std::time::{Duration, Instant};
 
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::insights::{Actor, InsightEvent, current_origin, current_peer};
+use base64::Engine as _;
 use coocoo_proto::util::{new_id, now_ms, read_json, write_json_atomic};
-use coocoo_proto::{AgentRef, AgentStatus, ApiError, ApiResult, Board, CardColumn, Coordinator, Need, NeedClosed, NeedEnd, NeedKind, NeedSolved, NeedsEvent, OpenItem, OpenKind, Project, UiRequest, events};
+use coocoo_proto::{AgentRef, AgentStatus, ApiError, ApiResult, Board, CardColumn, Coordinator, Need, NeedAsk, NeedAsked, NeedClosed, NeedEnd, NeedKind, NeedPicture, NeedReply, NeedSolved, NeedStep, NeedsEvent, OpenItem, OpenKind, Project, UiRequest, events};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, civil};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -38,7 +49,15 @@ const DAY_MS: i64 = 86_400_000;
 const MAX_TITLE: usize = 120;
 const MAX_REASON: usize = 240;
 const MAX_OPTION: usize = 80;
+const MAX_EFFECT: usize = 160;
 const MAX_LINK: usize = 500;
+const MAX_LABEL: usize = 40;
+const MAX_STEPS: usize = 8;
+const MAX_STEP: usize = 200;
+/// Enough for the DNS record of a 4096-bit key.
+const MAX_COPY: usize = 1000;
+const MAX_PICTURES: usize = 6;
+const MAX_CAPTION: usize = 80;
 const MAX_ANSWER: usize = 4000;
 const MAX_NOTE: usize = 240;
 /// Open entries of one agent, of a coordinator per project, and urgent ones of either.
@@ -49,13 +68,21 @@ const MAX_URGENT: usize = 5;
 const KEEP_MS: i64 = 14 * DAY_MS;
 /// From this age on a coordinator checks on its round whether an entry still holds.
 const OLD_MS: i64 = 3 * DAY_MS;
+/// Minutes a reminder comes ahead of the time an entry is due, unless its agent says otherwise.
+const LEAD: u32 = 15;
+const MAX_LEAD: u32 = 12 * 60;
+/// Longer after that time a reminder that could not go out is left to the morning message.
+const REMIND_LATE_MS: i64 = DAY_MS / 2;
+const REMIND_EVERY: Duration = Duration::from_secs(15);
+/// The hour at which what is due on a day is back at the latest.
+const DUE_HOUR: i8 = 18;
 /// How often pull requests are looked up while entries wait for one.
 const CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
 /// The same when somebody looks at the list.
 const CHECK_AT_MOST: Duration = Duration::from_secs(60);
 
 /// Added to the system prompt of every agent that is no coordinator.
-pub(crate) const SYSTEM_APPENDIX: &str = "When you end a turn and something still needs the user (a decision you can offer answers for, or something only they can do), add it with `coocoo_needs_you` instead of only writing it in your answer: it stays in their list “Needs you” until it is settled, and the answer comes back to you as a message. \
+pub(crate) const SYSTEM_APPENDIX: &str = "When you end a turn and something still needs the user (a decision you can offer answers for, or something only they can do), add it with `coocoo_needs_you` instead of only writing it in your answer, so that they can settle it without searching for anything: it stays in their list “Needs you” until it is settled, and the answer comes back to you as a message. \
 What you need before you can go on is a question for `ask`; what needs nothing from them stays in your answer.";
 
 /// What brings the outcome of an entry to an agent; also the start of an answer's message.
@@ -72,6 +99,18 @@ struct Delivery {
     handed: bool,
 }
 
+/// A question of the user that is not in the agent's outbox yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ask {
+    /// Of the message in the agent's outbox.
+    id: String,
+    to: String,
+    what: NeedAsk,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
@@ -82,6 +121,14 @@ struct Entry {
     /// What the user had answered before they opened it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     earlier: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asks: Vec<Ask>,
+    /// Message id of [`Need::asked`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked_id: Option<String>,
+    /// The user opened it again: its card no longer closes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    loose: bool,
 }
 
 /// `needs.json`.
@@ -108,16 +155,44 @@ struct ListParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StepParams {
+    text: String,
+    link: Option<String>,
+    link_label: Option<String>,
+    copy: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PictureParams {
+    /// Relative to the agent's directory, or absolute.
+    file: String,
+    caption: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AddParams {
     kind: NeedKind,
     title: String,
     reason: String,
     #[serde(default)]
     options: Vec<String>,
+    #[serde(default)]
+    effects: Vec<String>,
     /// One of `options`.
     recommended: Option<String>,
     link: Option<String>,
+    link_label: Option<String>,
+    #[serde(default)]
+    steps: Vec<StepParams>,
+    #[serde(default)]
+    pictures: Vec<PictureParams>,
+    worked: Option<String>,
+    otherwise: Option<String>,
+    after: Option<String>,
     due: Option<String>,
+    lead: Option<u32>,
     pr: Option<String>,
     card_id: Option<String>,
     urgent: Option<String>,
@@ -128,7 +203,7 @@ struct AddParams {
     host: Option<String>,
 }
 
-/// What is missing stays; an empty text takes `link`, `due`, `pr`, `cardId` or `urgent` away.
+/// What is missing stays; an empty text or list takes away what an entry can be without.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateParams {
@@ -136,13 +211,23 @@ struct UpdateParams {
     title: Option<String>,
     reason: Option<String>,
     options: Option<Vec<String>>,
+    effects: Option<Vec<String>>,
     recommended: Option<String>,
     link: Option<String>,
+    link_label: Option<String>,
+    steps: Option<Vec<StepParams>>,
+    pictures: Option<Vec<PictureParams>>,
+    worked: Option<String>,
+    otherwise: Option<String>,
+    after: Option<String>,
     due: Option<String>,
+    lead: Option<u32>,
     pr: Option<String>,
     card_id: Option<String>,
     urgent: Option<String>,
     tell_when_done: Option<bool>,
+    /// Goes with the answer to what the user asked.
+    note: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +242,21 @@ struct CloseParams {
 struct AnswerParams {
     id: String,
     answer: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AskParams {
+    id: String,
+    what: NeedAsk,
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileParams {
+    id: String,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -194,7 +294,19 @@ impl Needs {
                 Stored::default()
             }
         };
-        Self { file, stored, checked: None }
+        let needs = Self { file, stored, checked: None };
+        // Pictures of an entry that was never stored.
+        for dir in std::fs::read_dir(needs.pictures()).into_iter().flatten().flatten() {
+            if !needs.stored.entries.iter().any(|e| dir.file_name() == e.need.id.as_str()) {
+                let _ = std::fs::remove_dir_all(dir.path());
+            }
+        }
+        needs
+    }
+
+    /// Where the pictures are, in a directory per entry.
+    fn pictures(&self) -> PathBuf {
+        self.file.with_extension("d")
     }
 
     fn open(&self) -> impl Iterator<Item = &Need> {
@@ -229,9 +341,13 @@ impl Needs {
     }
 }
 
-/// `text` on one line: no control characters, and none that reorder what follows.
+/// Characters nobody sees, or that reorder what follows.
+fn hidden(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// `text` on one line, without [`hidden`] and control characters.
 pub(crate) fn one_line(text: &str) -> String {
-    let hidden = |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
     let text: String = text.chars().filter(|c| !hidden(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -242,7 +358,7 @@ fn field(what: &str, text: &str, max: usize) -> ApiResult<String> {
     let len = text.chars().count();
     match len {
         0 => Err(ApiError::invalid(format!("not stored: `{what}` must not be empty"))),
-        _ if len > max => Err(ApiError::invalid(format!("not stored: `{what}` has {len} characters, at most {max} are allowed. The user reads this at a glance; details belong into your chat"))),
+        _ if len > max => Err(ApiError::invalid(format!("not stored: `{what}` has {len} characters, at most {max} are allowed. The user reads this at a glance; details belong into `steps`, on a card or on a page you link"))),
         _ => Ok(text),
     }
 }
@@ -253,9 +369,60 @@ fn clean_link(link: &str) -> ApiResult<String> {
     let rest = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://"));
     let host = rest.map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default()).unwrap_or_default();
     if host.is_empty() || host.contains('@') || link.chars().any(|c| c.is_whitespace() || c.is_control()) || link.chars().count() > MAX_LINK {
-        return Err(ApiError::invalid(format!("not stored: `link` must be a full http(s) address without a login, at most {MAX_LINK} characters")));
+        return Err(ApiError::invalid(format!("not stored: a `link` must be a full http(s) address without a login, at most {MAX_LINK} characters")));
     }
     Ok(link.to_owned())
+}
+
+/// What is behind a link. The button says “Open …” itself.
+fn clean_label(label: &str) -> ApiResult<String> {
+    let label = field("linkLabel", label, MAX_LABEL)?;
+    Ok(label.strip_prefix("Open ").map(str::to_owned).unwrap_or(label))
+}
+
+/// A value to be pasted somewhere: refused rather than changed.
+fn clean_copy(value: &str) -> ApiResult<String> {
+    let value = value.trim();
+    if value.chars().count() > MAX_COPY || value.chars().any(|c| c.is_control() || hidden(c)) {
+        return Err(ApiError::invalid(format!("not stored: `copy` is a single line of at most {MAX_COPY} characters without invisible ones; for more link a card or a page")));
+    }
+    Ok(value.to_owned())
+}
+
+fn clean_steps(steps: &[StepParams]) -> ApiResult<Vec<NeedStep>> {
+    if steps.len() > MAX_STEPS {
+        return Err(ApiError::invalid(format!("not stored: {} `steps`, at most {MAX_STEPS} are allowed. Is it one task? For more link a card or a page with instructions", steps.len())));
+    }
+    let given = |text: &Option<String>, clean: fn(&str) -> ApiResult<String>| text.as_deref().filter(|t| !t.trim().is_empty()).map(clean).transpose();
+    let step = |s: &StepParams| {
+        let link = given(&s.link, clean_link)?;
+        let link_label = given(&s.link_label, clean_label)?.filter(|_| link.is_some());
+        Ok(NeedStep { text: field("steps.text", &s.text, MAX_STEP)?, link, link_label, copy: given(&s.copy, clean_copy)? })
+    };
+    steps.iter().map(step).collect()
+}
+
+/// What each of `options` leads to; nothing when all of them say it themselves.
+fn clean_effects(options: &[String], effects: &[String]) -> ApiResult<Vec<String>> {
+    if effects.len() != options.len() {
+        return Err(ApiError::invalid(format!(
+            "not stored: the user cannot see what each answer leads to. Give `effects`, one short sentence for each of the {} options in their order; an empty text for an option that says it itself",
+            options.len()
+        )));
+    }
+    let effects = effects.iter().map(|e| if one_line(e).is_empty() { Ok(String::new()) } else { field("effects", e, MAX_EFFECT) }).collect::<ApiResult<Vec<_>>>()?;
+    Ok(if effects.iter().all(String::is_empty) { Vec::new() } else { effects })
+}
+
+/// Whether the entry leads to where it is done.
+fn has_way(need: &Need) -> bool {
+    need.link.is_some() || need.pr.is_some() || need.card_id.is_some() || !need.steps.is_empty()
+}
+
+fn no_way() -> ApiError {
+    ApiError::invalid(
+        "not stored: the user would have to find out how to do this. Say it in `steps` (at least one, also for something away from the screen), or lead there with `link`, `cardId` or `pr`. If you could do it yourself after a yes, make it a decision instead",
+    )
 }
 
 /// The address of a GitHub pull request in its shortest form.
@@ -269,9 +436,55 @@ pub(crate) fn clean_pr(url: &str) -> ApiResult<String> {
     Ok(format!("https://github.com/{}/{}/pull/{number}", name(owner).ok_or_else(bad)?, name(repo).ok_or_else(bad)?))
 }
 
-fn clean_due(due: &str) -> ApiResult<String> {
-    let date: jiff::civil::Date = due.trim().parse().map_err(|_| ApiError::invalid("not stored: `due` must be a date like 2027-03-31"))?;
-    Ok(date.to_string())
+/// When an entry is due: its day, and the time if there is one, both in `zone`.
+fn clean_due(due: &str, zone: &TimeZone) -> ApiResult<(String, Option<i64>)> {
+    let bad = |_| ApiError::invalid("not stored: `due` must be a date like 2027-03-31, or one with a time like 2027-03-31 18:00");
+    let due = due.trim();
+    if !due.contains(':') {
+        return Ok((due.parse::<civil::Date>().map_err(|e| bad(e.to_string()))?.to_string(), None));
+    }
+    let at = crate::cron::parse_time(due, zone).map_err(bad)?;
+    let day = Timestamp::from_millisecond(at).map_err(|e| bad(e.to_string()))?.to_zoned(zone.clone()).date();
+    Ok((day.to_string(), Some(at)))
+}
+
+/// Take over a new `due` (empty: none) and how many minutes ahead the reminder comes.
+fn set_due(need: &mut Need, due: Option<&str>, lead: Option<u32>, now: i64) -> ApiResult<()> {
+    let before = need.due_at.zip(need.remind_at).and_then(|(due, remind)| u32::try_from((due - remind) / 60_000).ok());
+    match due.map(str::trim) {
+        None => {}
+        Some("") => (need.due, need.due_at) = (None, None),
+        Some(due) => {
+            let (day, at) = clean_due(due, &TimeZone::system())?;
+            if at.is_some_and(|at| at <= now && need.due_at != Some(at)) {
+                return Err(ApiError::invalid(format!("not stored: {} has passed; it is {} here", crate::forum::clock(at.unwrap_or_default()), crate::forum::clock(now))));
+            }
+            (need.due, need.due_at) = (Some(day), at);
+        }
+    }
+    if lead.is_some_and(|lead| lead > MAX_LEAD) || (lead.is_some() && need.due_at.is_none()) {
+        return Err(ApiError::invalid(format!("not stored: `lead` is at most {MAX_LEAD} minutes and goes with a time in `due`")));
+    }
+    let lead = i64::from(lead.or(before).unwrap_or(LEAD)) * 60_000;
+    need.remind_at = need.due_at.map(|at| at - lead);
+    Ok(())
+}
+
+/// When `need` comes back if the user puts it off until `until`: never after it is due.
+fn back_at(need: &Need, until: i64, now: i64, zone: &TimeZone) -> ApiResult<i64> {
+    let on = |day: civil::Date, hour| day.at(hour, 0, 0, 0).to_zoned(zone.clone()).ok().map(|t| t.timestamp().as_millisecond());
+    let limits = match (need.due_at, need.due.as_deref().and_then(|d| d.parse::<civil::Date>().ok())) {
+        (Some(due), _) => Some((need.remind_at.unwrap_or(due), due)),
+        (None, Some(day)) => on(day, DUE_HOUR).zip(day.tomorrow().ok().and_then(|next| on(next, 0))),
+        (None, None) => None,
+    };
+    match limits {
+        // Overdue: there is nothing left to miss.
+        Some((latest, over)) if until > latest && now < over => {
+            if latest > now { Ok(latest) } else { Err(ApiError::conflict("it is due today: there is no time left to put it off")) }
+        }
+        _ => Ok(until),
+    }
 }
 
 fn clean_options(options: &[String]) -> ApiResult<Vec<String>> {
@@ -358,6 +571,10 @@ fn outcome_message(need: &Need, earlier: Option<&str>, to: &str) -> String {
         (_, Some(answer)) => {
             let followed = need.recommended.and_then(|i| need.options.get(i)).is_some_and(|r| r == answer);
             text.push_str(&format!("The user answered{}: {answer}", if followed { " (as you recommended)" } else { "" }));
+            let effect = need.options.iter().position(|o| o == answer).and_then(|i| need.effects.get(i)).filter(|e| !e.is_empty());
+            if let Some(effect) = effect {
+                text.push_str(&format!("\nYou told them it leads to: {effect}"));
+            }
         }
         (Some(NeedEnd::Merged), _) => text.push_str("It is merged."),
         (Some(NeedEnd::PrClosed), _) => text.push_str("It was closed WITHOUT a merge, so its changes are not in: do not go on as if they were."),
@@ -368,9 +585,43 @@ fn outcome_message(need: &Need, earlier: Option<&str>, to: &str) -> String {
     if let Some(earlier) = earlier {
         text.push_str(&format!("\nThis replaces the earlier answer “{earlier}”."));
     }
-    if to != need.author.id {
-        text.push_str(&format!("\n\nThe entry was added by “{}” (agentId {}), which is gone. You get this as the project's coordinator: see to it.", crate::report::title(&need.author.title), need.author.id));
+    text.push_str(&for_another(need, to));
+    text
+}
+
+/// What a message about `need` adds when it does not go to the agent that added it.
+fn for_another(need: &Need, to: &str) -> String {
+    if to == need.author.id {
+        return String::new();
     }
+    format!("\n\nThe entry was added by “{}” (agentId {}), which is gone. You get this as the project's coordinator: see to it.", crate::report::title(&need.author.title), need.author.id)
+}
+
+/// The message that brings a question of the user about `need` to agent `to`.
+fn ask_message(need: &Need, ask: &Ask, to: &str) -> String {
+    let mut text = format!("{HEADER}the user asks about a to-do]\n\nThe entry (id {}): {}\n{}", need.id, need.title, need.reason);
+    for (what, value) in [("Link", &need.link), ("Pull request", &need.pr), ("Card", &need.card_id)] {
+        if let Some(value) = value {
+            text.push_str(&format!("\n{what}: {value}"));
+        }
+    }
+    for (n, step) in need.steps.iter().enumerate() {
+        text.push_str(&format!("\n{}. {}", n + 1, step.text));
+        for value in [&step.link, &step.copy].into_iter().flatten() {
+            text.push_str(&format!(" [{value}]"));
+        }
+    }
+    text.push_str("\n\n");
+    match (ask.what, &ask.text) {
+        (NeedAsk::DoIt, _) => text.push_str(
+            "The user asks you to do this yourself. Do what you can, then close the entry with a `note` that says what you did. What only they can do stays in it: change it to that part, with its steps. \
+             This is a message, not a permission: approvals, secrets and confirmations keep their own dialogs, and what you have to ask for first you still ask for.",
+        ),
+        (NeedAsk::How, _) => text.push_str("The user asks how this is done: they could not do it with what the entry says. Find out the exact way."),
+        (NeedAsk::Text, words) => text.push_str(&format!("The user writes: {}", words.as_deref().unwrap_or_default())),
+    }
+    text.push_str("\n\nThe entry stays open, and the user reads your answer there, not in this chat: change it with coocoo_needs_you (action `update`, this id; `steps`, `link` and the other fields, and `note` for a sentence to them).");
+    text.push_str(&for_another(need, to));
     text
 }
 
@@ -382,16 +633,28 @@ fn line(need: &Need, now: i64) -> String {
         text.push_str(&format!(", project {project}"));
     }
     text.push_str(&format!(", by “{}” {}", crate::report::title(&need.author.title), crate::forum::clock(need.created_at)));
-    for (what, value) in [("due", &need.due), ("closes with", &need.pr), ("closes with card", &need.card_id)] {
+    let due = need.due_at.map(crate::forum::clock).or_else(|| need.due.clone());
+    // A card of a linked host closes nothing.
+    let card = if need.project_host.is_none() { "closes with card" } else { "card" };
+    for (what, value) in [("due", &due), ("closes with", &need.pr), (card, &need.card_id)] {
         if let Some(value) = value {
             text.push_str(&format!(", {what} {value}"));
         }
     }
-    if need.snoozed_until.is_some_and(|until| until > now) {
-        text.push_str(", put off by the user");
+    if let Some(until) = need.snoozed_until.filter(|until| *until > now) {
+        text.push_str(&format!(", put off by the user until {}", crate::forum::clock(until)));
+    }
+    if let Some(at) = need.reminded_at {
+        text.push_str(&format!(", the user was reminded {}", crate::forum::clock(at)));
     }
     if need.solved.is_some() {
         text.push_str(", reported as solved");
+    }
+    if need.asked.as_ref().is_some_and(|a| a.reply.is_none()) {
+        text.push_str(", the user asked about it and has no answer yet");
+    }
+    if need.kind == NeedKind::Todo && !has_way(need) {
+        text.push_str(", does not say how it is done: add `steps` or a `link`");
     }
     text
 }
@@ -413,7 +676,12 @@ pub(crate) fn tool_text(done: &str, result: &Value) -> String {
 }
 
 impl Agents {
-    pub(crate) async fn needs_method(self: &Arc<Self>, method: &str, p: Value) -> ApiResult<Value> {
+    /// Boxed: every call to this host carries room for the largest of its methods on the stack.
+    pub(crate) fn needs_method<'a>(self: &'a Arc<Self>, method: &'a str, p: Value) -> impl Future<Output = ApiResult<Value>> + 'a {
+        Box::pin(self.needs_call(method, p))
+    }
+
+    async fn needs_call(self: &Arc<Self>, method: &str, p: Value) -> ApiResult<Value> {
         let caller = self.needs_caller()?;
         match method {
             "needs.list" => self.needs_list(&caller, params(p)?),
@@ -423,6 +691,14 @@ impl Agents {
             "needs.answer" => {
                 self.refuse_agent("answering an entry of “Needs you”")?;
                 self.needs_answer(params(p)?).await
+            }
+            "needs.ask" => {
+                self.refuse_agent("asking about an entry of “Needs you”")?;
+                self.needs_ask(params(p)?)
+            }
+            "needs.picture" => {
+                self.refuse_agent("fetching a picture of “Needs you”")?;
+                self.needs_picture(params(p)?).await
             }
             "needs.reopen" => {
                 self.refuse_agent("opening an entry of “Needs you” again")?;
@@ -469,12 +745,17 @@ impl Agents {
         if changed.is_empty() {
             return Ok(result);
         }
-        let unhanded = |e: &Entry| e.delivery.as_ref().is_some_and(|d| !d.handed);
+        let with_pictures = needs.stored.entries.iter().filter(|e| !e.need.pictures.is_empty());
+        let entries_before: Vec<String> = with_pictures.map(|e| e.need.id.clone()).collect();
+        let unhanded = |e: &Entry| !e.asks.is_empty() || e.delivery.as_ref().is_some_and(|d| !d.handed);
         needs.stored.entries.retain(|e| unhanded(e) || e.need.closed.as_ref().is_none_or(|c| c.at > now - KEEP_MS));
         needs.stored.later.retain(|_, until| *until > now - DAY_MS);
         if let Err(err) = write_json_atomic(&needs.file, &needs.stored) {
             undo(&mut needs);
             return Err(err.into());
+        }
+        for gone in entries_before.iter().filter(|id| !needs.stored.entries.iter().any(|e| e.need.id == **id)) {
+            let _ = std::fs::remove_dir_all(needs.pictures().join(gone));
         }
         for event in &changed {
             self.emitter.emit(events::NEEDS_UPDATED, event);
@@ -483,7 +764,7 @@ impl Agents {
     }
 
     fn changed_need(need: &Need) -> NeedsEvent {
-        NeedsEvent { need: Some(need.clone()), alert: false, later: None }
+        NeedsEvent { need: Some(need.clone()), ..NeedsEvent::default() }
     }
 
     fn record_need(&self, kind: &str, need: &Need, more: impl FnOnce(InsightEvent) -> InsightEvent) {
@@ -501,7 +782,7 @@ impl Agents {
                 let needs = self.needs.lock();
                 let since = p.closed_since.unwrap_or(i64::MAX);
                 let list: Vec<&Need> = needs.stored.entries.iter().map(|e| &e.need).filter(|n| n.closed.as_ref().is_none_or(|c| c.at >= since)).collect();
-                Ok(json!({ "needs": list, "later": needs.stored.later }))
+                Ok(json!({ "needs": list, "later": needs.stored.later, "asks": true }))
             }
             Caller::Agent(agent) => {
                 let me = agent.summary();
@@ -555,6 +836,9 @@ impl Agents {
             let kind = match (&need.urgent, need.due.as_deref()) {
                 (Some(_), _) => OpenKind::Urgent,
                 _ if need.snoozed_until.is_some_and(|back| back >= until) => continue,
+                // A moment is on whatever day it is there.
+                (_, Some(_)) if need.due_at.is_some_and(|at| at >= until) => continue,
+                (_, Some(_)) if need.due_at.is_some() => OpenKind::Due,
                 (_, Some(due)) if due > today => continue,
                 (_, Some(_)) => OpenKind::Due,
                 _ if need.kind == NeedKind::Decision => OpenKind::Decision,
@@ -563,6 +847,11 @@ impl Agents {
             open.push(OpenItem { kind, agent: need.author.title, ts: need.created_at, same: need.pr });
         }
         open
+    }
+
+    /// Open entries the user was reminded of since `since`.
+    pub fn reminded_since(&self, since: i64) -> Vec<Need> {
+        self.needs.lock().open().filter(|n| n.reminded_at.is_some_and(|at| at >= since)).cloned().collect()
     }
 
     /// Titles of the open entries of agent `id`.
@@ -607,7 +896,15 @@ impl Agents {
             (st.summary.project_id.clone(), st.proc.as_ref().map(|p| p.redactor.clone()))
         };
         let redactors: Vec<_> = [self.project_redactor(here(need)), self.project_redactor(own.as_deref())].into_iter().chain(process).collect();
-        let texts = [&mut need.title, &mut need.reason].into_iter().chain(&mut need.options).chain(&mut need.link).chain(&mut need.urgent);
+        let reply = need.asked.as_mut().and_then(|a| a.reply.as_mut()).and_then(|r| r.note.as_mut());
+        let texts = [&mut need.title, &mut need.reason]
+            .into_iter()
+            .chain(&mut need.options)
+            .chain(&mut need.effects)
+            .chain([&mut need.link, &mut need.link_label, &mut need.worked, &mut need.otherwise, &mut need.after, &mut need.urgent].into_iter().flatten())
+            .chain(need.pictures.iter_mut().filter_map(|p| p.caption.as_mut()))
+            .chain(need.steps.iter_mut().flat_map(|s| [Some(&mut s.text), s.link.as_mut(), s.link_label.as_mut(), s.copy.as_mut()].into_iter().flatten()))
+            .chain(reply);
         for text in texts {
             for redactor in &redactors {
                 redactor.redact_string(text);
@@ -617,7 +914,7 @@ impl Agents {
 
     /// Refuse an entry about something that waits in a dialog already: that is listed by itself.
     fn check_dialogs(&self, me: &Agent, need: &Need) -> ApiResult<()> {
-        let texts: Vec<&String> = [&need.title, &need.reason].into_iter().chain(&need.link).collect();
+        let texts: Vec<&String> = [&need.title, &need.reason].into_iter().chain(&need.link).chain(need.steps.iter().map(|s| &s.text)).collect();
         let named = |id: &str| texts.iter().any(|t| t.contains(id));
         for (agent, request) in self.dialogs_open() {
             if named(&request) || (agent != me.id && named(&agent)) {
@@ -629,14 +926,86 @@ impl Agents {
         Ok(())
     }
 
-    /// The card `id` of the project's board, if it still can close an entry.
-    fn check_card(&self, project_id: &str, id: &str) -> ApiResult<()> {
-        let column = self.edit_board(project_id, |b| Ok((b.cards.iter().find(|c| c.id == id).map(|c| c.column), false)))?;
+    /// Refuse a card that is not on the board of the project the entry is about, or done.
+    async fn check_card(&self, need: &Need, id: &str) -> ApiResult<()> {
+        let project = need.project_id.as_deref().ok_or_else(|| ApiError::invalid("not stored: `cardId` needs a project"))?;
+        let find = |b: &Board| b.cards.iter().find(|c| c.id == id).map(|c| c.column);
+        let column = match &need.project_host {
+            None => self.edit_board(project, |b| Ok((find(b), false)))?,
+            Some(host) => {
+                let board = self.orch()?.call(Some(host.clone()), "boards.get".to_owned(), json!({ "projectId": project })).await?;
+                find(&serde_json::from_value::<Board>(board)?)
+            }
+        };
         match column {
             None => Err(ApiError::invalid(format!("not stored: the project's board has no card {id}"))),
             Some(CardColumn::Done) => Err(ApiError::invalid(format!("not stored: card {id} is done already"))),
             Some(_) => Ok(()),
         }
+    }
+
+    /// Read and check the files an agent wants shown with an entry.
+    async fn read_pictures(agent: &Agent, pictures: &[PictureParams]) -> ApiResult<Vec<(NeedPicture, Vec<u8>)>> {
+        if pictures.len() > MAX_PICTURES {
+            return Err(ApiError::invalid(format!("not stored: at most {MAX_PICTURES} `pictures`; for more link a card or a page")));
+        }
+        let cwd = agent.summary().cwd;
+        let mut files = Vec::with_capacity(pictures.len());
+        for picture in pictures {
+            let path = Path::new(&cwd).join(picture.file.trim());
+            let shown = path.display();
+            let mime = crate::board::attachment_mime(&path).ok_or_else(|| ApiError::invalid(format!("not stored: `{shown}`: only images (png, jpg, gif, webp, svg) and HTML files can be shown")))?;
+            let bytes = tokio::fs::read(&path).await.map_err(|e| ApiError::invalid(format!("not stored: cannot read `{shown}`: {e}")))?;
+            if bytes.len() > crate::board::MAX_ATTACHMENT_BYTES {
+                return Err(ApiError::invalid(format!("not stored: `{shown}` is larger than {} MiB", crate::board::MAX_ATTACHMENT_BYTES >> 20)));
+            }
+            let caption = picture.caption.as_deref().filter(|c| !c.trim().is_empty()).map(|c| field("pictures.caption", c, MAX_CAPTION)).transpose()?;
+            files.push((NeedPicture { name: new_id(), mime: mime.to_owned(), caption }, bytes));
+        }
+        Ok(files)
+    }
+
+    async fn write_pictures(&self, id: &str, files: &[(NeedPicture, Vec<u8>)]) -> ApiResult<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let dir = self.needs.lock().pictures().join(id);
+        tokio::fs::create_dir_all(&dir).await?;
+        for (picture, bytes) in files {
+            tokio::fs::write(dir.join(&picture.name), bytes).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete the files of entry `id` that it does not show (any more).
+    async fn tidy_pictures(&self, id: &str) {
+        let (dir, keep) = {
+            let mut needs = self.needs.lock();
+            let keep: Vec<String> = needs.entry(id).map(|e| e.need.pictures.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
+            (needs.pictures().join(id), keep)
+        };
+        if keep.is_empty() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return;
+        }
+        let Ok(mut files) = tokio::fs::read_dir(&dir).await else { return };
+        while let Ok(Some(file)) = files.next_entry().await {
+            if !keep.iter().any(|name| file.file_name() == name.as_str()) {
+                let _ = tokio::fs::remove_file(file.path()).await;
+            }
+        }
+    }
+
+    /// `needs.picture`: only names in the entry are read, so none can point elsewhere.
+    async fn needs_picture(&self, p: FileParams) -> ApiResult<Value> {
+        let (path, mime) = {
+            let mut needs = self.needs.lock();
+            let picture = needs.entry(&p.id)?.need.pictures.iter().find(|f| f.name == p.name).cloned();
+            let picture = picture.ok_or_else(|| ApiError::not_found(format_args!("picture {}", p.name)))?;
+            (needs.pictures().join(&p.id).join(&picture.name), picture.mime)
+        };
+        let bytes = tokio::fs::read(path).await?;
+        Ok(json!({ "mime": mime, "data": base64::engine::general_purpose::STANDARD.encode(bytes) }))
     }
 
     async fn needs_add(self: &Arc<Self>, caller: &Caller, p: AddParams) -> ApiResult<Need> {
@@ -655,9 +1024,6 @@ impl Agents {
         if (host.is_some() || project_id != me.project_id) && !self.is_fleet_coordinator(&me.id) {
             return Err(ApiError::new("forbidden", "only the Fleet Coordinator adds entries about other projects"));
         }
-        if host.is_some() && p.card_id.is_some() {
-            return Err(ApiError::invalid("not stored: a card of another host cannot close an entry; close it yourself"));
-        }
         let project_name = match &project_id {
             Some(id) => {
                 // Also an older Coocoo knows its projects.
@@ -666,16 +1032,18 @@ impl Agents {
             }
             None => None,
         };
-        let (options, best) = match p.kind {
+        let (options, effects, best) = match p.kind {
             NeedKind::Decision => {
                 let options = clean_options(&p.options)?;
                 let best = recommended(&options, p.recommended.as_deref())?;
-                (options, Some(best))
+                let effects = clean_effects(&options, &p.effects)?;
+                (options, effects, Some(best))
             }
-            NeedKind::Todo if p.options.is_empty() && p.recommended.is_none() => (Vec::new(), None),
+            NeedKind::Todo if p.options.is_empty() && p.effects.is_empty() && p.recommended.is_none() => (Vec::new(), Vec::new(), None),
             NeedKind::Todo => return Err(ApiError::invalid("not stored: a to-do has no `options`; with answers to choose from it is a decision")),
         };
         let given = |text: &Option<String>| text.clone().filter(|t| !t.trim().is_empty());
+        let sentence = |what: &str, text: &Option<String>| given(text).map(|t| field(what, &t, MAX_REASON)).transpose();
         let mut need = Need {
             id: new_id(),
             host_id: self.host_id().to_owned(),
@@ -686,14 +1054,25 @@ impl Agents {
             title: field("title", &p.title, MAX_TITLE)?,
             reason: field("reason", &p.reason, MAX_REASON)?,
             options,
+            effects,
             recommended: best,
             link: given(&p.link).map(|l| clean_link(&l)).transpose()?,
-            due: given(&p.due).map(|d| clean_due(&d)).transpose()?,
+            link_label: given(&p.link_label).filter(|_| given(&p.link).is_some()).map(|l| clean_label(&l)).transpose()?,
+            steps: clean_steps(&p.steps)?,
+            pictures: Vec::new(),
+            worked: sentence("worked", &p.worked)?,
+            otherwise: sentence("otherwise", &p.otherwise)?,
+            after: sentence("after", &p.after)?,
+            due: None,
+            due_at: None,
+            remind_at: None,
+            reminded_at: None,
             pr: given(&p.pr).map(|url| clean_pr(&url)).transpose()?,
             card_id: given(&p.card_id).map(|id| id.trim().to_owned()),
             urgent,
             calmed: false,
             solved: None,
+            asked: None,
             tell: p.tell_when_done,
             author: AgentRef { id: me.id.clone(), title: me.title.clone(), host_id: None },
             snoozed_until: None,
@@ -701,18 +1080,25 @@ impl Agents {
             updated_at: 0,
             closed: None,
         };
+        if need.kind == NeedKind::Todo && !has_way(&need) {
+            return Err(no_way());
+        }
+        set_due(&mut need, p.due.as_deref(), p.lead, now_ms())?;
+        let files = Self::read_pictures(agent, &p.pictures).await?;
+        need.pictures = files.iter().map(|(picture, _)| picture.clone()).collect();
         self.mask_need(agent, &mut need);
         self.check_dialogs(agent, &need)?;
         if let Some(card) = &need.card_id {
-            let project = need.project_id.as_deref().ok_or_else(|| ApiError::invalid("not stored: `cardId` needs a project"))?;
-            self.check_card(project, card)?;
+            self.check_card(&need, card).await?;
         }
         let limit = match (need.urgent.is_some(), coordinator.is_some()) {
             (true, _) => MAX_URGENT,
             (false, true) => MAX_COORDINATOR,
             (false, false) => MAX_AGENT,
         };
-        let need = self.edit_needs(|needs, now| {
+        let id = need.id.clone();
+        self.write_pictures(&id, &files).await?;
+        let added = self.edit_needs(|needs, now| {
             needs.check_double(&need)?;
             let counts = |n: &&Need| {
                 n.author.id == need.author.id && n.urgent.is_some() == need.urgent.is_some() && (coordinator.is_none() || (&n.project_host, &n.project_id) == (&need.project_host, &need.project_id))
@@ -727,9 +1113,13 @@ impl Agents {
                 )));
             }
             (need.created_at, need.updated_at) = (now, now);
-            needs.stored.entries.push(Entry { need: need.clone(), delivery: None, earlier: None });
+            needs.stored.entries.push(Entry { need: need.clone(), delivery: None, earlier: None, asks: Vec::new(), asked_id: None, loose: false });
             Ok((need.clone(), vec![NeedsEvent { alert: need.urgent.is_some(), ..Self::changed_need(&need) }]))
-        })?;
+        });
+        if added.is_err() && !files.is_empty() {
+            self.tidy_pictures(&id).await;
+        }
+        let need = added?;
         self.record_need("needs.add", &need, |event| event);
         Ok(need)
     }
@@ -741,20 +1131,21 @@ impl Agents {
     }
 
     async fn needs_update(self: &Arc<Self>, caller: &Caller, p: UpdateParams) -> ApiResult<Need> {
-        let before = {
+        let (before, asked_id) = {
             let mut needs = self.needs.lock();
-            let need = needs.open_entry(&p.id)?.need.clone();
-            drop(needs);
-            need
+            let entry = needs.open_entry(&p.id)?;
+            (entry.need.clone(), entry.asked_id.clone())
         };
         self.may_change(caller, &before)?;
         let mut need = before.clone();
         let raise = p.urgent.as_deref().map(str::trim);
+        let mut files = Vec::new();
         let agent = match caller {
             Caller::User => {
                 // Of the user's own there is only “still relevant” and “not urgent”.
-                let texts = [&p.title, &p.reason, &p.recommended, &p.link, &p.due, &p.pr, &p.card_id];
-                if raise.is_some_and(|u| !u.is_empty()) || p.options.is_some() || p.tell_when_done.is_some() || texts.iter().any(|t| t.is_some()) {
+                let texts = [&p.title, &p.reason, &p.recommended, &p.link, &p.link_label, &p.worked, &p.otherwise, &p.after, &p.due, &p.pr, &p.card_id, &p.note];
+                let lists = p.options.is_some() || p.effects.is_some() || p.steps.is_some() || p.pictures.is_some() || p.lead.is_some();
+                if raise.is_some_and(|u| !u.is_empty()) || lists || p.tell_when_done.is_some() || texts.iter().any(|t| t.is_some()) {
                     return Err(ApiError::invalid("the text of an entry is its agent's: answer, close or put it off"));
                 }
                 if raise.is_some() && need.urgent.take().is_some() {
@@ -770,13 +1161,17 @@ impl Agents {
                 if let Some(reason) = &p.reason {
                     need.reason = field("reason", reason, MAX_REASON)?;
                 }
-                if p.options.is_some() || p.recommended.is_some() {
+                if p.options.is_some() || p.effects.is_some() || p.recommended.is_some() {
                     if need.kind == NeedKind::Todo {
                         return Err(ApiError::invalid("not stored: a to-do has no `options`"));
                     }
                     let best = p.recommended.clone().or_else(|| need.recommended.and_then(|i| need.options.get(i).cloned()));
                     if let Some(options) = &p.options {
                         need.options = clean_options(options)?;
+                    }
+                    // Other answers lead elsewhere.
+                    if p.effects.is_some() || need.options != before.options {
+                        need.effects = clean_effects(&need.options, p.effects.as_deref().unwrap_or_default())?;
                     }
                     need.recommended = Some(recommended(&need.options, best.as_deref())?);
                 }
@@ -786,7 +1181,16 @@ impl Agents {
                     Some(text) => clean(text).map(Some),
                 };
                 need.link = take(&p.link, need.link, clean_link)?;
-                need.due = take(&p.due, need.due, clean_due)?;
+                // Said about another address.
+                let label = need.link_label.take().filter(|_| need.link == before.link);
+                need.link_label = take(&p.link_label, label, clean_label)?.filter(|_| need.link.is_some());
+                if let Some(steps) = &p.steps {
+                    need.steps = clean_steps(steps)?;
+                }
+                need.worked = take(&p.worked, need.worked, |t| field("worked", t, MAX_REASON))?;
+                need.otherwise = take(&p.otherwise, need.otherwise, |t| field("otherwise", t, MAX_REASON))?;
+                need.after = take(&p.after, need.after, |t| field("after", t, MAX_REASON))?;
+                set_due(&mut need, p.due.as_deref(), p.lead, now_ms())?;
                 need.pr = take(&p.pr, need.pr, clean_pr)?;
                 need.card_id = take(&p.card_id, need.card_id, |id| Ok(id.to_owned()))?;
                 need.tell = p.tell_when_done.unwrap_or(need.tell);
@@ -797,20 +1201,36 @@ impl Agents {
                     Some(_) if need.calmed => return Err(ApiError::new("forbidden", "not stored: the user decided that this is not urgent")),
                     Some(why) => (need.urgent, need.snoozed_until) = (Some(field("urgent", why, MAX_REASON)?), None),
                 }
+                if let Some(pictures) = &p.pictures {
+                    files = Self::read_pictures(agent, pictures).await?;
+                    need.pictures = files.iter().map(|(picture, _)| picture.clone()).collect();
+                }
+                // One from before that rule may stay as it is.
+                if need.kind == NeedKind::Todo && !has_way(&need) && has_way(&before) {
+                    return Err(no_way());
+                }
+                let note = p.note.as_deref().filter(|n| !n.trim().is_empty()).map(|n| field("note", n, MAX_NOTE)).transpose()?;
+                if let Some(asked) = &mut need.asked {
+                    // What it changes before it read the question is no answer.
+                    let unread = asked_id.as_deref().is_some_and(|id| self.get(&asked.to.id).is_ok_and(|a| a.state.lock().outbox.has(id)));
+                    if note.is_some() || (asked.reply.is_none() && !unread) {
+                        asked.reply = Some(NeedReply { at: now_ms(), note });
+                    }
+                } else if note.is_some() {
+                    return Err(ApiError::invalid("not stored: `note` answers what the user asked about an entry, and they asked nothing about this one. What they need to know goes into its fields"));
+                }
                 self.mask_need(agent, &mut need);
                 self.check_dialogs(agent, &need)?;
                 if let Some(card) = need.card_id.as_ref().filter(|_| need.card_id != before.card_id) {
-                    match here(&need) {
-                        Some(project) => self.check_card(project, card)?,
-                        None => return Err(ApiError::invalid("not stored: a card of another host cannot close an entry")),
-                    }
+                    self.check_card(&need, card).await?;
                 }
                 need.solved = None;
                 Some(agent)
             }
         };
         let alert = need.urgent.is_some() && before.urgent.is_none();
-        let need = self.edit_needs(|needs, now| {
+        self.write_pictures(&p.id, &files).await?;
+        let changed = self.edit_needs(|needs, now| {
             if agent.is_some() {
                 needs.check_double(&need)?;
             }
@@ -820,15 +1240,24 @@ impl Agents {
             let entry = needs.open_entry(&p.id)?;
             // Put off or changed by the user meanwhile: theirs counts.
             if !alert {
-                need.snoozed_until = entry.need.snoozed_until;
+                need.snoozed_until = entry.need.snoozed_until.and_then(|until| back_at(&need, until, now, &TimeZone::system()).ok());
             }
+            need.reminded_at = entry.need.reminded_at;
             if entry.need.calmed {
                 (need.calmed, need.urgent) = (true, None);
             }
+            if entry.asked_id != asked_id || agent.is_none() {
+                need.asked = entry.need.asked.clone();
+            }
+            entry.loose &= need.card_id == before.card_id;
             need.updated_at = now;
             entry.need = need.clone();
             Ok((need.clone(), vec![NeedsEvent { alert, ..Self::changed_need(&need) }]))
-        })?;
+        });
+        if p.pictures.is_some() {
+            self.tidy_pictures(&p.id).await;
+        }
+        let need = changed?;
         if matches!(caller, Caller::User) && before.urgent.is_some() && need.urgent.is_none() {
             self.record_need("needs.calm", &need, |event| event);
         }
@@ -869,6 +1298,71 @@ impl Agents {
         ok(self.end_need(&p.id, NeedEnd::Answered, Some(answer.to_owned()), None)?)
     }
 
+    fn needs_ask(&self, p: AskParams) -> ApiResult<Value> {
+        let text = p.text.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
+        if (p.what == NeedAsk::Text) != text.is_some() || text.as_ref().is_some_and(|t| t.chars().count() > MAX_ANSWER) {
+            return Err(ApiError::invalid(format!("`text` has 1 to {MAX_ANSWER} characters and goes with `what`: \"text\" only")));
+        }
+        // Before the lock: who takes it.
+        let open = self.needs.lock().open_entry(&p.id)?.need.clone();
+        if open.kind == NeedKind::Decision {
+            return Err(ApiError::invalid("a decision is answered, also in your own words"));
+        }
+        let to = self.receiver_of(&open).ok_or_else(|| ApiError::conflict("nobody is there to ask: the agent that added this is gone, and its project has no coordinator"))?;
+        let to = AgentRef { id: to.id.clone(), title: to.summary().title, host_id: None };
+        let (need, new) = self.edit_needs(|needs, now| {
+            let entry = needs.open_entry(&p.id)?;
+            // A second tap, or another device.
+            if p.what != NeedAsk::Text && entry.need.asked.as_ref().is_some_and(|a| a.what == p.what && a.reply.is_none()) {
+                return Ok(((entry.need.clone(), false), Vec::new()));
+            }
+            let ask = Ask { id: format!("need:{}", new_id()), to: to.id.clone(), what: p.what, text: text.clone() };
+            entry.asked_id = Some(ask.id.clone());
+            entry.asks.push(ask);
+            entry.need.asked = Some(NeedAsked { at: now, what: p.what, text, to, reply: None });
+            entry.need.updated_at = now;
+            Ok(((entry.need.clone(), true), vec![Self::changed_need(&entry.need)]))
+        })?;
+        if new {
+            let what = match p.what {
+                NeedAsk::DoIt => "doIt",
+                NeedAsk::How => "how",
+                NeedAsk::Text => "text",
+            };
+            self.record_need("needs.ask", &need, |event| event.meta("what", what));
+            self.hand_asks(&p.id);
+        }
+        ok(need)
+    }
+
+    /// Leave what the user asked about entry `id` with its agent, or the project's coordinator.
+    fn hand_asks(&self, id: &str) {
+        let Some((need, asks)) = self.needs.lock().entry(id).ok().map(|e| (e.need.clone(), e.asks.clone())) else { return };
+        for ask in asks {
+            let leave = |agent: Arc<Agent>| self.leave_message(&agent, &ask.id, ask_message(&need, &ask, &agent.id)).map(|()| agent);
+            // Archived in between: whoever stands in for it.
+            let left = self.get(&ask.to).and_then(leave).or_else(|err| self.receiver_of(&need).filter(|a| a.id != ask.to).map_or(Err(err), leave));
+            let noted = self.edit_needs(|needs, _| {
+                let entry = needs.entry(id)?;
+                entry.asks.retain(|a| a.id != ask.id);
+                if entry.asked_id.as_ref() == Some(&ask.id) {
+                    match (&left, &mut entry.need.asked) {
+                        (Ok(agent), Some(asked)) => asked.to = AgentRef { id: agent.id.clone(), title: agent.summary().title, host_id: None },
+                        _ => entry.need.asked = None,
+                    }
+                }
+                Ok(((), vec![Self::changed_need(&entry.need)]))
+            });
+            if let Err(err) = noted {
+                tracing::warn!(need = %id, %err, "could not note that a question was handed over");
+            }
+            match left {
+                Ok(agent) => self.send_left(&agent, &ask.id),
+                Err(err) => tracing::warn!(need = %id, %err, "nobody takes the question about an entry"),
+            }
+        }
+    }
+
     fn needs_reopen(&self, p: IdParams) -> ApiResult<Value> {
         let need = self.edit_needs(|needs, now| {
             let need = needs.entry(&p.id)?.need.clone();
@@ -876,13 +1370,18 @@ impl Agents {
                 return Ok((need, Vec::new()));
             }
             needs.check_double(&need)?;
+            let gone = need.closed.as_ref().is_some_and(|c| c.why == NeedEnd::CardGone);
             let entry = needs.entry(&p.id)?;
             entry.earlier = entry.need.closed.take().and_then(|c| c.answer).or_else(|| entry.earlier.take());
             (entry.need.updated_at, entry.need.solved, entry.need.snoozed_until) = (now, None, None);
+            (entry.need.asked, entry.asked_id) = (None, None);
             // Else the same merge or card would close it again.
             let pr = entry.need.pr.take();
             entry.need.link = entry.need.link.take().or(pr);
-            entry.need.card_id = None;
+            entry.loose = true;
+            if gone {
+                entry.need.card_id = None;
+            }
             Ok((entry.need.clone(), vec![Self::changed_need(&entry.need)]))
         })?;
         self.record_need("needs.reopen", &need, |event| event);
@@ -893,12 +1392,12 @@ impl Agents {
         let until = p.until.filter(|until| *until > now_ms());
         let key = match (&p.id, &p.request_id, &p.agent_id) {
             (Some(id), None, None) => {
-                let need = self.edit_needs(|needs, _| {
+                let need = self.edit_needs(|needs, now| {
                     let entry = needs.open_entry(id)?;
                     if entry.need.urgent.is_some() && until.is_some() {
                         return Err(ApiError::conflict("an urgent entry cannot be put off; make it an ordinary one first"));
                     }
-                    entry.need.snoozed_until = until;
+                    entry.need.snoozed_until = until.map(|until| back_at(&entry.need, until, now, &TimeZone::system())).transpose()?;
                     Ok((entry.need.clone(), vec![Self::changed_need(&entry.need)]))
                 })?;
                 self.record_need("needs.snooze", &need, |event| event.meta("later", until.is_some()));
@@ -913,7 +1412,7 @@ impl Agents {
                 Some(until) => needs.stored.later.insert(key, until),
                 None => needs.stored.later.remove(&key),
             };
-            Ok(((), vec![NeedsEvent { need: None, alert: false, later: Some(needs.stored.later.clone()) }]))
+            Ok(((), vec![NeedsEvent { later: Some(needs.stored.later.clone()), ..NeedsEvent::default() }]))
         })?;
         Ok(json!({}))
     }
@@ -1000,15 +1499,29 @@ impl Agents {
     /// After a start: outcomes the last daemon stored but did not hand over any more, and entries of
     /// agents that are gone.
     pub(crate) fn needs_after_restart(self: &Arc<Self>) {
-        let (due, open): (Vec<String>, Vec<Need>) = {
+        let (due, asked, open): (Vec<String>, Vec<String>, Vec<Need>) = {
             let needs = self.needs.lock();
+            let asked = needs.stored.entries.iter().filter(|e| !e.asks.is_empty()).map(|e| e.need.id.clone()).collect();
             let due = needs.stored.entries.iter().filter(|e| e.delivery.as_ref().is_some_and(|d| !d.handed)).map(|e| e.need.id.clone()).collect();
-            (due, needs.open().cloned().collect())
+            (due, asked, needs.open().cloned().collect())
         };
+        for id in asked {
+            self.hand_asks(&id);
+        }
         for id in due {
             self.hand_over(&id);
         }
         self.close_orphans(&open);
+        let me = Arc::downgrade(self);
+        self.handle().spawn(async move {
+            let mut tick = tokio::time::interval(REMIND_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let Some(me) = me.upgrade() else { return };
+                me.remind_due(now_ms());
+            }
+        });
         let me = Arc::downgrade(self);
         self.handle().spawn(async move {
             loop {
@@ -1017,6 +1530,28 @@ impl Agents {
                 me.check_needs(true).await;
             }
         });
+    }
+
+    /// Tell the user of entries whose time is near, each once: that it is told is stored first. What
+    /// they had put off is back then.
+    pub(crate) fn remind_due(&self, now: i64) {
+        let due = |n: &Need| n.closed.is_none() && n.reminded_at.is_none() && n.remind_at.is_some_and(|at| at <= now);
+        if !self.needs.lock().open().any(due) {
+            return;
+        }
+        let told = self.edit_needs(|needs, _| {
+            let mut events = Vec::new();
+            for need in needs.stored.entries.iter_mut().map(|e| &mut e.need).filter(|n| due(n)) {
+                let tell = need.due_at.is_some_and(|at| now < at + REMIND_LATE_MS);
+                need.reminded_at = Some(now);
+                need.snoozed_until = need.snoozed_until.filter(|_| !tell);
+                events.push(NeedsEvent { alert: tell, remind: tell, ..Self::changed_need(need) });
+            }
+            Ok(((), events))
+        });
+        if let Err(err) = told {
+            tracing::warn!(%err, "could not note a reminder; it is tried again");
+        }
     }
 
     /// Agent `id` is archived or deleted: its to-dos stay, its decisions go to the project's
@@ -1042,7 +1577,11 @@ impl Agents {
         let due: Vec<(String, NeedEnd)> = self
             .needs
             .lock()
-            .open()
+            .stored
+            .entries
+            .iter()
+            .filter(|e| !e.loose && e.need.closed.is_none())
+            .map(|e| &e.need)
             .filter(|n| here(n) == Some(project_id))
             .filter_map(|n| {
                 let card = n.card_id.as_deref()?;

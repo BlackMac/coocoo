@@ -1,7 +1,7 @@
 // The order of “Needs you”: `npm test`.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { arrange, dayOf, laterLine, tomorrow } from '../src/lib/needs.ts';
+import { arrange, backLabel, dayOf, dueLabel, laterLine, laterUntil, tomorrow } from '../src/lib/needs.ts';
 
 const NOW = new Date(2027, 0, 5, 14, 0).getTime();
 const HOUR = 3_600_000;
@@ -28,11 +28,36 @@ test('what was put off is back by itself, urgent things cannot be put off', () =
   assert.deepEqual(keys(arrange(items, NOW).urgent), ['u']);
   assert.deepEqual(keys(arrange(items, until).now), ['q', 'e']);
   assert.equal(new Date(until).getHours(), 8);
-  assert.equal(laterLine(arrange(items, NOW).later, NOW, () => '5h').detail, '1 agent is waiting, 1 back tomorrow');
+  assert.equal(laterLine(arrange(items, NOW).later, NOW, () => '5h').detail, '1 agent is waiting, 1 back by tomorrow');
 });
 
 test('one pull request is one entry over all hosts', () => {
   const pr = 'https://github.com/o/r/pull/1';
   const a = arrange([entry('b', 1, { pr }, { host: 'two' }), entry('a', 4, { pr }), entry('c', 9)], NOW);
   assert.deepEqual(keys(a.now), ['c', 'a']);
+});
+
+test('later never goes beyond what is due, and says when it is back', () => {
+  const at = (d, h, m = 0) => new Date(2027, 0, d, h, m).getTime();
+  const back = (need, now = NOW) => {
+    const until = laterUntil(need, now);
+    return until && backLabel(until, now);
+  };
+  assert.equal(back(undefined), 'tomorrow 8:00');
+  assert.equal(back({ due: day(9) }), 'tomorrow 8:00');
+  assert.equal(back({ due: day(1) }), 'tomorrow 8:00');
+  assert.equal(back({ due: day(0) }), 'today 18:00');
+  assert.equal(back({ due: day(0) }, at(5, 19)), undefined);
+  assert.equal(back({ due: day(-1) }), 'tomorrow 8:00');
+  const timed = { due: day(0), dueAt: at(5, 18), remindAt: at(5, 17, 45) };
+  assert.equal(back(timed), 'today 17:45');
+  assert.equal(back(timed, at(5, 17, 50)), undefined);
+  assert.equal(back(timed, at(5, 18, 1)), 'tomorrow 8:00');
+  assert.equal(back({ due: day(1), dueAt: at(6, 7), remindAt: at(6, 6, 45) }), 'tomorrow 6:45');
+  assert.equal(dueLabel(timed, NOW), 'today 18:00');
+});
+
+test('a time of day counts where the user is, whatever day it is on the host', () => {
+  const a = arrange([entry('late', 1, { due: day(0), dueAt: new Date(2027, 0, 5, 20).getTime() }), entry('soon', 1, { due: day(1), dueAt: new Date(2027, 0, 5, 16).getTime() }), entry('any', 9, { due: day(0) })], NOW);
+  assert.deepEqual(keys(a.now), ['soon', 'late', 'any']);
 });

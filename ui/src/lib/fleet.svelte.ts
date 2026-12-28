@@ -38,7 +38,7 @@ import type {
 import { href } from './router.svelte';
 import { now, seconds } from './clock.svelte';
 import { agentState, delegation, limitEnd, namedRole, STATE_LABEL, type Delegation } from './status';
-import { dayStart, isUrgent, type NeedsItem } from './needs';
+import { dayStart, dueTitle, isUrgent, type NeedsItem } from './needs';
 import { waitLine } from './wait';
 import { parseError } from './providerError';
 import { clientId, device } from './track';
@@ -226,6 +226,10 @@ export class Fleet {
   needs = $state<Record<string, Need>>({});
   /** Per host whose Coocoo knows them: until when dialogs and stopped agents are put off. */
   needsLater = $state<Record<string, Record<string, number>>>({});
+  /** Hosts whose Coocoo takes questions about to-dos (`needs.ask`). */
+  needsAsks = $state<Record<string, boolean>>({});
+  /** The entry whose time is near, of which the user was just reminded. */
+  reminder = $state.raw<Need | null>(null);
   #loaded = $state<Record<string, boolean>>({});
   /** Counts changes of each host's Forum (`forum.*` events): views showing it load again. */
   forumChanges = $state<Record<string, number>>({});
@@ -388,6 +392,11 @@ export class Fleet {
 
   async answerNeed(need: Need, answer: string): Promise<void> {
     this.#putNeed(need.hostId, await this.call('needs.answer', { id: need.id, answer }, need.hostId));
+  }
+
+  /** The entry stays open; the agent answers by changing it. */
+  async askAboutNeed(need: Need, what: 'doIt' | 'how' | 'text', text?: string): Promise<void> {
+    this.#putNeed(need.hostId, await this.call('needs.ask', { id: need.id, what, text }, need.hostId));
   }
 
   async closeNeed(need: Need): Promise<void> {
@@ -990,6 +999,7 @@ export class Fleet {
       .catch(() => delete this.feedNew[host]);
     if (needs) this.needsLater[host] = needs.later;
     else delete this.needsLater[host];
+    this.needsAsks[host] = !!needs?.asks;
     this.#replace(this.needs, host, needs?.needs ?? [], (n) => n.id);
     this.#loaded[host] = !!agents;
     if (fleetState) this.fleets[host] = fleetState;
@@ -1183,11 +1193,14 @@ export class Fleet {
       this.feedNew[host] = unseen;
       this.feedChanges++;
     });
-    c.on('needs.updated', ({ need, alert, later }, host) => {
+    c.on('needs.updated', ({ need, alert, remind, later }, host) => {
       if (later) this.needsLater[host] = later;
       if (!need) return;
       this.#putNeed(host, need);
-      if (alert) notify('Urgent: needs you now', need.projectName ?? '', '#/', `urgent:${need.id}`);
+      if (remind && need.dueAt) {
+        this.reminder = need;
+        notify(dueTitle(need.dueAt, Date.now()), need.projectName ?? '', '#/', `due:${need.id}`);
+      } else if (alert) notify('Urgent: needs you now', need.projectName ?? '', '#/', `urgent:${need.id}`);
     });
     for (const event of ['forum.thread', 'forum.removed', 'forum.settings'] as const) {
       c.on(event, (_, host) => {

@@ -86,7 +86,7 @@ async fn interim_reports_are_quiet_and_what_the_user_waits_for_is_not() {
 async fn what_may_need_the_user_is_never_quiet() {
     let mut s = Shop::new("loud").await;
     let d = s.d.clone();
-    let entry = json!([{ "tool": "coocoo_needs_you", "args": { "action": "add", "kind": "todo", "title": "Try it", "reason": "Only you have the phone." } }]);
+    let entry = json!([{ "tool": "coocoo_needs_you", "args": { "action": "add", "kind": "todo", "title": "Try it", "reason": "Only you have the phone.", "steps": [{ "text": "Open the app" }] } }]);
     let ask = json!([{ "ask": { "title": "Which color?", "options": ["red", "blue"] } }]);
     // One after the other, while the first agent works on the same order all the time.
     let messages = [

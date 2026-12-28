@@ -2409,3 +2409,43 @@ async fn agents_meet_in_the_forum_of_their_host() {
     assert!(!text.contains("zebra") && !text.contains("Vite") && !text.contains("port:7499"), "{text}");
     f.stop().await;
 }
+
+/// The user asks about a to-do on a linked host: a busy agent gets it after its turn, a sleeping one
+/// is woken, and the answer is in the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_about_a_todo_reaches_its_agent() {
+    let mut f = Fleet::new("asks").await;
+    let (b, c) = (f.b_id.clone(), f.c.clone());
+    let b = Some(b.as_str());
+    let tool = |args: Value| json!([{ "tool": "coocoo_needs_you", "args": args }]);
+    let bare = json!({ "action": "add", "kind": "todo", "title": "Release the devices", "reason": "Only you may." });
+    let refused = f.ui.result(b, &c, tool(bare.clone())).await;
+    assert!(refused.contains("`steps`"), "{refused}");
+    let mut entry = bare;
+    entry["steps"] = json!([{ "text": "Open the shop", "link": "https://example.org", "copy": "42" }]);
+    let added = f.ui.result(b, &c, tool(entry)).await;
+    let id = added.split("as need ").nth(1).and_then(|t| t.split(':').next()).unwrap_or_else(|| panic!("{added}")).to_owned();
+
+    f.ui.ok(b, "agents.prompt", json!({ "id": c, "message": "RUN [{\"sleep\": 1.5}]" })).await;
+    f.ui.until(b, "agents.get", json!({ "id": c }), |a| a["summary"]["status"] == "running").await;
+    f.ui.ok(b, "needs.ask", json!({ "id": id, "what": "how" })).await;
+    let asked = async |ui: &mut Client, part: &str| {
+        for _ in 0..200 {
+            if ui.chat(b, &c, "user").await.iter().any(|t| t.contains(part)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("not asked: {part}");
+    };
+    asked(&mut f.ui, "asks how this is done").await;
+    f.ui.idle(b, &c).await;
+    f.ui.ok(b, "agents.hibernate", json!({ "id": c })).await;
+    f.ui.ok(b, "needs.ask", json!({ "id": id, "what": "doIt" })).await;
+    asked(&mut f.ui, "do this yourself").await;
+    f.ui.idle(b, &c).await;
+    f.ui.result(b, &c, tool(json!({ "action": "update", "id": id, "note": "I did the first half." }))).await;
+    let list = f.ui.ok(b, "needs.list", json!({})).await;
+    assert_eq!((&list["asks"], &list["needs"][0]["asked"]["reply"]["note"]), (&json!(true), &json!("I did the first half.")), "{list}");
+    f.stop().await;
+}

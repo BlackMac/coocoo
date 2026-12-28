@@ -739,3 +739,40 @@ fn devices_from_before() {
     sub.prefs = PushPrefs { time_zone: Some("Nowhere/Else".into()), morning_at: "00:00".into(), ..sub.prefs.clone() };
     assert!(sub.due(spring + DAY).is_some(), "whatever zone that is");
 }
+
+/// The time of an entry is near: once per device, whichever way this host hears of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reminder_comes_once_also_when_it_was_missed() {
+    let now = now_ms();
+    let need = |id: &str, due: i64| json!({ "title": id, "projectName": "P", "due": "2027-01-05", "dueAt": due, "remindAt": now - 1000, "remindedAt": now - 1000 });
+    let (soon, past) = (now + 600_000, now - 600_000);
+    let mut a = Host::new("aa", &[], json!([need("own", past)])).await;
+    let b = Host::new("bb", &[], json!([need("far", soon), { "title": "none" }])).await;
+    a.link_to(&b).await;
+    for _ in 0..250 {
+        if a.daemon.app.peer("bb").unwrap().info().online {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let phone = Phone::new().await;
+    // Only what is urgent comes at once there; a time of day counts as that.
+    phone.on(&a, Some("key"), PushPrefs::default());
+    let title = |due: i64| {
+        let local = |ms| Timestamp::from_millisecond(ms).unwrap().to_zoned(TimeZone::system());
+        due_text(&local(due), &local(now_ms()))
+    };
+    let far = b.daemon.app.agents.reminded_since(0).remove(0);
+    for _ in 0..2 {
+        b.daemon.app.emitter.emit("needs.updated", &json!({ "need": far, "remind": true, "alert": true }));
+    }
+    assert_eq!(arrive(&phone, 1).await, [[title(soon), "P".into(), "#/".into()]]);
+    a.push().missed_reminders(&a.daemon.app, &mut HashSet::new()).await;
+    assert_eq!(arrive(&phone, 1).await, [[title(past), "P".into(), "#/".into()]], "the own one went out while it was down");
+    a.restart().await;
+    a.push().missed_reminders(&a.daemon.app, &mut HashSet::new()).await;
+    assert!(arrive(&phone, 0).await.is_empty());
+    assert!(title(soon).starts_with("Due at ") && title(past).starts_with("Was due at "));
+    a.stop().await;
+    b.stop().await;
+}

@@ -15,12 +15,16 @@
 //!   `push.poll` instead of being pushed to.
 
 use coocoo_proto::{HostInfo, OpenItem, OpenKind};
+use std::collections::HashSet;
+
 use futures_util::future::join_all;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 
 use super::*;
 
+/// So long after it a reminder is still made up for.
+const REMIND_LATE_MS: i64 = 12 * 3_600_000;
 const TICK: Duration = Duration::from_secs(20);
 /// How long the message waits for a linked host that is not there (yet), or for the word of a host
 /// that goes first.
@@ -46,6 +50,12 @@ pub(super) struct Wait {
 pub(super) struct OpenParams {
     today: String,
     until: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RemindedParams {
+    since: i64,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +139,7 @@ impl PushSubscription {
     pub(super) fn wants(&self, kind: &str) -> bool {
         !self.itself()
             && match kind {
-                "needs_you" | "urgent" => self.prefs.needs_you,
+                "needs_you" | "urgent" | "due" => self.prefs.needs_you,
                 "finished" => self.prefs.finished && !self.holds_finished(),
                 "failed" | "paused" | "resumed" => self.prefs.finished,
                 _ => false,
@@ -202,7 +212,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 fn arrange(mut items: Vec<OpenItem>, prefs: &PushPrefs) -> Vec<OpenItem> {
     items.retain(|i| if i.kind == OpenKind::Finished { prefs.finished } else { prefs.needs_you });
     items.sort_by_key(|i| (i.kind, i.ts));
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     items.retain(|i| i.same.as_ref().is_none_or(|same| seen.insert(same.clone())));
     items
 }
@@ -310,8 +320,10 @@ impl Push {
             let mut tick = tokio::time::interval(TICK);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mornings = async {
+                let mut heard = HashSet::new();
                 loop {
                     tick.tick().await;
+                    me.missed_reminders(&app, &mut heard).await;
                     me.mornings(&app, now_ms()).await;
                 }
             };
@@ -320,6 +332,35 @@ impl Push {
                 _ = mornings => {}
             }
         });
+    }
+
+    /// Reminders that went out while this host was down or not linked: asked for once whenever a
+    /// host is (back) there. `heard`: those that have answered since.
+    pub(super) async fn missed_reminders(self: &Arc<Self>, app: &App, heard: &mut HashSet<String>) {
+        let since = now_ms() - REMIND_LATE_MS;
+        let covers = |host: &str| host == app.host_id || app.peer(host).is_some_and(|l| l.info().online);
+        if heard.insert(app.host_id.clone()) {
+            for need in app.agents.reminded_since(since) {
+                self.remind(&Source { host: &app.host_id, link: None, covers: &covers }, &need);
+            }
+        }
+        let peers = app.peers.read().clone();
+        for peer in &peers {
+            let id = peer.id();
+            if !peer.info().online {
+                heard.remove(&id);
+            } else if !heard.contains(&id) {
+                let needs: Vec<Need> = match tokio::time::timeout(ASK_TIMEOUT, peer.request("push.reminded", json!({ "since": since }))).await {
+                    Ok(Ok(raw)) => serde_json::from_str(raw.get()).unwrap_or_default(),
+                    Ok(Err(err)) if err.code == "unknown_method" => Vec::new(),
+                    _ => continue,
+                };
+                for need in &needs {
+                    self.remind(&Source { host: &id, link: Some(peer), covers: &covers }, need);
+                }
+                heard.insert(id);
+            }
+        }
     }
 
     /// Send every message that is due at `now`.
@@ -379,6 +420,12 @@ impl Push {
     /// `push.open`: what is open on this host, for the message a linked one puts together.
     pub(super) fn open(&self, app: &App, p: OpenParams) -> ApiResult<Value> {
         ok(app.agents.open_for_user(&p.today, p.until))
+    }
+
+    /// `push.reminded`: open entries of this host the user was reminded of since then, for a linked
+    /// one that may have missed it.
+    pub(super) fn reminded(&self, app: &App, p: RemindedParams) -> ApiResult<Value> {
+        ok(app.agents.reminded_since(p.since))
     }
 
     /// `push.covered`: a linked host's message with everything of this one reached the device.

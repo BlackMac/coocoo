@@ -145,6 +145,9 @@ struct RequestLite {
 struct NeedsLite {
     #[serde(default)]
     alert: bool,
+    /// Its time is near; `alert` is set as well.
+    #[serde(default)]
+    remind: bool,
     #[serde(default)]
     need: Option<NeedLite>,
 }
@@ -152,6 +155,8 @@ struct NeedsLite {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NeedLite {
+    #[serde(default)]
+    due_at: Option<i64>,
     #[serde(default)]
     project_name: Option<String>,
 }
@@ -392,9 +397,15 @@ impl Fleet {
             }
             events::AGENT_REQUEST => self.on_request(host, parse(json)?),
             events::NEEDS_UPDATED => {
-                let NeedsLite { alert, need } = parse(json)?;
+                let NeedsLite { alert, remind, need } = parse(json)?;
+                let due = need.as_ref().and_then(|n| n.due_at).filter(|_| remind);
+                let due = due.and_then(|at| jiff::Timestamp::from_millisecond(at).ok());
+                let title = due.map_or("Urgent: needs you now".to_owned(), |at| {
+                    let is = if at > jiff::Timestamp::now() { "Due at" } else { "Was due at" };
+                    format!("{is} {}", at.to_zoned(jiff::tz::TimeZone::system()).strftime("%H:%M"))
+                });
                 let body = need.and_then(|n| n.project_name).unwrap_or_default();
-                alert.then(|| Effect::Notify { title: "Urgent: needs you now".to_owned(), body })
+                alert.then_some(Effect::Notify { title, body })
             }
             events::QUOTA_UPDATED => {
                 // That work goes on is no news for somebody who has nothing to do, nor one more host.
@@ -715,6 +726,9 @@ mod tests {
         let urgent = Effect::Notify { title: "Urgent: needs you now".into(), body: "Shop".into() };
         assert_eq!(fleet.on_event(events::NEEDS_UPDATED, "h1".into(), &need(true)), Some(urgent));
         assert_eq!(fleet.on_event(events::NEEDS_UPDATED, "h1".into(), &need(false)), None);
+        let due = json!({ "event": "needs.updated", "host": "h1", "data": { "need": { "dueAt": 1000 }, "alert": true, "remind": true } }).to_string();
+        let Some(Effect::Notify { title, .. }) = fleet.on_event(events::NEEDS_UPDATED, "h1".into(), &due) else { panic!("no reminder") };
+        assert!(title.starts_with("Was due at "), "{title}");
 
         let quota = |over: bool| json!({ "event": "quota.updated", "host": "h1", "data": { "provider": "p", "until": 1, "agents": ["a", "b"], "over": over } }).to_string();
         assert!(matches!(fleet.on_event(events::QUOTA_UPDATED, "h1".into(), &quota(false)), Some(Effect::Notify { title, body }) if title.starts_with("p: limit reached until ") && body.starts_with("2 agents paused")));

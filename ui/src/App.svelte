@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { resolveEndpoint } from './lib/bootstrap';
   import { fleet } from './lib/fleet.svelte';
+  import { dueTitle } from './lib/needs';
   import { router } from './lib/router.svelte';
   import { ui } from './lib/ui.svelte';
   import Sidebar from './components/Sidebar.svelte';
@@ -47,6 +49,12 @@
    });
 
   let introducing = false;
+  $effect(() => {
+    const need = fleet.reminder;
+    // Showing one reads the others.
+    untrack(() => need?.dueAt && ui.toast('info', dueTitle(need.dueAt, Date.now()), need.title, { label: 'Show', run: () => router.go({ name: 'overview' }) }));
+  });
+
   $effect(() => {
     if (!fleet.ready || introducing) return;
     introducing = true;

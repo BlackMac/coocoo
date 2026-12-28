@@ -1,6 +1,6 @@
 // Files fetched from a host once and kept: refinement attachments (`boards.attachment`), the
 // user's card context images (`boards.cardImage`) and the images of user messages and tool
-// results (`agents.image`).
+// results (`agents.image`), and the pictures of entries of “Needs you” (`needs.picture`).
 
 import { fleet } from './fleet.svelte';
 import type { Attachment, TimelineImage } from './protocol';
@@ -31,6 +31,11 @@ export function loadCardFile(host: string, projectId: string, cardId: string, ki
   return load(`${host}:${cardId}:${kind}:${version}:${a.name}`, () =>
     fleet.call(kind === 'image' ? 'boards.cardImage' : 'boards.attachment', { projectId, cardId, name: a.name }, host),
   );
+}
+
+/** Starts loading a picture of an entry of “Needs you” and returns its key into `files`. */
+export function loadNeedPicture(host: string, id: string, name: string): string {
+  return load(`${host}:need:${id}:${name}`, () => fleet.call('needs.picture', { id, name }, host));
 }
 
 /** Starts loading an image of an agent's timeline (user message, tool result) and returns its key into `files`. */

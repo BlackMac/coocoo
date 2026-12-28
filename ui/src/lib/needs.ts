@@ -58,14 +58,44 @@ export function tomorrow(now: number): number {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 8).getTime();
 }
 
-/** `Fri, 8 Jan` for a `Need.due`. */
-export function dueLabel(due: string, now: number): string {
-  if (due === dayOf(now)) return 'today';
-  const [y, m, d] = due.split('-').map(Number);
-  const date = new Date(y, m - 1, d);
-  const year = y === new Date(now).getFullYear() || date.getTime() - now < 180 * 86_400_000 ? undefined : 'numeric';
-  return date.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year });
+const clock = (ms: number) => `${new Date(ms).getHours()}:${two(new Date(ms).getMinutes())}`;
+/** Local time `h` on the calendar day `day` (`YYYY-MM-DD`). */
+function on(day: string, h: number): number {
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(y, m - 1, d, h).getTime();
 }
+
+/** The day an entry is due: a moment is on whatever day it is here. */
+export const dueDay = (n?: Need) => (n?.dueAt ? dayOf(n.dueAt) : n?.due);
+
+/** `today`, `tomorrow` or `Fri, 8 Jan`. */
+function dayLabel(day: string, now: number): string {
+  if (day === dayOf(now)) return 'today';
+  if (day === dayOf(tomorrow(now))) return 'tomorrow';
+  const at = on(day, 0);
+  const year = day.slice(0, 4) === dayOf(now).slice(0, 4) || Math.abs(at - now) < 180 * 86_400_000 ? undefined : 'numeric';
+  return new Date(at).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year });
+}
+const timeLabel = (ms: number, now: number) => `${dayLabel(dayOf(ms), now)} ${clock(ms)}`;
+
+/** `today 18:00`, `tomorrow` or `Fri, 8 Jan`: when an entry is due. */
+export const dueLabel = (n: Need, now: number) => (n.dueAt ? timeLabel(n.dueAt, now) : n.due ? dayLabel(n.due, now) : '');
+export const overdue = (n: Need, now: number) => (n.dueAt ? n.dueAt < now : !!n.due && n.due < dayOf(now));
+/** What a reminder says; without the task itself, as it may show on a locked screen. */
+export const dueTitle = (at: number, now: number) => `${at > now ? 'Due at' : 'Was due at'} ${clock(at)}`;
+
+/** The hour at which what is due on a day is back at the latest. */
+const DUE_HOUR = 18;
+/** Until when “Later” puts `n` off: tomorrow at eight, but never beyond what it is due. `undefined`:
+ *  there is no time left. The host has the last word (`needs.snooze`). */
+export function laterUntil(n: Need | undefined, now: number): number | undefined {
+  const until = tomorrow(now);
+  if (!n?.due || overdue(n, now)) return until;
+  const latest = n.dueAt ? (n.remindAt ?? n.dueAt) : on(n.due, DUE_HOUR);
+  return until <= latest ? until : latest > now ? latest : undefined;
+}
+/** `today 17:45`: when something put off is back. */
+export const backLabel = timeLabel;
 
 export const isUrgent = (i: NeedsItem) => !!i.need?.urgent;
 export const putOff = (i: NeedsItem, now: number) => !isUrgent(i) && !!i.until && i.until > now;
@@ -74,11 +104,13 @@ export const blocks = (i: NeedsItem) => i.kind === 'question' || i.kind === 'sto
 
 /** 0: due today or earlier, 1: an agent waits or stopped, 2: the rest. */
 function rank(i: NeedsItem, today: string): number {
-  if (i.need?.due && i.need.due <= today) return 0;
+  const due = dueDay(i.need);
+  if (due && due <= today) return 0;
   return blocks(i) ? 1 : 2;
 }
 
-/** The fixed order: urgent, due, an agent waits, the rest; the oldest first within each. */
+/** The fixed order: urgent, due, an agent waits, the rest; within each by the time of day it is due,
+ *  then the oldest first. */
 export function arrange(items: NeedsItem[], now: number): Arranged {
   const today = dayOf(now);
   const oldest = (a: NeedsItem, b: NeedsItem) => a.ts - b.ts || a.key.localeCompare(b.key);
@@ -88,13 +120,15 @@ export function arrange(items: NeedsItem[], now: number): Arranged {
   for (const i of unique(items)) {
     if (isUrgent(i)) out.urgent.push(i);
     else if (putOff(i, now)) off.push(i);
-    else if (i.need?.due && i.need.due > today) out.dated.push(i);
+    else if ((dueDay(i.need) ?? '') > today) out.dated.push(i);
     else open.push(i);
   }
   out.urgent.sort(oldest);
-  open.sort((a, b) => rank(a, today) - rank(b, today) || oldest(a, b));
+  const time = (i: NeedsItem) => i.need?.dueAt ?? Infinity;
+  const sooner = (a: NeedsItem, b: NeedsItem) => (time(a) === time(b) ? 0 : time(a) - time(b));
+  open.sort((a, b) => rank(a, today) - rank(b, today) || sooner(a, b) || oldest(a, b));
   out.now = open.slice(0, NOW);
-  out.dated.sort((a, b) => a.need!.due!.localeCompare(b.need!.due!) || oldest(a, b));
+  out.dated.sort((a, b) => dueDay(a.need)!.localeCompare(dueDay(b.need)!) || sooner(a, b) || oldest(a, b));
   out.later = [...open.slice(NOW), ...off.sort((a, b) => a.until! - b.until! || oldest(a, b))];
   return out;
 }
@@ -119,7 +153,7 @@ export function laterLine(later: NeedsItem[], now: number, age: (ts: number) => 
   const waiting = later.filter(blocks).length;
   const back = later.filter((i) => putOff(i, now) && i.until! <= tomorrow(now)).length;
   const parts = [waiting ? `${waiting} agent${waiting === 1 ? ' is' : 's are'} waiting` : 'No agent is waiting'];
-  if (back) parts.push(`${back} back tomorrow`);
+  if (back) parts.push(`${back} back by tomorrow`);
   return { title: `${n} more, oldest ${age(oldest)}`, detail: parts.join(', ') };
 }
 

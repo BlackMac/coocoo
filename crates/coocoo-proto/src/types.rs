@@ -1953,6 +1953,68 @@ pub struct NeedSolved {
     pub note: Option<String>,
 }
 
+/// One thing to do, or to look at first, for an entry of “Needs you”.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedStep {
+    pub text: String,
+    /// `http(s)` address where it is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// As [`Need::link_label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_label: Option<String>,
+    /// A value the user needs there, to be copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
+}
+
+/// A picture or draft shown in an entry of “Needs you” (`needs.picture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedPicture {
+    /// Never used twice, so a client can keep the file.
+    pub name: String,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+/// What the user asks the agent of an open to-do (`needs.ask`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NeedAsk {
+    /// To do it itself, as far as it can. A message, no permission.
+    DoIt,
+    /// How it is done.
+    How,
+    /// [`NeedAsked::text`].
+    Text,
+}
+
+/// The user's last question about an open to-do.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedAsked {
+    pub at: i64,
+    pub what: NeedAsk,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Who got it: the agent that added the entry, or its project's coordinator.
+    pub to: AgentRef,
+    /// The entry was changed since; the note is what the agent says besides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<NeedReply>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedReply {
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Something an agent of this host needs from the user, beyond its open dialogs. All texts are
 /// plain text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1974,19 +2036,49 @@ pub struct Need {
     /// The answers offered for a decision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// What each of `options` leads to, in their order; empty for one that says it itself. Not
+    /// there when all do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<String>,
     /// Which of them the agent recommends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended: Option<usize>,
     /// `http(s)` address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// What is there, in the agent's words: shown together with the address's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_label: Option<String>,
+    /// What to do, one after the other; for a decision what to look at first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<NeedStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<NeedPicture>,
+    /// How the user sees that it worked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked: Option<String>,
+    /// What to do if it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otherwise: Option<String>,
+    /// What happens by itself afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
     /// `YYYY-MM-DD`: up to when it matters, or when it can be done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// The time on that day, when there is one (Unix ms; `due` is its day in the host's zone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<i64>,
+    /// When the user is reminded of `due_at`, early enough to make it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<i64>,
+    /// They were, which happens once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminded_at: Option<i64>,
     /// Address of a GitHub pull request: merged or closed, it closes the entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<String>,
-    /// A card of the project's board: done or deleted, it closes the entry.
+    /// A card of the project's board. One of this host closes the entry when it is done or deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_id: Option<String>,
     /// Why it cannot wait; only then it is urgent.
@@ -1997,6 +2089,8 @@ pub struct Need {
     pub calmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solved: Option<NeedSolved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<NeedAsked>,
     /// The agent goes on once a to-do is done, so it is told.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tell: bool,
@@ -2043,7 +2137,7 @@ pub struct OpenItem {
 }
 
 /// Payload of `needs.updated`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NeedsEvent {
     /// The entry that was added, changed or closed.
@@ -2052,6 +2146,9 @@ pub struct NeedsEvent {
     /// It just became urgent: tell the user now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alert: bool,
+    /// Its time is near: tell the user now. `alert` is set as well, for clients that do not know this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remind: bool,
     /// All dialogs and stopped agents put off (`needs.snooze`), when that changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub later: Option<std::collections::BTreeMap<String, i64>>,

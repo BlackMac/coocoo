@@ -277,7 +277,7 @@
     {#if p.atOnce}
       Every finished turn is announced as it happens, and there is no morning message.
     {:else}
-      Only what is urgent and agents that wait for you or failed are announced at once. Finished turns, decisions and to-dos of all linked hosts come once a day in one message.
+      Only what is urgent or due at a time of day and agents that wait for you or failed are announced at once. Finished turns, decisions and to-dos of all linked hosts come once a day in one message.
     {/if}
   </div>
 {/snippet}

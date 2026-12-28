@@ -1223,12 +1223,12 @@ impl ToolEnv {
 
     /// `coocoo_needs_you`: the user's list of what waits for them.
     fn needs_you(&self, args: Map<String, Value>) -> ToolResult {
-        const FIELDS: &[&str] = &["title", "reason", "options", "recommended", "link", "due", "pr", "cardId", "urgent", "tellWhenDone"];
+        const FIELDS: &[&str] = &["title", "reason", "options", "effects", "recommended", "link", "linkLabel", "steps", "pictures", "worked", "otherwise", "after", "due", "lead", "pr", "cardId", "urgent", "tellWhenDone"];
         let action = required(&args, "action")?;
         let (method, keys, own): (_, &[&str], &[&str]) = match action.as_str() {
             "list" => ("needs.list", &[], &[]),
             "add" => ("needs.add", FIELDS, &["kind", "projectId", "host"]),
-            "update" => ("needs.update", FIELDS, &["id"]),
+            "update" => ("needs.update", FIELDS, &["id", "note"]),
             "close" => ("needs.close", &[], &["id", "note"]),
             other => return Err(err(format!("unknown action `{other}` (list, add, update, close)"))),
         };
@@ -2617,16 +2617,52 @@ Without a column the card goes to the bottom of todo: use that only for work the
                         "id": { "type": "string", "description": "update, close: the entry." },
                         "kind": { "type": "string", "enum": ["decision", "todo"], "description": "add: `decision` has `options`; `todo` is something only the user can do." },
                         "title": { "type": "string", "description": "The question or task itself, in the user's language, at most 120 characters. Understandable without your chat." },
-                        "reason": { "type": "string", "description": "One sentence: why, and for a decision why you recommend what you do. At most 240 characters." },
+                        "reason": { "type": "string", "description": "What it is about and why it is theirs, without words only your work knows, and the device it takes when that is not the phone; for a decision why you recommend what you do. At most 240 characters." },
                         "options": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 4, "description": "decision: the answers to choose from, a few words each. The user can also write their own." },
+                        "effects": { "type": "array", "items": { "type": "string" }, "description": "decision: what each option leads to, in their order, at most 160 characters each; \"\" for one that says it itself." },
                         "recommended": { "type": "string", "description": "decision: the option you would take, word for word." },
-                        "link": { "type": "string", "description": "http(s) address where the user does or reads it." },
-                        "due": { "type": "string", "description": "YYYY-MM-DD, only if there really is a date. The entry comes to the front on that day." },
+                        "link": { "type": "string", "description": "http(s) address of the very page where the user does it or looks at it first. Its button stands before the steps." },
+                        "linkLabel": { "type": "string", "description": "What is there, e.g. PartnerNet: the button says “Open PartnerNet”. At most 40 characters." },
+                        "steps": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "description": "What to do, in order, one action each, naming the buttons as they are on the page; what they shall write to you is a step, too. For a decision what to look at first when `link` is not enough.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "text": { "type": "string", "description": "At most 200 characters." },
+                                    "link": { "type": "string", "description": "http(s) address where this is done." },
+                                    "linkLabel": { "type": "string" },
+                                    "copy": { "type": "string", "description": "A value to paste there; no secret." }
+                                },
+                                "required": ["text"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "pictures": {
+                            "type": "array",
+                            "maxItems": 6,
+                            "description": "Images or self-contained HTML drafts the user has to see for this, shown in the entry; copied from your files.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "file": { "type": "string", "description": "Path, relative to your working directory or absolute." },
+                                    "caption": { "type": "string", "description": "What it shows, e.g. which option. At most 80 characters." }
+                                },
+                                "required": ["file"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "worked": { "type": "string", "description": "What the user sees when it worked; nothing they still have to do." },
+                        "otherwise": { "type": "string", "description": "What to do if not." },
+                        "after": { "type": "string", "description": "What happens by itself then." },
+                        "due": { "type": "string", "description": "YYYY-MM-DD, or YYYY-MM-DD HH:MM in this host's time zone; only if there really is a deadline. The entry comes to the front on that day; with a time the user also gets one notification ahead of it, so give one only when that very time counts." },
+                        "lead": { "type": "integer", "minimum": 0, "maximum": 720, "description": "Minutes that notification comes ahead (default 15): as long as it takes them." },
                         "pr": { "type": "string", "description": "Address of a GitHub pull request the user is to merge: the entry closes with it." },
-                        "cardId": { "type": "string", "description": "Card of your project's board: the entry closes when it is done." },
+                        "cardId": { "type": "string", "description": "Card of the project's board: a button opens it with its plan and pictures, and the entry closes when it is done." },
                         "urgent": { "type": "string", "description": "Only for what does harm if the user sees it hours later: why. It interrupts them at once." },
                         "tellWhenDone": { "type": "boolean", "description": "todo: you go on once it is done, so you get a message then. Else nobody tells you." },
-                        "note": { "type": "string", "description": "close: how it was settled." }
+                        "note": { "type": "string", "description": "close: how it was settled. update: a sentence to what the user asked about it." }
                     },
                     "required": ["action"],
                     "additionalProperties": false
@@ -3082,7 +3118,9 @@ fn feed_schema() -> Value {
     schema
 }
 
-const NEEDS_DOC: &str = "The user's list “Needs you”: decisions and tasks of all projects in one place. Add what still needs the user when you end your turn: a decision (offer answers and recommend one) or a to-do only they can do. It stays until it is settled, survives restarts, and the answer comes back to you as a message. \
+const NEEDS_DOC: &str = "The user's list “Needs you”: decisions and tasks of all projects in one place. Add what still needs the user when you end your turn: a decision (offer answers and recommend one) or a to-do only they can do; what you could do yourself after a yes is a decision. It stays until it is settled, survives restarts, and the answer comes back to you as a message. \
+An entry takes the user by the hand: somebody who knows nothing of your work settles it without searching. It says what it is about and why it is theirs; what exactly to do or look at, with a button to the very place (`steps`, `link`, `cardId`, `pr`) and the pictures it is about (`pictures`), or what each answer leads to (`effects`); how they see that it worked, what to do if not, and what happens by itself then. Leave out what is obvious: a simple decision stays short. \
+A to-do is one task. Never “see the chat of …”, nor a path or name without its full address; when it takes more, link a page with instructions. When the user asks about a to-do, answer by changing the entry. \
 Not for: what you need before you can go on (`ask`), open dialogs (listed by themselves), secrets, and mere information, progress or finished work (that belongs in your answer). \
 Change your entry when something is new, close it when it is settled some other way; look at the list first, one matter is one entry.";
 

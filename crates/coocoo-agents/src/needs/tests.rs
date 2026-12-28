@@ -25,6 +25,13 @@ impl Orchestrator for Orch {
                     }
                     Ok(json!({ "id": id, "hostId": "h", "name": format!("Project {id}"), "path": "/tmp", "addedAt": 0 }))
                 }
+                (Some("old"), "boards.get") => {
+                    let mut card = crate::board::new_card("Far".into(), None, CardColumn::Doing);
+                    card.id = "far-card".into();
+                    let mut board = Board::default();
+                    board.cards.push(card);
+                    Ok(serde_json::to_value(board)?)
+                }
                 (None, "git.prState") => match self.prs.lock().get(p["url"].as_str().unwrap()) {
                     Some(state) => Ok(json!({ "state": state })),
                     None => Err(ApiError::unavailable("gh is not installed on this host")),
@@ -80,11 +87,11 @@ async fn by(agents: &Arc<Agents>, agent: Option<&str>, method: &str, p: Value) -
 }
 
 fn decision(title: &str) -> Value {
-    json!({ "kind": "decision", "title": title, "reason": "Tested; Tuesday is quiet.", "options": ["Tuesday", "After the sale"], "recommended": "Tuesday" })
+    json!({ "kind": "decision", "title": title, "reason": "Tested; Tuesday is quiet.", "options": ["Tuesday", "After the sale"], "effects": ["Customers see it on Tuesday.", ""], "recommended": "Tuesday" })
 }
 
 fn todo(title: &str) -> Value {
-    json!({ "kind": "todo", "title": title, "reason": "Only you have the login." })
+    json!({ "kind": "todo", "title": title, "reason": "Only you have the login.", "steps": [{ "text": "Log in" }] })
 }
 
 fn with(mut value: Value, more: Value) -> Value {
@@ -121,7 +128,7 @@ async fn an_answer_reaches_the_agent_once() {
     assert!(late.message.contains("“Tuesday”"), "a second device learns the first answer: {}", late.message);
     let sent = left(&agents, "a");
     assert_eq!(sent.len(), 1);
-    for part in ["[From the user's list “Needs you”: an answer]", "When should the checkout go live?", "The user answered (as you recommended): Tuesday"] {
+    for part in ["[From the user's list “Needs you”: an answer]", "When should the checkout go live?", "The user answered (as you recommended): Tuesday", "leads to: Customers see it on Tuesday."] {
         assert!(sent[0].contains(part), "{part}: {}", sent[0]);
     }
     assert!(entry(&agents, &id).delivery.unwrap().handed);
@@ -333,7 +340,27 @@ fn fields_are_checked() {
     for bad in ["javascript:alert(1)", "https://user:pw@example.org", "https://", "example.org", "https://a b"] {
         assert!(clean_link(bad).is_err(), "{bad}");
     }
-    assert!(clean_due("2027-02-30").is_err() && clean_due("2027-02-28").is_ok());
+    let berlin = TimeZone::get("Europe/Berlin").unwrap();
+    let due = |text: &str| clean_due(text, &berlin).ok().map(|(day, at)| (day, at.map(|at| Timestamp::from_millisecond(at).unwrap().to_string())));
+    assert_eq!((due("2027-02-30"), due("18:00"), due("2027-02-28")), (None, None, Some(("2027-02-28".into(), None))));
+    let at = |day: &str, utc: &str| Some((day.to_owned(), Some(utc.to_owned())));
+    assert_eq!(due("2027-01-05 18:00"), at("2027-01-05", "2027-01-05T17:00:00Z"));
+    // The clocks change: a time that is skipped is the one after it, one that comes twice the first.
+    assert_eq!(due("2027-03-28T02:30"), at("2027-03-28", "2027-03-28T01:30:00Z"));
+    assert_eq!(due("2027-10-31 02:30"), at("2027-10-31", "2027-10-31T00:30:00Z"));
+    // With an offset the day is the one here.
+    assert_eq!(due("2027-01-05T23:30-05:00"), at("2027-01-06", "2027-01-06T04:30:00Z"));
+    let (one, two) = (["Yes".to_owned(), "No".to_owned()], |list: [&str; 2]| list.map(str::to_owned));
+    assert!(clean_effects(&one, &[]).unwrap_err().message.contains("`effects`"));
+    assert!(clean_effects(&one, &two(["", " "])).unwrap().is_empty());
+    assert_eq!(clean_effects(&one, &two(["It goes out.", ""])).unwrap(), ["It goes out.", ""]);
+    // Never changed on the way: the user pastes it.
+    let long = "k".repeat(MAX_COPY);
+    assert_eq!(clean_copy(&format!(" {long} ")).unwrap(), long);
+    for bad in ["a\nb", "a\u{202e}b", &"k".repeat(MAX_COPY + 1)] {
+        assert!(clean_copy(bad).is_err());
+    }
+    assert_eq!(clean_label("Open PartnerNet").unwrap(), "PartnerNet");
     let options = |list: &[&str]| clean_options(&list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
     assert!(options(&["Yes"]).is_err() && options(&["Yes", "yes"]).is_err() && options(&["Yes", "No"]).is_ok());
     assert!(recommended(&["Yes".into(), "No".into()], None).is_err());
@@ -391,4 +418,202 @@ async fn what_is_open_for_the_user() {
     by(&agents, None, "needs.snooze", json!({ "requestId": "r1", "until": END })).await.unwrap();
     assert_eq!(open(&agents), [waiting("far", "two")]);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn an_entry_says_how_it_is_settled() {
+    let root = temp();
+    let (agents, _) = host(&root);
+    let bare = json!({ "kind": "todo", "title": "Release the devices", "reason": "See /admin/publishing." });
+    let refused = by(&agents, Some("a"), "needs.add", bare.clone()).await.unwrap_err();
+    assert!(refused.message.contains("`steps`") && refused.message.contains("decision"), "{}", refused.message);
+    let mut unclear = decision("Which one?");
+    unclear.as_object_mut().unwrap().remove("effects");
+    assert!(by(&agents, Some("a"), "needs.add", unclear).await.unwrap_err().message.contains("`effects`"));
+
+    let steps = json!([{ "text": "Open the reports", "link": "https://example.org/reports", "copy": "2026-12" }, { "text": "Send the picture", "link": "" }]);
+    let id = added(&agents, "a", with(bare, json!({ "steps": steps, "link": "https://example.org", "linkLabel": "Shop", "worked": "Three are listed." }))).await;
+    let need = entry(&agents, &id).need;
+    assert_eq!((need.steps.len(), need.steps[1].link.as_deref(), need.link_label.as_deref()), (2, None, Some("Shop")));
+    // A label belongs to its address, and what is left has to lead somewhere.
+    by(&agents, Some("a"), "needs.update", json!({ "id": id, "link": "https://example.net" })).await.unwrap();
+    assert_eq!(entry(&agents, &id).need.link_label, None);
+    assert!(by(&agents, Some("a"), "needs.update", json!({ "id": id, "link": "", "steps": [] })).await.is_err());
+    for bad in [json!([{ "text": "x", "link": "javascript:alert(1)" }]), json!([{ "text": "" }]), json!(vec![json!({ "text": "x" }); MAX_STEPS + 1])] {
+        assert!(by(&agents, Some("a"), "needs.update", json!({ "id": id, "steps": bad })).await.is_err());
+    }
+    // One from before stays, and its agent hears what it lacks.
+    agents.edit_needs(|needs, _| Ok(((needs.entry(&id)?.need.steps.clear(), needs.entry(&id)?.need.link = None), vec![NeedsEvent::default()]))).unwrap();
+    by(&agents, Some("a"), "needs.update", json!({ "id": id, "reason": "Still open." })).await.unwrap();
+    assert!(line(&entry(&agents, &id).need, now_ms()).contains("does not say how"));
+
+    // Other answers need their effects again.
+    let id = added(&agents, "c", decision("When?")).await;
+    assert!(by(&agents, Some("c"), "needs.update", json!({ "id": id, "options": ["Now", "Later"], "recommended": "Now" })).await.is_err());
+    by(&agents, Some("c"), "needs.update", json!({ "id": id, "reason": "Quiet day." })).await.unwrap();
+    assert_eq!(entry(&agents, &id).need.effects.len(), 2);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn the_user_asks_about_a_todo() {
+    let root = temp();
+    let (agents, _) = host(&root);
+    let id = added(&agents, "a", todo("Release the devices")).await;
+    let ask = |what: &str, text: Option<&str>| json!({ "id": id, "what": what, "text": text });
+    assert!(by(&agents, Some("c"), "needs.ask", ask("how", None)).await.is_err(), "only the user asks");
+    assert!(by(&agents, None, "needs.ask", ask("text", None)).await.is_err());
+    by(&agents, None, "needs.ask", ask("doIt", None)).await.unwrap();
+    // A second tap is no second message.
+    by(&agents, None, "needs.ask", ask("doIt", None)).await.unwrap();
+    let sent = left(&agents, "a");
+    assert_eq!(sent.len(), 1);
+    for part in [HEADER, "1. Log in", "not a permission", &id] {
+        assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+    assert!(entry(&agents, &id).asks.is_empty() && entry(&agents, &id).need.closed.is_none());
+    // What the agent changes before it has read the question is no answer to it.
+    by(&agents, Some("a"), "needs.update", json!({ "id": id, "due": "2027-03-01" })).await.unwrap();
+    assert!(entry(&agents, &id).need.asked.unwrap().reply.is_none());
+    agents.get("a").unwrap().state.lock().outbox = Default::default();
+    by(&agents, Some("a"), "needs.update", json!({ "id": id, "steps": [{ "text": "Press Release" }], "note": "Only you may." })).await.unwrap();
+    assert_eq!(entry(&agents, &id).need.asked.unwrap().reply.unwrap().note.as_deref(), Some("Only you may."));
+
+    // Archived: the coordinator gets it, and may change the entry.
+    agents.handle_method("agents.archive", json!({ "id": "a" })).await.unwrap();
+    by(&agents, None, "needs.ask", ask("text", Some("Where is that?"))).await.unwrap();
+    let sent = left(&agents, "c");
+    assert!(sent[0].contains("The user writes: Where is that?") && sent[0].contains("which is gone"), "{sent:?}");
+    assert_eq!(entry(&agents, &id).need.asked.unwrap().to.id, "c");
+    // Without one nobody is there; the to-do stays.
+    let alone = added(&agents, "b", todo("Alone")).await;
+    assert!(by(&agents, Some("b"), "needs.update", json!({ "id": alone, "note": "x" })).await.is_err(), "nothing was asked");
+    agents.handle_method("agents.archive", json!({ "id": "b" })).await.unwrap();
+    assert_eq!(by(&agents, None, "needs.ask", json!({ "id": alone, "what": "how" })).await.unwrap_err().code, "conflict");
+    assert!(entry(&agents, &alone).need.closed.is_none());
+    let choice = added(&agents, "c", decision("Which?")).await;
+    assert!(by(&agents, None, "needs.ask", json!({ "id": choice, "what": "how" })).await.is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_question_survives_a_crash_before_it_is_handed_over() {
+    let root = temp();
+    let id = {
+        let (agents, _) = host(&root);
+        let id = added(&agents, "a", todo("Release")).await;
+        let ask = Ask { id: "need:q".into(), to: "a".into(), what: NeedAsk::How, text: None };
+        agents.edit_needs(|needs, _| Ok((needs.open_entry(&id)?.asks.push(ask), vec![NeedsEvent::default()]))).unwrap();
+        id
+    };
+    let (agents, _) = host(&root);
+    agents.needs_after_restart();
+    assert_eq!(left(&agents, "a").len(), 1);
+    assert!(entry(&agents, &id).asks.is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn what_is_due_comes_back_in_time_and_once() {
+    let root = temp();
+    let (agents, _) = host(&root);
+    let zone = TimeZone::system();
+    let now = now_ms();
+    let time = |ms: i64| Timestamp::from_millisecond(ms).unwrap().to_string();
+    let hour = 3_600_000;
+    let id = added(&agents, "a", with(todo("Publish"), json!({ "due": time(now + 2 * hour), "lead": 30 }))).await;
+    assert!(by(&agents, Some("a"), "needs.update", json!({ "id": id, "due": time(now - hour) })).await.is_err(), "has passed");
+    // Put off until tomorrow by a client that knows no better: it is back for the reminder.
+    by(&agents, None, "needs.snooze", json!({ "id": id, "until": now + 20 * hour })).await.unwrap();
+    let need = entry(&agents, &id).need;
+    assert_eq!((need.snoozed_until, need.remind_at), (need.remind_at, need.due_at.map(|at| at - hour / 2)));
+    assert!(line(&need, now).contains(&format!("put off by the user until {}", crate::forum::clock(need.remind_at.unwrap()))));
+
+    let mut events = agents.emitter.subscribe();
+    agents.remind_due(now + hour);
+    let at = need.remind_at.unwrap();
+    agents.remind_due(at);
+    agents.remind_due(at + 1000);
+    let told = events.try_recv().unwrap().json.clone();
+    assert!(told.contains("\"remind\":true") && told.contains("\"alert\":true"), "{told}");
+    assert!(events.try_recv().is_err(), "once");
+    assert_eq!((entry(&agents, &id).need.snoozed_until, agents.reminded_since(at).len()), (None, 1));
+    // Not again after a restart, nor with another time.
+    drop(agents);
+    let (agents, _) = host(&root);
+    by(&agents, Some("a"), "needs.update", json!({ "id": id, "due": time(now + 3 * hour) })).await.unwrap();
+    assert_eq!(entry(&agents, &id).need.remind_at, Some(now + 3 * hour - hour / 2), "the lead stays");
+    let mut events = agents.emitter.subscribe();
+    agents.remind_due(now + 4 * hour);
+    assert!(events.try_recv().is_err());
+
+    // Done before: nothing comes. The host was off for a day: that is for the morning message.
+    let done = added(&agents, "b", with(todo("Done"), json!({ "due": time(now + hour) }))).await;
+    by(&agents, None, "needs.close", json!({ "id": done })).await.unwrap();
+    added(&agents, "b", with(todo("Missed"), json!({ "due": time(now + hour) }))).await;
+    while events.try_recv().is_ok() {}
+    agents.remind_due(now + 20 * hour);
+    let missed = events.try_recv().unwrap().json.clone();
+    assert!(missed.contains("Missed") && !missed.contains("\"remind\":true") && events.try_recv().is_err());
+
+    // What is due on a day is back at six; after that there is no time left, until it is overdue.
+    let mut need = entry(&agents, &id).need;
+    (need.due, need.due_at, need.remind_at) = (Some("2027-01-05".into()), None, None);
+    let on = |text: &str| crate::cron::parse_time(text, &zone).unwrap();
+    let back = |now: &str, until: &str| back_at(&need, on(until), on(now), &zone).ok();
+    assert_eq!(back("2027-01-05T10:00", "2027-01-06T08:00"), Some(on("2027-01-05T18:00")));
+    assert_eq!(back("2027-01-05T19:00", "2027-01-06T08:00"), None);
+    assert_eq!(back("2027-01-04T10:00", "2027-01-05T08:00"), Some(on("2027-01-05T08:00")));
+    assert_eq!(back("2027-01-06T10:00", "2027-01-07T08:00"), Some(on("2027-01-07T08:00")));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn pictures_are_kept_with_the_entry() {
+    let root = temp();
+    let (agents, _) = host(&root);
+    let file = root.join("draft.png");
+    std::fs::write(&file, b"png").unwrap();
+    std::fs::write(root.join("notes.txt"), b"x").unwrap();
+    let with_files = |files: Value| with(todo("Look"), json!({ "pictures": files }));
+    assert!(by(&agents, Some("a"), "needs.add", with_files(json!([{ "file": root.join("notes.txt") }]))).await.is_err());
+    let id = added(&agents, "a", with_files(json!([{ "file": file, "caption": "Option A" }]))).await;
+    std::fs::remove_file(&file).unwrap();
+    let picture = entry(&agents, &id).need.pictures.remove(0);
+    let got = by(&agents, None, "needs.picture", json!({ "id": id, "name": picture.name })).await.unwrap();
+    assert_eq!((got["mime"].as_str(), got["data"].as_str()), (Some("image/png"), Some("cG5n")));
+    assert!(by(&agents, None, "needs.picture", json!({ "id": id, "name": "../../needs.json" })).await.is_err());
+    let dir = agents.needs.lock().pictures();
+    // One that was refused leaves nothing, and what is no longer shown goes.
+    std::fs::write(&file, b"png").unwrap();
+    assert!(by(&agents, Some("a"), "needs.add", with_files(json!([{ "file": file }]))).await.is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    by(&agents, Some("a"), "needs.update", json!({ "id": id, "pictures": [] })).await.unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn cards_of_other_hosts_and_of_entries_opened_again() {
+    let root = temp();
+    let (agents, _) = host(&root);
+    let role = json!({ "role": { "hostId": "h", "hostName": "H", "agentId": "c", "projectId": "p", "projectName": "Project p", "since": 0 } });
+    std::fs::write(root.join("data/fleet.json"), role.to_string()).unwrap();
+    *agents.fleet.lock() = crate::fleet::load(&root.join("data/fleet.json"));
+    let far = |card: &str| json!({ "kind": "todo", "title": "Read the plan", "reason": "It is yours.", "projectId": "far", "host": "old", "cardId": card });
+    assert!(by(&agents, Some("c"), "needs.add", far("nope")).await.is_err());
+    added(&agents, "c", far("far-card")).await;
+
+    let card = crate::board::new_card("Refined".into(), None, CardColumn::Todo);
+    let card_id = card.id.clone();
+    agents.edit_board("p", |b| Ok((b.cards.push(card), true))).unwrap();
+    let id = added(&agents, "a", json!({ "kind": "todo", "title": "Read it", "reason": "It is yours.", "cardId": card_id })).await;
+    by(&agents, None, "needs.close", json!({ "id": id })).await.unwrap();
+    by(&agents, None, "needs.reopen", json!({ "id": id })).await.unwrap();
+    // Still leads to its card, which no longer closes it.
+    agents.edit_board("p", |b| crate::board::move_card(b, &card_id, CardColumn::Done, 0).map(|_| ((), true))).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let need = entry(&agents, &id).need;
+    assert!(need.closed.is_none() && need.card_id.as_deref() == Some(card_id.as_str()));
+    let _ = std::fs::remove_dir_all(root);
 }

@@ -49,7 +49,7 @@ const MAX_FEED_BYTES: &str = "5000000";
 const LEGACY_FILE: &str = "board.json";
 pub(crate) const MAX_REFINEMENT: usize = 32 * 1024;
 const MAX_ATTACHMENTS: usize = 10;
-const MAX_ATTACHMENT_BYTES: usize = 5 << 20;
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 5 << 20;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -328,7 +328,7 @@ pub(crate) fn new_card(title: String, body: Option<String>, column: CardColumn) 
 }
 
 /// MIME type of an attachable file (images and HTML), by extension.
-fn attachment_mime(path: &Path) -> Option<&'static str> {
+pub(crate) fn attachment_mime(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
         "png" => "image/png",

@@ -3,7 +3,7 @@
   import { formSummary } from '../lib/form';
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
-  import { arrange, closedItself, dueLabel, laterLine, outcome, putOff, tomorrow, type NeedsItem } from '../lib/needs';
+  import { arrange, backLabel, closedItself, dueLabel, laterLine, outcome, putOff, type NeedsItem } from '../lib/needs';
   import type { AgentSummary, Need } from '../lib/protocol';
   import { href } from '../lib/router.svelte';
   import { track } from '../lib/track';
@@ -50,8 +50,8 @@
   }
   const projectOf = (i: NeedsItem) => i.need?.projectName ?? fleet.project(i.host, i.agent?.projectId)?.name;
   function when(i: NeedsItem): string {
-    if (putOff(i, now.value)) return i.until! <= tomorrow(now.value) ? 'back tomorrow' : `back ${new Date(i.until!).toLocaleDateString()}`;
-    return i.need?.due && groups.dated.includes(i) ? dueLabel(i.need.due, now.value) : ago(i.ts, now.value);
+    if (putOff(i, now.value)) return `back ${backLabel(i.until!, now.value)}`;
+    return i.need?.due ? `due ${dueLabel(i.need, now.value)}` : ago(i.ts, now.value);
   }
 
   // ─── Hosts whose part is missing ───────────────────────────────────────────────────────────

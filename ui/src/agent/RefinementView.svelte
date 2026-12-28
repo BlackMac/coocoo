@@ -3,13 +3,12 @@
   import { renderMarkdown } from '../lib/markdown';
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
-  import type { Attachment, Card } from '../lib/protocol';
-  import { ChevronLeft, ChevronRight, Maximize, NotebookPen, ZoomIn, ZoomOut } from '../lib/icons';
-  import Dialog from '../components/Dialog.svelte';
-  import DraftFrame from '../components/DraftFrame.svelte';
-  import { files as loaded, loadCardFile } from '../lib/files.svelte';
+  import type { Card } from '../lib/protocol';
+  import { NotebookPen } from '../lib/icons';
+  import Pictures from '../components/Pictures.svelte';
+  import { loadCardFile } from '../lib/files.svelte';
 
-  // A card's refinement: the agent's Markdown plan and its mocks (images, HTML; the latter in a DraftFrame).
+  // A card's refinement: the agent's Markdown plan and its mocks (images, HTML).
   // `clamp`: show the text cut to a few lines with "Show all" (cards on the board are narrow).
   let { host, projectId, card, clamp = false }: { host: string; projectId: string; card: Card; clamp?: boolean } = $props();
   let expanded = $state(false);
@@ -22,31 +21,7 @@
 
   const r = $derived(card.refinement!);
   const html = $derived(renderMarkdown(r.text, `refinement:${card.id}:${r.at}`));
-  const keys = $derived((r.attachments ?? []).map((a) => ({ a, k: loadCardFile(host, projectId, card.id, 'attachment', a, r.at) })));
-  const isHtml = (a: Attachment) => a.mime === 'text/html';
-
-  // The mock open in the viewer, which takes the whole window. Images fit it, or show at their
-  // own size (scrolling) after a click on them or Zoom; Full screen hands the mock the screen.
-  let view = $state<number | null>(null);
-  const shown = $derived(view === null ? undefined : keys[view]);
-  let actual = $state(false);
-  let stage = $state<HTMLDivElement>();
-  const canFullscreen = typeof document !== 'undefined' && document.fullscreenEnabled;
-  function open(i: number) {
-    view = i;
-    actual = false;
-  }
-  const step = (d: number) => view !== null && open((view + d + keys.length) % keys.length);
-  /** Focus moves into the stage, so Escape still closes the viewer once full screen is left. */
-  async function fullscreen() {
-    await stage?.requestFullscreen();
-    stage?.focus({ preventScroll: true });
-  }
-  function onkeydown(e: KeyboardEvent) {
-    if (view === null || keys.length < 2 || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
-    e.preventDefault();
-    step(e.key === 'ArrowLeft' ? -1 : 1);
-  }
+  const pictures = $derived((r.attachments ?? []).map((a) => ({ key: loadCardFile(host, projectId, card.id, 'attachment', a, r.at), name: a.name, html: a.mime === 'text/html' })));
 </script>
 
 <div class="refinement">
@@ -58,61 +33,8 @@
   {#if clamp && (overflows || expanded)}
     <button class="more" onclick={() => (expanded = !expanded)}>{expanded ? 'Show less' : 'Show all'}</button>
   {/if}
-  {#if keys.length}
-    <div class="atts">
-      {#each keys as { a, k }, i (a.name)}
-        <button class="att" onclick={() => open(i)} title="Open {a.name}">
-          <span class="thumb">
-            {#if !(k in loaded)}
-              <span class="spinner"></span>
-            {:else if !loaded[k]}
-              <span class="faint">Not available</span>
-            {:else if isHtml(a)}
-              <DraftFrame html={loaded[k]} title={a.name} scale={0.2} />
-            {:else}
-              <img src={loaded[k]} alt={a.name} />
-            {/if}
-          </span>
-          <span class="aname ellipsis">{a.name}</span>
-        </button>
-      {/each}
-    </div>
-  {/if}
+  <Pictures {pictures} />
 </div>
-
-<svelte:window {onkeydown} />
-
-{#if shown}
-  {@const { a, k } = shown}
-  <Dialog title={keys.length > 1 ? `${a.name} (${view! + 1} of ${keys.length})` : a.name} fill onclose={() => (view = null)}>
-    {#snippet actions()}
-      {#if keys.length > 1}
-        <button class="btn ghost icon sm" onclick={() => step(-1)} aria-label="Previous mock" title="Previous (←)"><ChevronLeft size={15} /></button>
-        <button class="btn ghost icon sm" onclick={() => step(1)} aria-label="Next mock" title="Next (→)"><ChevronRight size={15} /></button>
-      {/if}
-      {#if !isHtml(a) && loaded[k]}
-        <button class="btn ghost icon sm" onclick={() => (actual = !actual)} aria-label={actual ? 'Fit to window' : 'Actual size'} title={actual ? 'Fit to window' : 'Actual size'}>
-          {#if actual}<ZoomOut size={15} />{:else}<ZoomIn size={15} />{/if}
-        </button>
-      {/if}
-      {#if canFullscreen && loaded[k]}
-        <button class="btn ghost icon sm" onclick={fullscreen} aria-label="Full screen" title="Full screen (Esc to leave)"><Maximize size={15} /></button>
-      {/if}
-    {/snippet}
-    <div class="stage" class:actual tabindex="-1" bind:this={stage}>
-      {#if !(k in loaded)}
-        <span class="spinner"></span>
-      {:else if !loaded[k]}
-        <span class="faint">Not available</span>
-      {:else if isHtml(a)}
-        <DraftFrame html={loaded[k]} title={a.name} />
-      {:else}
-        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-        <img src={loaded[k]} alt={a.name} onclick={() => (actual = !actual)} />
-      {/if}
-    </div>
-  </Dialog>
-{/if}
 
 <style>
   .refinement {
@@ -162,79 +84,5 @@
   }
   .more:hover {
     text-decoration: underline;
-  }
-  .atts {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .att {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    width: 168px;
-    padding: 4px;
-    border: 1px solid var(--border);
-    border-radius: var(--r);
-    background: var(--bg);
-    color: var(--text-2);
-    font-size: var(--fs-xs);
-    text-align: left;
-    cursor: zoom-in;
-  }
-  .att:hover {
-    border-color: var(--border-strong);
-    color: var(--text);
-  }
-  .thumb {
-    position: relative;
-    display: grid;
-    place-items: center;
-    height: 100px;
-    overflow: hidden;
-    border-radius: var(--r-sm);
-    background: var(--bg-2);
-  }
-  .thumb img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    object-position: top;
-  }
-  .aname {
-    padding: 0 2px;
-  }
-  /* Fills the viewer's body; also the element taken to full screen. */
-  .stage {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-    border-radius: var(--r);
-    background: var(--bg-2);
-    outline: none;
-  }
-  .stage:fullscreen {
-    border-radius: 0;
-  }
-  .stage img {
-    max-width: 100%;
-    max-height: 100%;
-    object-fit: contain;
-    cursor: zoom-in;
-  }
-  /* Actual size: the image as large as it is, scrolling when it does not fit. */
-  .stage.actual {
-    display: block;
-    overflow: auto;
-  }
-  .stage.actual img {
-    display: block;
-    max-width: none;
-    max-height: none;
-    margin: auto;
-    cursor: zoom-out;
   }
 </style>
