@@ -74,12 +74,12 @@ function still(int $n, string $alt): void
     <div class="copy">
       <h1>Say what you want done. Then get on with your&nbsp;day.</h1>
       <p class="strip" data-strip><span class="typed">My bakery needs an online shop.</span><i data-spark aria-hidden="true"></i></p>
-      <p class="say">A whole team of AI agents builds your shop, your app or your own tool, on your own computers. They share out the work, keep at it overnight, and come to you only when something is yours to decide.</p>
+      <p class="say">A team of AI agents builds your shop, app or tool, on your own computers. They share out the work, keep at it overnight, and come to you for the decisions.</p>
       <div class="cta" data-low>
         <?php download_button($download, $release) ?>
         <a class="btn" href="#line">See what happens</a>
       </div>
-      <p class="meta">Free and open source, for macOS, Windows and Linux. You bring your own AI subscription.<span data-mobile-note<?= in_array($platform, ['ios', 'android'], true) ? '' : ' hidden' ?>> It runs on a computer; your phone is for watching and answering.</span></p>
+      <p class="meta">Free and open source. You need an AI subscription and, once, someone technical to set it up.</p>
     </div>
   </div>
 </header>
@@ -192,13 +192,13 @@ function still(int $n, string $alt): void
     <?php still(8, 'A path full of knots, coloured red. A green ring travels along it and leaves the path straight and green behind it. At its end the pile of finished blocks grows.') ?>
     <div class="copy">
       <h2>And it improves how it&nbsp;works.</h2>
-      <p class="say">The Improver watches the others. It counts what keeps going wrong, gets one small thing changed, and counts again.</p>
+      <p class="say">Switch on the Improver, and it watches the others. It counts what keeps going wrong, gets one small thing changed, and counts again.</p>
       <article class="post" aria-label="Example of a post by the Improver">
         <p class="p-m"><span class="p-ex">Invented example</span><b>Result</b></p>
         <h3>Two agents no longer block each other</h3>
         <div class="p-n"><p><small>before</small>1 in 6</p><p><small>now</small>1 in 50<span>jobs had to be started again</span></p></div>
       </article>
-      <p class="tech" data-low>In a factory you tune the line. Here the Improver does: a starting value first, a small reversible change, then the value after it. It is off until you switch it on, only suggests until you allow more, and uses your quota.</p>
+      <p class="tech" data-low>In a factory you tune the line. Here the Improver does: a starting value first, a small reversible change, then the value after it. It only suggests until you allow more, and it uses your quota.</p>
     </div>
   </div>
 </section>
@@ -229,7 +229,7 @@ function still(int $n, string $alt): void
           ['Who does the work', 'A fixed role per station.', 'An existing agent that fits, or a new one. Idle agents are archived and merged worktrees removed.'],
           ['Which model', 'Set per station.', 'Your rules in <code>.coocoo/coordinator.md</code>. For a new kind of task the coordinator asks once and writes the answer down.'],
           ['What agents know', 'What the station before hands over.', 'They search the Forum of their machine: findings with evidence, open questions, and claims on what only one can use.'],
-          ['Who checks the work', 'A test and a review station, the same for every job.', 'What your rules ask for: tests, a second agent as reviewer, or a pull request you merge yourself. A project’s board can open one for every finished card.'],
+          ['Who checks the work', 'A test and a review station, the same for every job.', 'What your rules ask for: tests, a second agent as reviewer, or a pull request you merge yourself. A project’s board can open one for every finished card. Without such a rule the coordinator decides.'],
           ['More than one project', 'One line each.', 'A Fleet Coordinator leads the project coordinators across all linked machines.'],
           ['Your part', 'Write the spec, review the output, keep the line running.', 'Say what should happen. Answer what is really yours to decide.'],
           ['How it gets better', 'You tune the line.', 'The Improver measures, gets a small change made and measures again. You decide how far it may go.'],
@@ -261,7 +261,7 @@ function still(int $n, string $alt): void
     <h2>Good to know first</h2>
     <dl class="facts">
       <div><dt>It needs an AI subscription or key</dt><dd>Coocoo brings no model of its own. It runs <a href="https://github.com/can1357/oh-my-pi">omp</a>, an open source coding agent, with the accounts you already have.</dd></div>
-      <div><dt>Coordinators can be wrong</dt><dd>They are language models that follow instructions. That is why the hard limits are in the program: before uncommitted files or unmerged commits are deleted, Coocoo itself asks you.</dd></div>
+      <div><dt>Coordinators can be wrong</dt><dd>They are language models that follow instructions. That is why the hard limits are in the program: before uncommitted files or unmerged commits are deleted, Coocoo itself asks you. And the steps can differ from job to job: what must always happen belongs in your rules.</dd></div>
       <div><dt>Looking after things costs, too</dt><dd>A coordinator’s daily round and the Improver use your quota. Four rounds of the Improver we measured came to $0.65 to $1.55 each at API prices, that is $39 to $93 a month at two rounds a day. Rounds are skipped when nothing happened. And several agents use up a subscription faster than one.</dd></div>
       <div><dt>It runs on your machines</dt><dd>Projects, chats and keys stay on your computers. What an agent reads goes to the model provider you chose. Agents run as your user, so give them a machine you trust them with.</dd></div>
       <div><dt>In the background it is small</dt><dd>With nothing to do, Coocoo takes <?= e(site('stats')['daemon_rss_mb']) ?> MB of memory and no measurable processor time (version <?= e(site('stats')['version']) ?>, fresh install on Linux, <?= e(site('stats')['measured']) ?>). Agents need more while they work, and go to sleep when idle.</dd></div>
@@ -275,7 +275,7 @@ function still(int $n, string $alt): void
     <?php still(9, 'Morning again. The paper birds circle around the ring, and the glowing point rests in its opening: the Coocoo logo.') ?>
     <div class="copy">
       <h2>What would you hand over&nbsp;first?</h2>
-      <p class="say">Free and open source. You need an AI subscription, and somebody who is at ease with a terminal, once, to set it up.</p>
+      <p class="say">You need a computer that may stay on, an AI subscription, and someone technical to set it up once.</p>
       <div class="cta">
         <?php download_button($download, $release) ?>
         <a class="btn" href="<?= e(repo_url()) ?>">Source on GitHub</a>

@@ -11,7 +11,6 @@
       a.href = '#start';
       $('[data-download-label]', a).textContent = 'Get it on your computer';
     });
-    $$('[data-mobile-note]').forEach((p) => { p.hidden = false; });
   }
 
   /* The bar takes the colour of the sheet it is over. */

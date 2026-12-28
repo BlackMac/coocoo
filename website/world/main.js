@@ -114,12 +114,12 @@ function start() {
 
   const shownAt = (i) => {
     // Only while the scene holds still: words on their way in or out would cross the picture and the bar.
-    const l = p - i, edge = (seen * 0.5) / scenes[i].height;
+    const l = goal - i, edge = (seen * 0.5) / scenes[i].height;
     const comes = i ? smooth(edge - 0.09, edge - 0.005, l) : 1, goes = i === scenes.length - 1 ? 0 : smooth(1.005 - edge, 1.085 - edge, l);
     return comes * (1 - goes);
   };
   /** How much of the current scene's words can be seen: the birds leave them their room. */
-  const words = () => shownAt(clamp(Math.floor(p), 0, scenes.length - 1));
+  const words = () => shownAt(clamp(Math.floor(goal), 0, scenes.length - 1));
 
   function page() {
     for (const [i, s] of scenes.entries()) {
@@ -278,7 +278,7 @@ function start() {
       /** Draws the story at `at`, after `seconds` of flight. */
       draw(at, seconds = 4, answer) {
         if (answer) world.answer = { value: answer, time: time + seconds - 6 };
-        p = at;
+        p = goal = at;
         for (let t = 0; t < seconds; t += 1 / 30) step(1 / 30);
         draw(1 / 30);
         root.classList.add('ready');

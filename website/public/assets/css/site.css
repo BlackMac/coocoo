@@ -282,10 +282,10 @@ html:not(.js) .panel::before{content:attr(data-title);display:block;margin-botto
   .cta{margin-top:18px}
   .hero .say{font-size:clamp(16.5px,4.4vw,25px)}
   .hero .cta,.hero .meta{position:absolute;left:var(--side);right:var(--side)}
-  .hero .cta{bottom:max(18px,env(safe-area-inset-bottom));display:grid}
-  .hero .meta{display:none}
+  .hero .meta{bottom:max(14px,env(safe-area-inset-bottom));margin:0;font-size:clamp(12.5px,3.45vw,17px);line-height:1.35;text-align:center;text-wrap:balance}
+  .hero .cta{bottom:calc(max(14px,env(safe-area-inset-bottom)) + 48px);display:grid}
   .hero .cta .btn:not(.primary){display:none}
-  .hero .btn.primary{min-height:58px}
+  .hero .btn.primary{min-height:56px}
   .hours{margin-top:14px;font-size:clamp(17px,4.6vw,25px)}
   .hours li{padding:8px 0}
   /* The small print of a scene follows below the picture. */
@@ -304,6 +304,10 @@ html:not(.js) .panel::before{content:attr(data-title);display:block;margin-botto
   .pause span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
   .pause{padding:0;justify-content:center;top:12px;bottom:auto;right:calc(var(--side) + 118px);background:none!important}
   .last .os{display:none}
+}
+@media (max-aspect-ratio:1/1) and (max-height:760px){
+  h1{font-size:min(11.2vw,44px)}
+  .strip{margin-top:12px}.say{margin-top:11px}
 }
 @media (max-width:640px){
   .facts{grid-template-columns:1fr;gap:32px}
