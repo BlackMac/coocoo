@@ -426,7 +426,8 @@ impl Agents {
             };
             me.emitter.emit(events::AGENT_UPDATED, &summary);
             me.record_ledger(&summary, None);
-            let _ = tokio::task::spawn_blocking(move || write_meta(&agent)).await;
+            // Not after a shutdown, which wrote everything: the file is the next daemon's then.
+            let _ = tokio::task::spawn_blocking(move || write_unsaved_meta(&agent)).await;
         });
     }
 

@@ -115,8 +115,8 @@ async fn the_agent_stands_still_and_another_model_goes_on() {
 
     // With a fresh context it is back on the first model.
     std::fs::remove_file(s.home.0.join("limit")).unwrap();
-    let mut meta: Value = serde_json::from_str(&s.file(&format!("data/agents/{w}/meta.json"))).unwrap();
     s.daemon.shutdown().await;
+    let mut meta: Value = serde_json::from_str(&s.file(&format!("data/agents/{w}/meta.json"))).unwrap();
     // The scripted omp has no session files.
     let session = s.home.0.join("session.jsonl");
     std::fs::write(&session, "").unwrap();

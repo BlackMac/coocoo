@@ -202,13 +202,13 @@ async fn a_restart_changes_nothing_about_whom_an_answer_is_for() {
     f.stop().await;
 }
 
-/// `to`, which has work of others under way on its own host (1) and as `far` says (2, on the host of
-/// `far_home`), answers `owner`: in its
-/// turn, and with `coocoo_send` on the way when `sends`. After that `owner` hears nothing more.
-async fn an_answered_message_is_over(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str, far: Value, far_home: &Home, sends: bool) {
+/// `to`, which has work of others under way on its own host (1) and on the one of `far` (2,
+/// handed out with that step), answers `owner`: in its turn, and with `coocoo_send` on the way when
+/// `sends`. After that `owner` hears nothing more.
+async fn an_answered_message_is_over(ui: &mut Client, home: &Home, owner: &str, host: Option<&str>, to: &str, far: (&Home, Value), sends: bool) {
     ui.ok(host, "agents.prompt", json!({ "id": to, "message": delegated(home, 1) })).await;
     ui.idle(host, to).await;
-    ui.ok(host, "agents.prompt", json!({ "id": to, "message": format!("Task\nRUN {far}") })).await;
+    ui.ok(host, "agents.prompt", json!({ "id": to, "message": format!("Task\nRUN {}", far.1) })).await;
     ui.idle(host, to).await;
     let hello = ui.ok(None, "system.hello", json!({})).await;
     let reply = send(hello["host"]["id"].as_str().filter(|_| host.is_some()), owner, "followUp", "NEWS-5".into());
@@ -223,7 +223,7 @@ async fn an_answered_message_is_over(ui: &mut Client, home: &Home, owner: &str, 
     assert_eq!(before, if sends { 3 } else { 2 });
     ui.ok(host, "agents.prompt", json!({ "id": to, "message": "NEWS-6" })).await;
     answered(ui, host, to, 6).await;
-    for (n, at) in [(1, home), (2, far_home)] {
+    for (n, at) in [(1, home), (2, far.0)] {
         go(at, n);
         answered(ui, host, to, n).await;
     }
@@ -238,7 +238,7 @@ async fn an_answered_message_is_over_while_others_have_work_there() {
         let mut s = Shop::new("over").await;
         let (c, d, w) = (s.c.clone(), s.d.clone(), s.w.clone());
         let far = send(None, &w, "followUp", held(2));
-        an_answered_message_is_over(&mut s.ui, &s.home, &c, None, &d, far, &s.home, sends).await;
+        an_answered_message_is_over(&mut s.ui, &s.home, &c, None, &d, (&s.home, far), sends).await;
         s.daemon.shutdown().await;
         let mut f = Fleet::new("over").await;
         // Its other work is on the owner's host.
@@ -246,7 +246,7 @@ async fn an_answered_message_is_over_while_others_have_work_there() {
         let (_, e) = f.ui.project(None, &f.home_a, "third").await;
         let far = send(Some(&f.a.host_id.clone()), &e, "followUp", held(2));
         let (b, x, c) = (f.b_id.clone(), f.x.clone(), f.c.clone());
-        an_answered_message_is_over(&mut f.ui, &f.home_b, &x, Some(&b), &c, far, &f.home_a, sends).await;
+        an_answered_message_is_over(&mut f.ui, &f.home_b, &x, Some(&b), &c, (&f.home_a, far), sends).await;
         f.stop().await;
     }
 }
