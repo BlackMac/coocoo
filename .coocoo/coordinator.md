@@ -16,6 +16,6 @@
 ## Needs you
 
 - Every entry takes Stefan by the hand (2026-12-28): what it is about and why him, what to do or look at with a direct link, what each answer means, what happens next. One question per entry, answers that stand on their own, no "see the card" or "Board → Doing".
-- If it needs pictures or more than 240 characters: a German page under `~/.local/share/coocoo-anleitungen/<name>/`, served to the home network by the container `coocoo-anleitungen` on port 8095 of this host's address there; `link` leads to `/<name>/`. No secrets on it.
+- Pictures and the effect of each answer go into the entry itself (`pictures`, `effects`, `steps`, since 0.29.0). Only what does not fit there gets a German page under `~/.local/share/coocoo-anleitungen/<name>/`, served to the home network by the container `coocoo-anleitungen` on port 8095; `link` leads to `/<name>/`. No secrets on it.
 
 ## Tidying
