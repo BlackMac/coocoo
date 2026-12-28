@@ -808,6 +808,9 @@ fn request_timeout(method: &str) -> Duration {
         "schedules.run",
         // May ask omp, which asks the providers.
         "quota.usage",
+        // Both may ask omp for its models.
+        "refusals.settings",
+        "agents.setModel",
         // Switching it on creates its agent.
         "coordinators.set",
         "coordinators.run",

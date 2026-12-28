@@ -3,11 +3,11 @@
   import { Brain, CircleAlert, RotateCw } from '../lib/icons';
 
   // One failure in the transcript: the readable message, the raw response under "Details", and
-  // for rate limits and quotas the ways out (`actions`: only on the agent's latest failed turn).
+  // for rate limits, quotas and refusals the ways out (`actions`: only on the agent's latest failed turn).
   let { error, actions }: { error: ProviderError; actions?: { model: () => void; retry: () => void } } = $props();
 </script>
 
-<div class="error" role="alert">
+<div class="error" class:refusal={error.refusal} role="alert">
   <div class="head">
     <CircleAlert size={15} />
     <div class="text">
@@ -15,7 +15,7 @@
       {#if error.message && error.message !== error.title}<span class="msg">{error.message}</span>{/if}
     </div>
   </div>
-  {#if actions && error.limit}
+  {#if actions && (error.limit || error.refusal)}
     <div class="acts">
       <button class="btn sm" onclick={actions.model}><Brain size={13} />Choose another model</button>
       <button class="btn sm" onclick={actions.retry}><RotateCw size={13} />Retry</button>
@@ -45,6 +45,11 @@
     background: var(--red-soft);
     color: var(--red);
     font-size: var(--fs-sm);
+  }
+  .refusal {
+    border-color: color-mix(in srgb, var(--amber) 35%, var(--border));
+    background: var(--amber-soft);
+    color: var(--text);
   }
   .head {
     display: flex;

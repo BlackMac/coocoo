@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use coocoo_proto::util::{now_ms, truncate};
 use coocoo_proto::{ItemKind, SlashCommand, SlashSubcommand, Subagent, TimelineImage, TimelineItem, ToolCall, ToolStatus, ToolWait, WaitKind};
 use omp_rpc::{
-    AgentMessage, AssistantContent, AssistantMessageEvent, AvailableSlashCommand, ExtensionUiRequest, ImageContent, MessageContent, NotifyType,
+    AgentMessage, AssistantContent, AssistantMessage, AssistantMessageEvent, AvailableSlashCommand, ExtensionUiRequest, ImageContent, MessageContent, NotifyType,
     PromptStatus, RpcAgentEvent, RpcNotification, StopReason, SubagentLifecyclePayload, SubagentLifecycleStatus,
     SubagentProgressPayload, UserContent,
 };
@@ -27,6 +27,8 @@ pub(crate) const PROGRESS_WINDOW: Duration = Duration::from_secs(1);
 pub(crate) const MAX_ARGS: usize = 4 * 1024;
 pub(crate) const MAX_OUTPUT: usize = 8 * 1024;
 const MAX_ACTIVITY: usize = 160;
+/// Of a provider's words on a refusal.
+const MAX_EXPLANATION: usize = 600;
 const SERVICES_ENDED: &str = "launch-completion";
 /// omp's messages that make an agent go on after its answer: what it left running is done.
 const WAKES: [&str; 4] = ["async-result", "async-notify", SERVICES_ENDED, "irc:incoming"];
@@ -137,8 +139,31 @@ pub(crate) enum Effect {
     Responded,
     /// An automatic compaction ended (`ok` = it neither failed nor was aborted).
     Compaction { ok: bool },
+    /// The model refused to answer; the `Answer` that follows has the error.
+    Refused(Refused),
     /// omp switched to its fallback model; the `Refresh` that follows picks the model up.
     ModelFallback,
+}
+
+/// A refusal of the model's safety filter, as omp reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Refused {
+    pub category: Option<String>,
+    pub explanation: Option<String>,
+    /// It came before any text or tool call.
+    pub clean: bool,
+}
+
+/// The refusal in a failed `message`: omp's `stopDetails`, or the words it has for providers
+/// without them.
+fn refused(message: &AssistantMessage) -> Option<Refused> {
+    if message.stop_reason != Some(StopReason::Error) {
+        return None;
+    }
+    let text = |key: &str| message.extra.get("stopDetails")?.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| truncate(s, MAX_EXPLANATION));
+    let words = message.error_message.as_deref().unwrap_or_default();
+    let known = matches!(text("type").as_deref(), Some("refusal" | "sensitive")) || words.contains("Content flagged by safety filters") || words.ends_with("finish_reason: content_filter");
+    known.then(|| Refused { category: text("category"), explanation: text("explanation"), clean: true })
 }
 
 /// Tests compare effects structurally; `TimelineItem` itself has no `PartialEq`.
@@ -187,6 +212,8 @@ pub(crate) struct Mapper {
     retry: Option<TimelineItem>,
     /// An error item was already shown for the current run.
     error_shown: bool,
+    /// The run's latest message was refused: [`crate::refusal`] says so once the turn is over.
+    refused: bool,
     /// What `wait` calls wait for.
     waits: WaitTracker,
 }
@@ -291,7 +318,7 @@ impl Mapper {
                 self.flush(sink);
                 let error = result.error.map(|e| e.message);
                 match result.status {
-                    PromptStatus::Error if !self.error_shown => {
+                    PromptStatus::Error if !self.error_shown && !self.refused => {
                         let text = error.clone().unwrap_or_else(|| "The turn failed".to_owned());
                         if pauses(&text) {
                             notice(sink, ItemKind::Notice, crate::provider_error::read(&text, now_ms()).message);
@@ -486,7 +513,7 @@ impl Mapper {
     fn agent_event(&mut self, event: RpcAgentEvent, sink: &mut dyn Sink) {
         match event {
             RpcAgentEvent::AgentStart(_) => {
-                self.error_shown = false;
+                (self.error_shown, self.refused) = (false, false);
                 // Finished blocks of earlier runs whose message_end never arrived.
                 self.blocks.retain(|_, b| !b.done);
                 self.waits.run_started();
@@ -648,6 +675,9 @@ impl Mapper {
                 item.partial = false;
                 if end.success {
                     item.text = Some(format!("Recovered after {} attempt(s)", end.attempt));
+                } else if self.refused {
+                    item.kind = ItemKind::Notice;
+                    item.text = Some("Refused again".to_owned());
                 } else {
                     let error = end.final_error.as_deref().unwrap_or("request failed");
                     let limit = pauses(error);
@@ -659,7 +689,8 @@ impl Mapper {
                 sink.effect(Effect::RetryEnd { ok: end.success, error: end.final_error });
             }
             RpcAgentEvent::RetryFallbackApplied(e) => {
-                notice(sink, ItemKind::Notice, format!("Switched model {} → {}", e.from, e.to));
+                let why = if self.refused { " after a refusal, as omp's own settings say. The whole chat goes to that model" } else { "" };
+                notice(sink, ItemKind::Notice, format!("Switched model {} → {}{why}", e.from, e.to));
                 sink.effect(Effect::ModelFallback);
                 sink.effect(Effect::Refresh);
             }
@@ -782,6 +813,7 @@ impl Mapper {
             AgentMessage::Assistant(assistant) => {
                 let mut visible = String::new();
                 let mut works_on = assistant.stop_reason == Some(StopReason::ToolUse);
+                let refused = refused(&assistant);
                 for (index, content) in assistant.content.unwrap_or_default().into_iter().enumerate() {
                     let block = self.blocks.remove(&(message_id.clone(), index as i64));
                     match content {
@@ -810,6 +842,10 @@ impl Mapper {
                     let block = self.blocks.remove(&key);
                     self.finish_block(sink, block, ItemKind::Assistant, None);
                 }
+                self.refused = refused.is_some();
+                if let Some(refused) = refused {
+                    sink.effect(Effect::Refused(Refused { clean: visible.is_empty() && !works_on, ..refused }));
+                }
                 if !visible.is_empty() {
                     sink.effect(Effect::Output(visible));
                 }
@@ -823,7 +859,7 @@ impl Mapper {
                 if assistant.stop_reason == Some(StopReason::Error) {
                     let text = assistant.error_message.unwrap_or_else(|| "The model request failed".to_owned());
                     // omp says right after it whether it retries or gives up.
-                    if !pauses(&text) {
+                    if !pauses(&text) && !self.refused {
                         notice(sink, ItemKind::Error, text);
                         self.error_shown = true;
                     }

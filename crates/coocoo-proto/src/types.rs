@@ -689,6 +689,82 @@ pub struct AgentSummary {
     /// `starting`), as its turn is not over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<AgentPause>,
+    /// The model's safety filter refused the agent's latest turn, and it stands still until the user
+    /// decides. The status is `error`, or `running` while another model takes over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<AgentRefusal>,
+    /// It works with another model since a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<StandIn>,
+}
+
+/// A model's refusal to answer ([`AgentSummary::refused`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRefusal {
+    /// The model that refused (`provider/modelId`).
+    pub model: String,
+    /// What the provider calls the policy area: `cyber`, `bio`…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The provider's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+    /// Unix ms.
+    pub at: i64,
+    /// It is the model that took over from another one that had refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// The model offered to go on with; it follows a moment after the refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<NextModel>,
+    /// Why the agent did not go on by itself although that is switched on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obstacle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextModel {
+    /// `provider/modelId`
+    pub model: String,
+    pub name: String,
+    /// It cannot see images.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blind: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandIn {
+    /// The model that refused; the agent is back on it with its next fresh context.
+    pub instead_of: String,
+    /// Unix ms.
+    pub since: i64,
+    /// Coocoo switched by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+}
+
+/// What happens after a refusal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusalChoice {
+    /// The agent goes on by itself with `model`.
+    #[serde(default)]
+    pub auto: bool,
+    /// The model offered (`provider/modelId`); `None`: the one its provider names for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// `refusals.settings`
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RefusalSettings {
+    pub host: RefusalChoice,
+    /// Projects with a choice of their own.
+    pub projects: std::collections::BTreeMap<String, RefusalChoice>,
 }
 
 /// Why and how long an agent is held back ([`AgentSummary::paused`]).
@@ -1690,6 +1766,9 @@ pub struct ModelInfo {
     pub context_window: Option<u64>,
     #[serde(default)]
     pub reasoning: bool,
+    /// `text`, `image`…; empty: not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
 }
 
 /// `agents.usage`: one provider's subscription quota on a host, normalized from

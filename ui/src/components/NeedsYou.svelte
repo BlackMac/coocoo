@@ -41,7 +41,7 @@
 
   function text(i: NeedsItem): string {
     if (i.need) return i.need.title;
-    if (i.kind === 'stopped') return `${i.agent ? fleet.nameOf(i.agent) : 'An agent'} stopped`;
+    if (i.kind === 'stopped') return `${i.agent ? fleet.nameOf(i.agent) : 'An agent'} ${i.agent?.refused ? 'was refused by its model' : 'stopped'}`;
     const p = i.request?.payload;
     if (!p) return 'Question';
     if (p.method === 'secret') return `${p.name} is needed`;

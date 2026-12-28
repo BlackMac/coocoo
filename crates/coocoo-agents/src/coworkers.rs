@@ -107,13 +107,13 @@ impl Agents {
     }
 
     /// Send `agent`'s queued notices and Forum mentions as one `aside` while it is in a turn (it reads them at its
-    /// next step); an idle agent keeps them until its next turn starts. Only a turn that ends in
+    /// next step); an idle agent keeps them until its next turn starts, one whose model refused until it goes on. Only a turn that ends in
     /// the moment the notice is on its way could still make omp begin another one.
     pub(crate) fn deliver_notices(&self, agent: &Arc<Agent>) {
         let Some(me) = self.me.upgrade() else { return };
         let (client, message, mentions) = {
             let mut st = agent.state.lock();
-            if !st.streaming || (st.notices.is_empty() && st.mentions.is_empty()) {
+            if !st.streaming || st.summary.refused.is_some() || (st.notices.is_empty() && st.mentions.is_empty()) {
                 return;
             }
             let Some(proc) = &st.proc else { return };

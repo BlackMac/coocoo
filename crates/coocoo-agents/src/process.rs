@@ -855,7 +855,7 @@ impl Agents {
         });
     }
 
-    async fn refresh(&self, agent: &Arc<Agent>, full: bool) {
+    pub(crate) async fn refresh(&self, agent: &Arc<Agent>, full: bool) {
         if let Some(client) = agent.client() {
             let snapshot = tokio::task::spawn_blocking(move || {
                 (client.call(&GetStateCommand {}).ok(), client.call(&GetSessionStatsCommand {}).ok())
@@ -868,6 +868,10 @@ impl Agents {
                         return;
                     }
                     let change = state.and_then(|s| apply_session_state(&mut st, s));
+                    if change.is_some() {
+                        // Chosen in omp: that one is no stand-in.
+                        st.summary.stand_in = None;
+                    }
                     let fallback = change.is_some() && std::mem::take(&mut st.fallback_pending);
                     if let Some(stats) = stats {
                         apply_stats(&mut st, stats);
@@ -1053,11 +1057,38 @@ impl LiveSink<'_> {
         }
     }
 
-    /// The turn is over: what is due then. A paused one is not.
+    /// The turn, or a part of it, ended, `failed` or not: what to say of the error when the model
+    /// refused to answer, else `error`.
+    fn refused(&self, failed: bool, error: Option<String>) -> Option<String> {
+        let mut seen = None;
+        if !failed || !self.update(|st| {
+            seen = st.refusal.take();
+            if seen.is_none() && error.is_some() && st.summary.paused.is_none() {
+                // The model that took over failed in another way.
+                st.refusal_over();
+            }
+            true
+        }) {
+            return error;
+        }
+        match seen {
+            Some(seen) => Some(self.agents.refused(self.agent, seen)),
+            None => error,
+        }
+    }
+
+    /// The turn is over: what is due then. A paused one is not, nor is a refused one.
     fn turn_over(&self, due: Option<crate::report::Ended>) {
         let (agents, agent) = (self.agents, self.agent);
         agents.schedule_refresh(agent, true);
-        if agent.state.lock().summary.paused.is_none() {
+        let (paused, refused) = {
+            let st = agent.state.lock();
+            (st.summary.paused.is_some(), st.summary.refused.is_some())
+        };
+        if refused && !paused {
+            agents.wake_late_runs();
+            agents.refusal_stands(agent);
+        } else if !paused {
             agents.run_ended(agent);
             agents.round_ended(agent);
             agents.report_turn_over(agent, due);
@@ -1210,6 +1241,7 @@ impl Sink for LiveSink<'_> {
             }
             Effect::PromptResult { request, status, settled, error } => {
                 self.pause_at_limit(status == PromptStatus::Error, error.as_deref());
+                let error = self.refused(status == PromptStatus::Error, error);
                 // Dropped by omp and sent again: that is no outcome of the turn.
                 let again = self.update(|_| true) && agents.prompt_over(agent, request.as_deref(), Some(status), settled, error.as_deref());
                 let status = if again { PromptStatus::Completed } else { status };
@@ -1239,6 +1271,7 @@ impl Sink for LiveSink<'_> {
             Effect::Settled => {
                 // A run its own job began has no prompt whose result would say so.
                 self.pause_at_limit(true, None);
+                self.refused(true, None);
                 if self.update(|_| true) {
                     agents.prompt_over(agent, None, None, true, None);
                 }
@@ -1354,8 +1387,23 @@ impl Sink for LiveSink<'_> {
                     false
                 });
             }
+            Effect::Refused(refused) => {
+                self.update(|st| {
+                    st.refusal = Some(refused);
+                    false
+                });
+            }
             Effect::Responded => {
-                if self.update(|_| true) {
+                let mut over = false;
+                if self.update(|st| {
+                    over = st.refusal_over();
+                    true
+                }) {
+                    if over {
+                        agents.changed(agent);
+                        agents.wake_if_due(agent);
+                        agents.deliver_notices(agent);
+                    }
                     agents.model_answered(agent);
                 }
             }
@@ -1401,7 +1449,7 @@ impl Sink for LiveSink<'_> {
             }
             Effect::RetryStart { attempt } => {
                 if self.update(|st| {
-                    (st.answered, st.limit) = (None, None);
+                    (st.answered, st.limit, st.refusal) = (None, None, None);
                     true
                 }) {
                     agents.record_agent(agent, "retry.start", |event| event.meta("attempt", attempt));

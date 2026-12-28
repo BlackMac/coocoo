@@ -522,6 +522,10 @@ impl Agents {
             run.message = Some(if summary.paused.is_some() { "the agent is paused at a limit of its model provider" } else if summary.status == AgentStatus::Waiting { "the agent was waiting for an answer" } else { "the agent was busy" }.to_owned());
             return run;
         }
+        if summary.refused.is_some() {
+            (run.outcome, run.message) = (RunOutcome::Skipped, Some(crate::refusal::RUN_SKIPPED.to_owned()));
+            return run;
+        }
         if let Err(err) = self.refuse_while_draining() {
             return failed(run, err.message);
         }

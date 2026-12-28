@@ -18,6 +18,7 @@ mod circles;
 mod feed;
 mod improver;
 mod quota;
+mod refusal;
 mod reports;
 
 const STEP: Duration = Duration::from_secs(20);
@@ -34,6 +35,7 @@ const STEP: Duration = Duration::from_secs(20);
 /// It asks its model before the steps, at a step `{"think"}` and for the answer. While there is a file
 /// `limit` next to the script (`{"error", "wait", "models"?}`, also written by a step `{"limit": …}`)
 /// that fails, is noted in `hits`, and `/retry` goes on there, also in another process, as omp's does.
+/// With `{"refuse": category, "partial"?: text, "times"?: n}` the model refuses instead, `n` times.
 /// `{"mark": name}` adds a line to a file, `usage` prints the file `usage.json`.
 const SCRIPTED_OMP: &str = r#"#!/usr/bin/env python3
 import json, os, queue as lines_queue, re, sys, threading, time
@@ -65,6 +67,12 @@ def think():
     limit = json.load(open(path))
     if model in limit.get("models", [model]):
         open(os.path.join(HERE, "hits"), "a").write(os.environ["COOCOO_AGENT_ID"] + "\n")
+        if "times" in limit:
+            limit["times"] -= 1
+            if limit["times"]:
+                json.dump(limit, open(path, "w"))
+            else:
+                os.remove(path)
         raise Limit(limit)
 def record(what):
     if os.path.exists(".record"):
@@ -242,8 +250,13 @@ while True:
             limit = e.args[0]
     if limit:
         json.dump({"task": task, "said": said, "steps": pending}, open(FAILED, "w"))
+        details, partial = {}, []
+        if "refuse" in limit:
+            limit["error"] = "Refusal (%s): Safeguards flagged this message for it." % limit["refuse"]
+            details = {"stopDetails": {"type": "refusal", "category": limit["refuse"], "explanation": "Safeguards flagged this message for it."}}
+            partial = [{"type": "text", "text": limit["partial"]}] if "partial" in limit else []
         error = limit["error"] + (" retry-after-ms=%d" % limit["wait"] if "wait" in limit else "")
-        failed = {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": error}
+        failed = dict({"role": "assistant", "content": partial, "stopReason": "error", "errorMessage": error}, **details)
         send({"type": "message_end", "message": failed, "messageId": mid})
         if "wait" in limit:
             send({"type": "auto_retry_end", "success": False, "attempt": 1, "finalError": "Provider requested %dms wait, exceeds retry.maxDelayMs (300000ms). Original error: %s" % (limit["wait"], error)})

@@ -75,6 +75,7 @@ impl Agents {
 
         self.stop_process(agent, Life::Hibernated, None).await?;
         let now = now_ms();
+        let stand_in = agent.state.lock().summary.stand_in.clone();
         if agent.state.lock().leave_session(now).is_none() {
             return Ok(());
         }
@@ -88,6 +89,7 @@ impl Agents {
             st.summary.fresh_undo = seq;
             st.summary.session_cut = seq.map(|seq| SessionCut { seq, at: now }).or(before);
         }
+        self.note_back(agent, stand_in).await;
         self.record_agent(agent, "context.fresh", |event| {
             let event = event.ms(idle_ms).meta("trigger", trigger).meta("note", with_note);
             match tokens {

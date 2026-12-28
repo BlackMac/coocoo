@@ -11,6 +11,7 @@
   import { INTRODUCTIONS } from '../introductions';
   import { EDITORS, defaultSshTarget, editor, isThisComputer, setEditorApp, setSshTarget } from '../lib/editor.svelte';
   import HostDot from '../components/HostDot.svelte';
+  import RefusalSettings from '../components/RefusalSettings.svelte';
   import { href } from '../lib/router.svelte';
   import InlineEdit from '../components/InlineEdit.svelte';
 
@@ -693,6 +694,18 @@
     </section>
 
     <section>
+      <h2 class="section-title">Refused messages</h2>
+      <div class="card table">
+        <p class="muted explain">When the safety filter of a model's provider stops a message, which can also happen to harmless work, the agent stands still and you decide. If you like, another model goes on by itself: once, and only when no answer had begun.</p>
+        {#each onlineHosts as h (h.id)}
+          <div class="lr one"><RefusalSettings host={h} /></div>
+        {:else}
+          <div class="lr"><span class="faint">No host is online.</span></div>
+        {/each}
+      </div>
+    </section>
+
+    <section>
       <h2 class="section-title">Usage log</h2>
       <div class="card table">
         <p class="muted explain">Records which features and commands are used — locally on each host, never prompt texts or arguments. It feeds the Workflows tab.</p>
@@ -1024,6 +1037,9 @@
   }
   .lr.ed {
     grid-template-columns: minmax(140px, 1fr) minmax(0, 1.2fr);
+  }
+  .lr.one {
+    grid-template-columns: minmax(0, 1fr);
   }
   .lr.ed .seg,
   .lr.ed .side {

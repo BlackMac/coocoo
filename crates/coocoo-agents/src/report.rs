@@ -47,7 +47,8 @@
 //!   new secret ([`State::continues`]) nothing is reported, and the agent does not look finished.
 //!   Nor is a turn over while omp waits for jobs of the agent, whose results wake it, or while a
 //!   provider's limit pauses the agent ([`crate::quota`]): it reports once it went on, and what is
-//!   due to it itself waits until then.
+//!   due to it itself waits until then. The same goes for a turn that the model refused, of which the
+//!   owner is told at once, as of a dialog ([`crate::refusal`]).
 //! - During a restart's drain nothing is reported or delivered: paused agents report when they
 //!   finish after the restart; [`Agents::reports_after_restart`] settles what ended unseen.
 
@@ -256,6 +257,10 @@ pub(crate) struct Report {
     /// Fleet Coordinator can, and only in coordinators' chats and where no coordinator is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub foreign: bool,
+    /// A [`Outcome::Waiting`] report about no dialog: the agent's model refused to answer
+    /// ([`crate::refusal`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     /// [`Awaited::orders`] of what it answers; the owner's host notes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orders: Option<Vec<String>>,
@@ -395,7 +400,7 @@ impl Ended {
 impl State {
     /// The reports to deliver now: only between turns, without an open dialog.
     fn take_due_reports(&mut self) -> Vec<Report> {
-        let between_turns = !self.busy() && !self.continues && self.summary.paused.is_none() && self.requests.is_empty() && matches!(self.life, Life::Live | Life::Hibernated | Life::Crashed);
+        let between_turns = !self.busy() && !self.continues && self.summary.paused.is_none() && self.summary.refused.is_none() && self.requests.is_empty() && matches!(self.life, Life::Live | Life::Hibernated | Life::Crashed);
         if self.deleted || !between_turns {
             return Vec::new();
         }
@@ -498,7 +503,7 @@ impl State {
     /// The turn just ended (`stop`: how, since the last answer): what is due for it. `None` when
     /// the agent is not between turns, also as Coocoo is about to have it go on.
     pub(crate) fn turn_ended(&mut self, agent_id: &str, stop: Option<PromptStatus>) -> Option<Ended> {
-        if self.summary.paused.is_some() {
+        if self.summary.paused.is_some() || self.summary.refused.is_some() {
             return None;
         }
         if self.is_live() && !self.secret_restart.is_empty() {
@@ -621,6 +626,7 @@ impl Report {
             trails: Vec::new(),
             sorted: true,
             foreign: false,
+            refused: false,
             orders: None,
         }
     }
@@ -687,6 +693,7 @@ pub(crate) fn report_message(reports: &[Report], host: &str, quote: bool) -> Str
                 Outcome::Finished => "finished its turn",
                 Outcome::Aborted => "stopped: its turn was aborted",
                 Outcome::Error => "ended with an error",
+                Outcome::Waiting if r.refused => "was refused by its model and needs a decision",
                 Outcome::Waiting => "is waiting for the user",
                 Outcome::Closed => "the request you passed on to the user is closed",
             };
@@ -700,6 +707,7 @@ pub(crate) fn report_message(reports: &[Report], host: &str, quote: bool) -> Str
                     theirs(request)
                 )),
                 (Outcome::Waiting, Some(request)) if r.request_id.is_some() => text.push_str(&format!("\n\n{}\n\n{WAITING_NEXT}", theirs(request))),
+                (Outcome::Waiting, Some(why)) if r.refused => text.push_str(&format!("\n\n{}\n\n{}", theirs(why), crate::refusal::FOR_AGENTS)),
                 (Outcome::Closed, Some(how)) => text.push_str(&format!("\n\n{}", theirs(how))),
                 (Outcome::Waiting, question) => {
                     if let Some(question) = question {
@@ -1001,6 +1009,29 @@ impl Agents {
         }
         let lead = crate::relay::lead_text(agent);
         let report = Report { request_id: Some(request.id.clone()), ..Report::new(agent, Outcome::Waiting) };
+        self.report_standing(agent, report, |known, foreign| {
+            let text = known.then(|| waiting_text(lead.as_deref(), request, !foreign));
+            (text, known.then(|| crate::kept::shown(request)))
+        });
+    }
+
+    /// `agent`'s model refused to answer, as `why` says: its owners learn that it needs a decision.
+    /// Its answer is still to come.
+    pub(crate) fn report_refused(&self, agent: &Arc<Agent>, why: &str) {
+        if self.draining.load(Ordering::Acquire) {
+            return;
+        }
+        let report = Report { refused: true, ..Report::new(agent, Outcome::Waiting) };
+        self.report_standing(agent, report, |_, _| (Some(format!("Refused, needs a decision: {why}")), Some(why.to_owned())));
+    }
+
+    /// Tell the owners of `agent` that it stands still; `text` gives what the report says and what
+    /// people see of it, by whether it is known to be about their orders and whether they can only
+    /// tell the user.
+    fn report_standing(&self, agent: &Arc<Agent>, report: Report, text: impl Fn(bool, bool) -> (Option<String>, Option<String>)) {
+        let owners = self.owners_of(&agent.id);
+        let watches = self.watches_by_owner(&agent.id);
+        let request_id = report.request_id.clone();
         let now = {
             let st = agent.state.lock();
             st.answer(report, false, st.orders())
@@ -1008,9 +1039,7 @@ impl Agents {
         let for_owner = |orders: &[Order], foreign: bool| {
             let unread = |o: &Order| o.watch.as_ref().is_some_and(|w| !now.read.contains(w) && agent.state.lock().tracks(w));
             let fits: Vec<Fit> = orders.iter().map(|o| if unread(o) { Fit::Unclear } else { now.fit(o.watch.as_deref()) }).collect();
-            let known = fits.contains(&Fit::Yes);
-            let text = known.then(|| waiting_text(lead.as_deref(), request, !foreign));
-            let shown = known.then(|| crate::kept::shown(request));
+            let (text, shown) = text(fits.contains(&Fit::Yes), foreign);
             fits.iter().any(|fit| *fit != Fit::No).then(|| Report { text, shown, foreign, ..now.report.clone() })
         };
         let foreign = !self.fleet_may_act(&agent.summary());
@@ -1028,7 +1057,7 @@ impl Agents {
             let told = {
                 let mut st = owner.state.lock();
                 let quiet = st.awaiting.iter().find(|a| a.agent_id == agent.id).map(|a| a.quiet);
-                let known = st.reports.iter().any(|r| r.agent_id == agent.id && r.request_id.as_deref() == Some(request.id.as_str()));
+                let known = st.reports.iter().any(|r| r.agent_id == agent.id && r.outcome == Outcome::Waiting && r.request_id == request_id);
                 match quiet {
                     Some(quiet) if !known => {
                         let orders = st.orders_for(&agent.id);
@@ -1071,7 +1100,7 @@ impl Agents {
                 // Dropped by `remote_request_resolved` when it closes.
                 (Outcome::Waiting, _) if r.host.is_some() => true,
                 (Outcome::Waiting, Some(id)) => self.get(&r.agent_id).is_ok_and(|a| a.state.lock().dialogs().any(|q| q.id == *id)),
-                (Outcome::Waiting, None) => self.summary(&r.agent_id).is_some_and(|s| s.status == AgentStatus::Waiting),
+                (Outcome::Waiting, None) => self.summary(&r.agent_id).is_some_and(|s| s.status == AgentStatus::Waiting || s.refused.is_some()),
                 _ => true,
             })
             .collect();

@@ -528,6 +528,7 @@ export class Fleet {
   /** The state of an agent in words: "Paused until 01:30". */
   stateLabel(a: AgentSummary): string {
     const state = agentState(a);
+    if (state === 'error' && a.refused) return 'Refused';
     return state === 'paused' ? `Paused until ${limitEnd(a.paused!.until, now.value)}` : STATE_LABEL[state];
   }
 

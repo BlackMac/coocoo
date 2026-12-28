@@ -583,7 +583,7 @@ impl Agents {
             if paused.turn {
                 // A failed start is reported there.
                 let Ok(client) = me.ensure_live(&agent).await else { return };
-                me.retry_turn(&agent, client).await;
+                me.retry_turn(&agent, client, PendingPrompt::new(GO_ON.to_owned(), None, Delivery::FollowUp)).await;
             }
             if !agent.state.lock().outbox.is_empty() {
                 me.start_and_send(&agent).await;
@@ -600,8 +600,9 @@ impl Agents {
         });
     }
 
-    /// Send the request again that failed at the limit. omp keeps everything before it.
-    async fn retry_turn(&self, agent: &Arc<Agent>, client: Arc<Client>) {
+    /// Send the request again that failed at the limit, or that a model refused. omp keeps everything
+    /// before it; when it has nothing to retry, the agent gets `else_say`.
+    pub(crate) async fn retry_turn(&self, agent: &Arc<Agent>, client: Arc<Client>, else_say: PendingPrompt) {
         agent.state.lock().begin_prompt();
         let command = crate::process::Prompt { message: "/retry".to_owned(), images: None, delivery: Delivery::FollowUp };
         let sent = tokio::task::spawn_blocking(move || client.call(&command)).await;
@@ -615,9 +616,10 @@ impl Agents {
         }
         // The slot of the retry goes to the message.
         let mut st = agent.state.lock();
-        st.outbox.push(PendingPrompt { goes_on: true, ..PendingPrompt::new(GO_ON.to_owned(), None, Delivery::FollowUp) }, true);
+        let text = else_say.message.clone();
+        st.outbox.push(PendingPrompt { goes_on: true, ..else_say }, true);
         drop(st);
-        self.record_own_prompt(&agent.id, GO_ON);
+        self.record_own_prompt(&agent.id, &text);
     }
 
     /// Start the task that ends limits and has agents go on (once, at startup). It sleeps while

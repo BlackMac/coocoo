@@ -27,6 +27,7 @@
   import Composer from '../agent/Composer.svelte';
   import NextCard from '../agent/NextCard.svelte';
   import PauseBar from '../agent/PauseBar.svelte';
+  import RefusalBar from '../agent/RefusalBar.svelte';
   import GitBar from '../agent/GitBar.svelte';
   import GitChip from '../components/GitChip.svelte';
   import ActionsButton from '../components/ActionsButton.svelte';
@@ -207,7 +208,7 @@
           <button class:on={ui.mobilePane === t.id} onclick={() => ui.showPanel(t.id, by)}><t.icon size={14} />{t.label}</button>
         {/each}
       </nav>
-      {#if a.error && st === 'error' && !errorInTimeline(a.error, timeline.items)}
+      {#if a.error && st === 'error' && !a.refused && !errorInTimeline(a.error, timeline.items)}
         <div class="errbar" title={a.error}>{parseError(a.error).title}</div>
       {/if}
       <Transcript {timeline} agent={a} at={router.route.name === 'agent' ? router.route.at : undefined} />
@@ -218,6 +219,7 @@
         {/if}
         {#if git}<GitBar agent={a} {git} />{/if}
         <PauseBar agent={a} onmodel={() => (ui.modelPicker = key(host, id))} />
+        <RefusalBar agent={a} onmodel={() => (ui.modelPicker = key(host, id))} />
         <NextCard agent={a} />
         <Composer agent={a} {detail} />
       </div>

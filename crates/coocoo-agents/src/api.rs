@@ -325,6 +325,9 @@ impl Agents {
                 if let Some(paused) = &st.summary.paused {
                     output["paused"] = json!(paused);
                 }
+                if let Some(refused) = &st.summary.refused {
+                    output["refused"] = json!(refused);
+                }
                 Ok(output)
             }
             "agents.markRead" => {
@@ -412,6 +415,7 @@ impl Agents {
             m if m.starts_with("forum.") => self.forum_method(m, p).await,
             m if m.starts_with("improver.") => self.improver_method(m, p).await,
             m if m.starts_with("quota.") => self.quota_method(m, p).await,
+            m if m.starts_with("refusals.") => self.refusal_method(m, p).await,
             m if m.starts_with("fleet.") => self.fleet_method(m, p).await,
             m if m.starts_with("secrets.") => self.secret_method(m, p).await,
             _ => Err(ApiError::unknown_method(method)),
@@ -601,6 +605,8 @@ impl Agents {
             awaiting: Vec::new(),
             wait: None,
             paused: None,
+            refused: None,
+            stand_in: None,
         };
         let mut state = State::new(summary, if p.dormant { Life::Hibernated } else { Life::Starting });
         state.title_from = Some(title_from);
@@ -720,8 +726,11 @@ impl Agents {
         }
         let images: Option<Vec<ImageContent>> = (!p.images.is_empty()).then(|| p.images.into_iter().map(image_content).collect());
         let slash = p.message.trim_start().starts_with('/');
+        // After a refusal only the user, or the turn that goes on, gets through.
+        let automatic = matches!(p.trigger, Some("report" | "schedule" | "round" | "feed")) || p.notice || p.report.is_some() || !p.from.is_empty();
         let goes_on = matches!(p.trigger, Some("report" | RESTART));
         let queued;
+        let waits;
         // Until omp has it: the next message goes after it.
         let _turn = agent.sending.lock().await;
         {
@@ -733,18 +742,20 @@ impl Agents {
             } else if self.rounds.lock().remove(&agent.id) && self.is_improver(&agent.id) {
                 self.improver_round(true);
             }
-            let (fresh, had_session) = {
+            let (fresh, had_session, held) = {
                 let mut st = agent.state.lock();
                 if st.life == Life::Stopped {
                     return Err(ApiError::conflict("the agent is archived"));
                 }
                 st.title_from_first(&p.message);
+                let held = automatic && st.summary.refused.is_some();
+                let context = if held { ContextMode::Keep } else { context };
                 let had_session = st.summary.session_file.is_some();
                 let fresh = st.fresh_start(context, slash, now_ms())?;
                 queued = delivery == Delivery::FollowUp && st.busy();
                 st.resuming |= p.trigger == Some(RESTART);
                 st.arriving.clone_from(&p.report);
-                if !fresh {
+                if !fresh && !held {
                     // Going on in the fresh session settles it: no way back from here.
                     if st.cut.take().is_some() {
                         st.cut_images = None;
@@ -752,8 +763,9 @@ impl Agents {
                     }
                     st.begin_prompt();
                 }
-                (fresh, had_session)
+                (fresh, had_session, held)
             };
+            waits = held;
             if fresh {
                 let trigger = p.trigger.filter(|t| *t != RESTART).unwrap_or(match context {
                     ContextMode::Auto => "auto",
@@ -780,7 +792,7 @@ impl Agents {
         // Told that the restart is over, an agent goes on with its task before it gets what waits.
         let first = p.trigger == Some(RESTART);
         let topic = p.topic.or((p.notice && p.report.is_none()).then_some(Topic::Notice)).or_else(|| p.report.as_ref().filter(|_| !watched).and_then(|_| self.answers_work(&agent)));
-        let prompt = PendingPrompt { watch: p.report.clone(), goes_on, topic, reports: p.reports, from: p.from, ..PendingPrompt::new(p.message, images, delivery) };
+        let prompt = PendingPrompt { watch: p.report.clone(), goes_on, topic, reports: p.reports, from: p.from, waits, ..PendingPrompt::new(p.message, images, delivery) };
         if let Err(err) = self.deliver(&agent, prompt, first).await {
             self.unwatch(p.report.as_deref(), &agent);
             return Err(err);
@@ -788,6 +800,9 @@ impl Agents {
         let mut result = json!({});
         if queued || agent.state.lock().summary.paused.is_some() {
             result["queued"] = json!(true);
+        }
+        if waits {
+            result["refused"] = json!(true);
         }
         if p.report.is_some() {
             result["watched"] = json!(watched);
@@ -873,7 +888,7 @@ impl Agents {
         let ours = {
             let mut st = agent.state.lock();
             let ours = st.outbox.withdraw(&p.message);
-            if ours.as_ref().is_some_and(|ours| !ours.with_omp) {
+            if ours.as_ref().is_some_and(|ours| ours.reserved) {
                 st.cancel_prompt();
             }
             ours
@@ -1012,10 +1027,22 @@ impl Agents {
         ok(page)
     }
 
-    async fn set_model(&self, p: ModelParams) -> ApiResult<Value> {
+    async fn set_model(self: &Arc<Self>, p: ModelParams) -> ApiResult<Value> {
         let agent = self.get(&p.id)?;
-        let (provider, model_id) = p
-            .model
+        if self.go_on_with(&agent, &p.model).await? {
+            return ok(agent.summary());
+        }
+        let model = self.change_model(&agent, &p.model, "user").await?;
+        let back = agent.state.lock().summary.stand_in.take().is_some_and(|s| s.instead_of == model);
+        self.push_item(&agent, ItemKind::Notice, format!("{}: {model}", if back { "Back on the model that refused earlier" } else { "Model" })).await;
+        self.model_chosen(&agent);
+        self.changed(&agent);
+        ok(agent.summary())
+    }
+
+    /// Give `agent` the model `wanted`; what omp calls it.
+    pub(crate) async fn change_model(&self, agent: &Agent, wanted: &str, cause: &'static str) -> ApiResult<String> {
+        let (provider, model_id) = wanted
             .split_once('/')
             .filter(|(provider, id)| !provider.is_empty() && !id.is_empty())
             .ok_or_else(|| ApiError::invalid("model must be `provider/modelId`"))?;
@@ -1027,18 +1054,15 @@ impl Agents {
                     .map_err(|e| ApiError::invalid(e.message))?;
                 format!("{}/{}", info.provider, info.id)
             }
-            None => p.model.clone(),
+            None => wanted.to_owned(),
         };
         let previous = agent.state.lock().summary.model.replace(model.clone());
         if previous.as_deref() != Some(model.as_str()) {
-            self.record_model_change(&agent, previous.as_deref(), &model, "user");
+            self.record_model_change(agent, previous.as_deref(), &model, cause);
         }
-        self.push_item(&agent, ItemKind::Notice, format!("Model: {model}")).await;
         // The new model may lack the level of the old one.
-        self.read_thinking(&agent).await;
-        self.model_chosen(&agent);
-        self.changed(&agent);
-        ok(agent.summary())
+        self.read_thinking(agent).await;
+        Ok(model)
     }
 
     async fn set_thinking(&self, p: ThinkingParams) -> ApiResult<Value> {

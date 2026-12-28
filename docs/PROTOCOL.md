@@ -249,7 +249,7 @@ fails, nothing hibernates in that round.
 | `agents.markRead` | `{ id }` | `{}` |
 | `agents.rename` | `{ id, title }` | `AgentSummary`; the agent no longer titles itself (“Titles” below); a coordinator then keeps the title until the user wants another (see `coordinators`, “Its name”), and learns it at once in a turn, else in front of its next prompt (not shown in the chat) |
 | `agents.pin` | `{ id, pinned: bool }` | `AgentSummary` — `pinnedAt` (Unix ms) set when pinned, cleared when unpinned; pinning a pinned agent keeps its `pinnedAt`. Clients list pinned agents first, oldest pin on top |
-| `agents.setModel` | `{ id, model: "provider/id" }` | `AgentSummary` |
+| `agents.setModel` | `{ id, model: "provider/id" }` | `AgentSummary` — an agent whose model refused its latest turn goes on with it (“Refusals” below); `conflict` when the chat is too long for that model then |
 | `agents.setThinking` | `{ id, level }` | `AgentSummary` — `thinking` is the level omp really uses: one the model lacks becomes another (also after `agents.setModel`). Without a process it is taken as given until the next start |
 | `agents.models` | – | `ModelInfo[]` — omp's model catalog, cached 10 min per host; after the omp binary changed (resolved path, mtime, size) the cache is dropped and only processes started from the new binary are asked. Clients fetch it again when a picker opens and when the host (re)connects |
 | `agents.commands` | `{ id }` | `SlashCommand[]` — the agent's slash-command catalog from omp (`name`, `source` builtin/skill/extension/custom/mcp_prompt/file, `aliases`, `description`, `hint`, `subcommands`), as reported by its process; an agent that never ran one gets it from a throwaway omp in its directory. Builtins that make no sense through Coocoo are left out (`/move` alias `/cd`, `/wt`, `/pin`, `/unpin`, `/trace`, `/stats`, `/browser`, `/export`, `/dump`, `/share`) along with the subcommands `/session delete`, `/todo edit|copy|expand|collapse` and `/advisor configure|dump`; a list-style hint is rebuilt from the remaining subcommands. Sending `/name args` with `agents.prompt` runs the command (one of the left-out builtins is not sent to omp: the agent stays as it is and the timeline gets the `user` item plus an `error` item saying why; `/rename` also sets the agent's title): omp-local ones answer with a `command` timeline item (plain text) after an echoed `user` item; skills and custom commands start a turn |
@@ -362,6 +362,39 @@ of it was interrupted, else only messages wait; `reserve`: no limit is reached y
 `starting` without a process, so clients and hosts that do not know `paused` do not take it for finished.
 Subagents have no pause of their own: their failure is a tool result, and the agent itself pauses at its
 next request.
+
+**Refusals.** The safety filter of a model's provider can stop a request, before any output or in the
+middle of an answer, which also happens to harmless work. The same conversation is then refused again and
+again. omp reports this as a failed message with `stopDetails` (`refusal` or `sensitive`); the agent then
+stands still:
+
+1. `AgentSummary.refused` = `{ model, category?, explanation?, at, again?, next?, obstacle? }`, status
+   `error` with an `error` in plain words, also while it is hibernated and after a restart. `category` is the
+   provider's (`cyber`, `bio`…). `next` = `{ model, name, blind? }` is the model offered to go on with
+   (`blind`: it sees no images); it follows a moment later in an `agent.updated`.
+2. Until a model has answered again only the user's messages reach the agent. Messages from agents, reports
+   and Coocoo's own notices wait (`queued` and `refused` in the result of `agents.prompt`, listed in
+   `AgentDetail.queuedFollowUp`), and scheduled runs and rounds for it are skipped.
+3. The turn is not over for whoever waits for it: the owner gets a report “was refused by its model and needs a
+   decision”, as of a dialog, and the final answer later. Hosts up to 0.29 show it as waiting for the user.
+4. `agents.setModel` with another model has the turn go on where it stopped (omp's `/retry`): nothing in the
+   conversation is changed or left out. A chat that fills more than 90 % of the new model's context is
+   `conflict`; a prompt with `context: "fresh"` is the other way out. The chat says which model goes on, and to
+   which provider the whole chat goes when that is another one. Only the user may do this (`forbidden` for agents).
+5. The model that took over stays, as the refused message stays in the context: `AgentSummary.standIn` =
+   `{ insteadOf, since, auto? }`. With its next fresh context, or when the user chooses it, the agent is back
+   on the first one, and the chat says so. When the stand-in refuses too (`refused.again`), the agent stands
+   still again.
+6. `next` is the model the user chose (`refusals.settings`), else, for Claude models, one that Anthropic
+   [names](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/fallback-models)
+   for the model and category, so that the chat stays with the provider. Otherwise there is none.
+7. With `auto` (off unless switched on, per host and per project) the agent goes on with that model by itself:
+   once, not from a stand-in, and only when the refused message had no text and no tool call yet. When that is not
+   possible, `refused.obstacle` says why, and the user decides.
+
+omp's own `retry.fallbackChains` still work when the user configured them; Coocoo does not use them for this, as
+`retry.fallbackOn` cannot tell a refusal from an overload or a network failure. A subagent's refusal is a tool
+result, like its other failures.
 
 **Dialogs outlive the daemon.** A dialog waits in a tool call of the agent's process, which ends when
 the daemon stops, is updated or crashes. It stays open all the same: `meta.json` keeps it (`dialogs`),
@@ -1354,6 +1387,7 @@ compare? (default true: also the equally long period before `from`) }`.
 | `insights.events` | `InsightsQuery & { limit? (10 000) }` | `{ events: InsightEvent[], truncated, hosts }` — the recorded log, oldest first, newest `limit` kept |
 | `insights.track` | `{ clientId, device, events: [{ ts, kind ("ui.…"), agentId?, projectId?, cardId?, meta? }] }` | `{}` — client events, recorded by the home daemon (≤ 500 per call; meta values are cut to short strings, numbers and booleans) |
 | `quota.usage` | – (per host) | `QuotaUsage[]` = `{ provider, fetchedAt, windows: UsageCapacity[], held?: { until, reserve? } }` — the providers that agents of this host use and that have windows of time, the shortest first; `held`: agents are held back until then, with `reserve` only what starts by itself. Read at most 5 minutes ago |
+| `refusals.settings` | `{ projectId?, choice?: { auto, model? }, inherit?: true }` (per host) | `{ host: { auto, model? }, projects: { [projectId]: { auto, model? } } }` — what happens after a refusal (“Refusals”): `model` is the one offered, absent = the one its provider names, `auto`: the agent goes on with it by itself. With `choice` it is changed for the project or else the host, with `inherit` the project goes by the host again; without both it is only read. Agents may not change it (`forbidden`). Kept in `refusals.json` |
 | `quota.settings` | `{ reservePercent? }` (per host) | `{ reservePercent }` — how much of a short window is kept for the user, 0 (nothing) to 90; kept in `quota.json` |
 | `quota.exchange` | `{ key, hosts: { [hostId]: { version, blocks } } }` | the same — only over peer links: what each side knows about blocked logins, see “Exhausted quota” |
 | `insights.settings` | `{ enabled?, retentionDays? }` (per host) | `{ enabled, retentionDays, logSince?, bytes }` — `[insights]` in `config.toml`; switching off drops buffered events |
@@ -1457,7 +1491,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   `agent.created` (`meta.source` user/card/agent), `agent.deleted`, `turn.start`, `turn.end`
   (`ms`, `meta.stop` completed/aborted/error, `meta.tools`), `request.ask` / `request.answer` /
   `request.cancel` (`ms` = wait, `meta.reason` user/omp/process), `model.change` (`meta.cause`
-  user/switch/fallback/respawn), `retry.start`/`retry.end`, `compaction`, `agent.crash`,
+  user/switch/fallback/respawn/refusal), `refusal` (`meta.model`, `meta.category`, `meta.again`, `meta.auto`), `retry.start`/`retry.end`, `compaction`, `agent.crash`,
   `agent.hibernate`, `agent.resume`, `context.fresh`, `context.keep`, `command.refused`,
   `fleet.role`, `improver.role`, `prompt.daemon` (a prompt Coocoo itself sent: reports, schedules, rounds, cards,
   restarts, notices; `meta.chars`), `forum.*` (see `forum`), `needs.*` (see `needs`), `feed.*` (see `feed`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.

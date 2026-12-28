@@ -70,6 +70,10 @@ pub(crate) struct Outgoing {
     /// [`PendingPrompt::from`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub from: Vec<FromAgent>,
+    /// Not from the user, and the model refused the agent's latest turn: it stays here until the
+    /// agent goes on ([`crate::refusal`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
     /// It counts in `State::outstanding`.
     #[serde(skip)]
     pub reserved: bool,
@@ -126,6 +130,8 @@ pub(crate) struct Withdrawn {
     pub watch: Option<String>,
     /// omp has it: [`Outbox::withdrawn`] follows with its answer. Else it is gone.
     pub with_omp: bool,
+    /// It is gone and leaves its slot.
+    pub reserved: bool,
 }
 
 /// What becomes of a message whose prompt is over although the agent has not read it.
@@ -139,8 +145,8 @@ impl Outbox {
     /// Add a message that already counts as outstanding; `first`: in front of all others.
     pub fn push(&mut self, prompt: PendingPrompt, first: bool) -> String {
         let id = new_id();
-        let PendingPrompt { message, images, delivery, watch, goes_on, topic, reports, from } = prompt;
-        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, topic, reports, from, reserved: true, parked: false, flight: None };
+        let PendingPrompt { message, images, delivery, watch, goes_on, topic, reports, from, waits } = prompt;
+        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, topic, reports, from, waits, reserved: !waits, parked: false, flight: None };
         self.0.insert(if first { 0 } else { self.0.len() }, entry);
         id
     }
@@ -164,6 +170,7 @@ impl Outbox {
             topic: None,
             reports: 0,
             from: Vec::new(),
+            waits: false,
             reserved: false,
             parked: true,
             flight: None,
@@ -234,12 +241,12 @@ impl Outbox {
         if self.held() {
             return None;
         }
-        self.0.iter_mut().find(|e| e.flight.is_none() && !e.parked)
+        self.0.iter_mut().find(|e| e.flight.is_none() && !e.parked && !e.waits)
     }
 
     /// Messages no process has, which must not wait for the next one the agent gets.
     pub fn due(&self) -> bool {
-        self.0.iter().any(|e| e.flight.is_none() && !e.stopped && !e.parked)
+        self.0.iter().any(|e| e.flight.is_none() && !e.stopped && !e.parked && !e.waits)
     }
 
     /// `id` goes to omp as `text` in the command `request`; `opening`: the agent is in no turn.
@@ -255,7 +262,14 @@ impl Outbox {
 
     /// Messages no process has.
     pub fn unsent(&self) -> bool {
-        self.0.iter().any(|e| e.flight.is_none() && !e.parked)
+        self.0.iter().any(|e| e.flight.is_none() && !e.parked && !e.waits)
+    }
+
+    /// The agent goes on after a refusal.
+    pub fn no_wait(&mut self) {
+        for entry in &mut self.0 {
+            entry.waits = false;
+        }
     }
 
     /// Messages no process has give their slots back; how many.
@@ -272,7 +286,7 @@ impl Outbox {
 
     /// The agent is being stopped or hibernated.
     fn stop(&mut self) {
-        for entry in &mut self.0 {
+        for entry in self.0.iter_mut().filter(|e| !e.waits) {
             entry.stopped = true;
         }
     }
@@ -312,11 +326,12 @@ impl Outbox {
         let at = self.0.iter().rposition(|e| same(e.text(), text))?;
         let entry = &mut self.0[at];
         let (id, watch, with_omp) = (entry.id.clone(), entry.watch.clone(), entry.flight.is_some());
+        let reserved = entry.reserved && !with_omp;
         match &mut entry.flight {
             Some(flight) => flight.withdrawn = true,
             None => drop(self.0.remove(at)),
         }
-        Some(Withdrawn { id, watch, with_omp })
+        Some(Withdrawn { id, watch, with_omp, reserved })
     }
 
     pub fn withdrawn(&mut self, id: &str, removed: bool) {
@@ -488,6 +503,7 @@ impl Agents {
     /// it with `first`. An error means that this prompt will not reach the agent. The caller
     /// holds `agent.sending`.
     pub(crate) async fn deliver(self: &Arc<Self>, agent: &Arc<Agent>, prompt: PendingPrompt, first: bool) -> ApiResult<()> {
+        let waits = prompt.waits;
         let id = {
             let mut st = agent.state.lock();
             st.arriving = None;
@@ -497,6 +513,12 @@ impl Agents {
             st.outbox.push(prompt, first)
         };
         self.changed(agent);
+        if waits {
+            save_off(agent).await;
+            // Unless the agent went on meanwhile.
+            self.wake_if_due(agent);
+            return Ok(());
+        }
         if self.hold_back(agent).await {
             return Ok(());
         }
@@ -722,7 +744,7 @@ impl Agents {
         // Messages it had got before wait for a start that succeeds.
         let untried: Vec<Outgoing> = {
             let mut st = agent.state.lock();
-            let (untried, waiting) = std::mem::take(&mut st.outbox.0).into_iter().partition(|e| e.tries == 0);
+            let (untried, waiting) = std::mem::take(&mut st.outbox.0).into_iter().partition(|e| e.tries == 0 && !e.waits);
             st.outbox.0 = waiting;
             untried
         };

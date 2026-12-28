@@ -78,11 +78,13 @@ pub(crate) struct PendingPrompt {
     pub reports: u32,
     /// `TimelineItem.from` of its item.
     pub from: Vec<FromAgent>,
+    /// [`crate::outbox::Outgoing::waits`]; it then has no `outstanding` slot.
+    pub waits: bool,
 }
 
 impl PendingPrompt {
     pub fn new(message: String, images: Option<Vec<ImageContent>>, delivery: Delivery) -> Self {
-        Self { message, images, delivery, watch: None, goes_on: false, topic: None, reports: 0, from: Vec::new() }
+        Self { message, images, delivery, watch: None, goes_on: false, topic: None, reports: 0, from: Vec::new(), waits: false }
     }
 }
 
@@ -353,6 +355,8 @@ pub(crate) struct State {
     pub resuming: bool,
     /// The end of the provider's limit its latest request failed at ([`crate::quota`]).
     pub limit: Option<i64>,
+    /// The model refused its latest request; decided when the turn ends ([`crate::refusal`]).
+    pub refusal: Option<crate::mapper::Refused>,
     /// When its run began, by the clock of the limits.
     pub run_since: i64,
     /// The user has it go on now, whatever is known of a limit; until it is done.
@@ -422,6 +426,7 @@ impl State {
             silent: false,
             resuming: false,
             limit: None,
+            refusal: None,
             run_since: 0,
             push_on: false,
         };
@@ -554,6 +559,11 @@ impl State {
     pub fn leave_session(&mut self, now: i64) -> Option<String> {
         let file = self.summary.session_file.take()?;
         self.archive_session(file.clone(), now);
+        // What the model refused is not in the next session.
+        self.refusal_over();
+        if let Some(stand_in) = self.summary.stand_in.take() {
+            self.summary.model = Some(stand_in.instead_of);
+        }
         self.summary.context_percent = None;
         self.summary.context_tokens = None;
         self.summary.fresh_after = None;
@@ -600,7 +610,7 @@ impl State {
         // What omp has queued, and what waits here: for a turn to begin, or for the next process.
         let (mut queued_steering, mut queued_follow_up) = (self.queued_steering.clone(), self.queued_follow_up.clone());
         if self.life != Life::Starting {
-            let (steering, follow_up) = self.outbox.waiting(self.is_live() && self.summary.paused.is_none());
+            let (steering, follow_up) = self.outbox.waiting(self.is_live() && self.summary.paused.is_none() && self.summary.refused.is_none());
             queued_steering.extend(steering);
             queued_follow_up.extend(follow_up);
         }
@@ -641,12 +651,13 @@ impl State {
             Life::Stopped => AgentStatus::Stopped,
             Life::Hibernated if !self.kept.is_empty() => AgentStatus::Waiting,
             Life::Hibernated if self.continues || self.summary.paused.is_some() => AgentStatus::Starting,
+            Life::Hibernated if self.summary.refused.is_some() => AgentStatus::Error,
             Life::Hibernated => AgentStatus::Hibernated,
             Life::Crashed => AgentStatus::Error,
             Life::Starting => AgentStatus::Starting,
             Life::Live if !self.requests.is_empty() => AgentStatus::Waiting,
             Life::Live if self.busy() || self.continues || self.summary.paused.is_some() => AgentStatus::Running,
-            Life::Live if self.summary.error.is_some() => AgentStatus::Error,
+            Life::Live if self.summary.error.is_some() || self.summary.refused.is_some() => AgentStatus::Error,
             Life::Live if !self.kept.is_empty() => AgentStatus::Waiting,
             Life::Live => AgentStatus::Idle,
         }
@@ -702,7 +713,7 @@ impl State {
     pub fn on_agent_start(&mut self) -> bool {
         self.streaming = true;
         self.continues = false;
-        (self.summary.error, self.summary.paused, self.limit) = (None, None, None);
+        (self.summary.error, self.summary.paused, self.limit, self.refusal) = (None, None, None, None);
         let started = self.turn.is_none();
         self.silent |= started;
         self.turn.get_or_insert_with(Turn::new);
@@ -797,7 +808,7 @@ impl State {
         if life != Life::Hibernated {
             self.summary.paused = None;
         }
-        self.limit = None;
+        (self.limit, self.refusal) = (None, None);
         self.subagents.clear();
         self.waits.clear();
         self.turn = None;
@@ -906,6 +917,8 @@ pub(crate) mod tests {
             awaiting: Vec::new(),
             wait: None,
             paused: None,
+            refused: None,
+            stand_in: None,
             id: "a1".into(),
             host_id: "h".into(),
             project_id: None,

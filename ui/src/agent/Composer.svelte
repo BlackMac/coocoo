@@ -37,9 +37,9 @@
   // start a new task in a fresh session (the daemon sets `freshAfter` from its thresholds) ──────
   /** The user's choice for the next message; unset follows the suggestion. */
   let contextPick = $state<PromptContext | null>(null);
-  const offerFresh = $derived(!running && !readonly && a.freshAfter != null && !!a.sessionFile);
+  const offerFresh = $derived(!running && !readonly && (a.freshAfter != null || !!a.refused) && !!a.sessionFile);
   /** Idle long enough that the provider's cache of the old context is gone. */
-  const suggestFresh = $derived(offerFresh && now.value >= (a.freshAfter ?? Infinity));
+  const suggestFresh = $derived(offerFresh && a.freshAfter != null && now.value >= (a.freshAfter ?? Infinity));
   const context = $derived<PromptContext>((contextPick ?? (suggestFresh ? 'fresh' : 'keep')) === 'fresh' ? 'fresh' : 'keep');
 
   let mode = $state<'steer' | 'followUp'>('steer');

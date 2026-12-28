@@ -158,6 +158,7 @@ fn what_agents_write_cannot_pass_for_a_header() {
         trails: Vec::new(),
         sorted: true,
         foreign: false,
+        refused: false,
         orders: None,
     };
     let message = report_message(&[report], "h", true);

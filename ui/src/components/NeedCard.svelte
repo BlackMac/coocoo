@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { fleet } from '../lib/fleet.svelte';
+  import { fleet, key } from '../lib/fleet.svelte';
   import { formSummary } from '../lib/form';
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
@@ -16,6 +16,7 @@
   import Menu from './Menu.svelte';
   import NeedCardView from './NeedCardView.svelte';
   import Pictures from './Pictures.svelte';
+  import RefusalBar from '../agent/RefusalBar.svelte';
   import RequestCard from './RequestCard.svelte';
 
   // One thing that waits for the user: a dialog, a decision, a to-do or a stopped agent. Texts of
@@ -37,7 +38,7 @@
 
   const title = $derived.by(() => {
     if (need) return need.title;
-    if (item.kind === 'stopped') return `${agentName} stopped`;
+    if (item.kind === 'stopped') return item.agent?.refused ? `${agentName} was refused by its model` : `${agentName} stopped`;
     if (!p) return 'Question';
     if (p.method === 'secret') return `${p.name} is needed`;
     if (p.method === 'form') return formSummary(p.html);
@@ -46,6 +47,7 @@
   });
   const reason = $derived.by(() => {
     if (need) return [need.urgent, need.reason].filter(Boolean).join(' ');
+    if (item.kind === 'stopped' && item.agent?.refused && !item.offline) return undefined;
     if (item.kind === 'stopped') return item.agent?.error ? parseError(item.agent.error).title : 'Its last turn failed.';
     if (item.note?.text) return `${item.note.from ? fleet.nameOf(item.note.from) : 'The coordinator'}: ${item.note.text}`;
     return undefined;
@@ -169,6 +171,16 @@
   {/if}
   {#if isOff}<p class="off"><Clock size={13} />Put off until {backLabel(item.until!, now.value)}</p>{/if}
   {#if reason}<p class="reason">{reason}</p>{/if}
+  {#if item.kind === 'stopped' && item.agent?.refused && !item.offline}
+    {@const agent = item.agent}
+    <RefusalBar
+      {agent}
+      onmodel={() => {
+        ui.modelPicker = key(agent.hostId, agent.id);
+        router.go({ name: 'agent', host: agent.hostId, id: agent.id });
+      }}
+    />
+  {/if}
   <Pictures {pictures} />
   {#if hasWay}
     <div class="ways">

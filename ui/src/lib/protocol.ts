@@ -381,6 +381,37 @@ export interface AgentSummary {
    *  `turn`: a turn was interrupted, else only messages wait. */
   /** `reserve`: not at the limit yet; another agent started it while little of the short window was left. */
   paused?: { provider: string; until: number; since: number; turn?: boolean; reserve?: boolean };
+  /** Its model refused its latest turn: status `error`, or `running` while another one takes over.
+   *  `agents.setModel` with another model has the turn go on. */
+  refused?: AgentRefusal;
+  /** It works with another model since a refusal, until its next fresh context. */
+  standIn?: { insteadOf: string; since: number; auto?: boolean };
+}
+
+export interface AgentRefusal {
+  model: string;
+  /** `cyber`, `bio`…, as the provider calls it. */
+  category?: string;
+  explanation?: string;
+  at: number;
+  /** The model that took over refused as well. */
+  again?: boolean;
+  /** Offered to go on with; follows a moment later. `blind`: it sees no images. */
+  next?: { model: string; name: string; blind?: boolean };
+  /** Why it did not go on by itself although that is switched on. */
+  obstacle?: string;
+}
+
+/** What happens after a refusal; without `model` the one its provider names for that. */
+export interface RefusalChoice {
+  auto: boolean;
+  model?: string;
+}
+
+export interface RefusalSettings {
+  host: RefusalChoice;
+  /** Projects with a choice of their own. */
+  projects: Record<string, RefusalChoice>;
 }
 
 /** An image sent with a card (`boards.cardAdd`/`cardUpdate`): PNG, JPEG, GIF or WebP, ≤ 5 MiB. */
@@ -1145,6 +1176,8 @@ export interface ModelInfo {
   name?: string;
   contextWindow?: number;
   reasoning: boolean;
+  /** `text`, `image`…; absent: not known. */
+  input?: string[];
 }
 
 /** `agents.usage`: one provider's subscription quota on a host (normalized `omp usage --json`). */
@@ -1898,6 +1931,7 @@ export interface Methods {
   /** The providers in use on that host that have windows of time. */
   'quota.usage': [Empty | undefined, QuotaUsage[]];
   /** Percent of the short window that is kept for the user; 0: nothing. */
+  'refusals.settings': [{ projectId?: string; choice?: RefusalChoice; inherit?: boolean } | undefined, RefusalSettings];
   'quota.settings': [{ reservePercent?: number } | undefined, { reservePercent: number }];
   'insights.settings': [{ enabled?: boolean; retentionDays?: number } | undefined, InsightsSettings];
   'insights.clear': [Empty | undefined, InsightsSettings];

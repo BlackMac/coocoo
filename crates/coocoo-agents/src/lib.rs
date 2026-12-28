@@ -37,6 +37,7 @@ mod own_name;
 mod process;
 mod provider_error;
 mod quota;
+mod refusal;
 mod relay;
 mod relocate;
 mod report;
@@ -155,6 +156,8 @@ pub struct Agents {
     feed_check: tokio::sync::Mutex<()>,
     /// Limits of the model providers and who waits for their end ([`quota`]).
     quota: Arc<quota::Quota>,
+    /// What follows when a model refuses to answer ([`refusal`]).
+    refusals: refusal::Refusals,
     /// Wakes the scheduler when the schedules, the coordinators or the Forum change.
     schedule_wake: Arc<tokio::sync::Notify>,
     /// Every project's coordinator (`coordinators.*`), persisted in `coordinators_file`.
@@ -249,6 +252,7 @@ impl Agents {
             feed: parking_lot::Mutex::new(feed::Feed::load(&paths.data_dir, &host_id)),
             feed_check: tokio::sync::Mutex::new(()),
             quota: Arc::new(quota::Quota::load(&paths.data_dir)),
+            refusals: refusal::Refusals::load(&paths.data_dir),
             schedule_wake: Arc::new(tokio::sync::Notify::new()),
             coordinators: parking_lot::Mutex::new(coordinators),
             coordinators_file,
@@ -473,7 +477,7 @@ impl Agents {
         }
     }
 
-    /// Report a model change (`cause`: user, switch, fallback, respawn); `from` is `None` when
+    /// Report a model change (`cause`: user, switch, fallback, respawn, refusal); `from` is `None` when
     /// the previous model was not known.
     fn record_model_change(&self, agent: &Agent, from: Option<&str>, to: &str, cause: &'static str) {
         self.record_agent(agent, "model.change", |event| {

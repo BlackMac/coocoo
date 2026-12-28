@@ -23,6 +23,12 @@ use crate::Agents;
 use crate::coordinator::{Confirmation, Manages};
 
 const REASON_MISSING: &str = "Not waiting: `reason` is required. Coocoo shows it to the user while you wait: say in a few words of the user's language which result you wait for and what it is for, not the agent's id. Call coocoo_wait again with it.";
+/// `refused` of an agent (`agents.list`) or its output, for the model.
+fn refused(of: &Value) -> Option<Value> {
+    let refused = of.get("refused").filter(|r| r.is_object())?;
+    Some(json!({ "model": refused["model"], "category": refused["category"], "next": crate::refusal::FOR_AGENTS }))
+}
+
 /// `paused` of an agent (`agents.list`) or its output, for the model.
 fn paused(of: &Value) -> Option<Value> {
     let paused = of.get("paused").filter(|p| p.is_object())?;
@@ -221,8 +227,9 @@ impl ToolEnv {
     ) -> Result<(Value, String), HostToolError> {
         const REPORTS: &str = "Coocoo reports to you by itself (a message with its status and final answer) when it has answered this. Tell the user what you handed out and end your turn; do not block in coocoo_wait.";
         const ANSWER: &str = "It handed work to you, so this message is your answer to it: no report comes back.";
+        const REFUSED: &str = "Not read yet: the model of that agent refused its latest turn, so it stands still until the user decides in its chat. The message waits there and goes to it then.";
         const QUEUED: &str = "It is in a turn and reads the message when that ends.";
-        let queued = |result: &Value, next: &str| if result["queued"] == true { format!("{QUEUED} {next}") } else { next.to_owned() };
+        let queued = |result: &Value, next: &str| if result["refused"] == true { format!("{REFUSED} {next}") } else if result["queued"] == true { format!("{QUEUED} {next}") } else { next.to_owned() };
         let agents = self.agents.upgrade().filter(|agents| self.gets_reports(agents));
         let find = |result: &Value| target.or_else(|| result[created].as_str()).map(str::to_owned);
         let Some(agents) = &agents else {
@@ -390,6 +397,9 @@ impl ToolEnv {
                 }
                 if let Some(paused) = paused(a) {
                     entry["paused"] = paused;
+                }
+                if let Some(refused) = refused(a) {
+                    entry["refused"] = refused;
                 }
                 if let Some(role) = a.get("role").filter(|role| !role.is_null()) {
                     entry["role"] = role.clone();
@@ -676,6 +686,9 @@ impl ToolEnv {
         let mut report = json!({ "agentId": id, "status": output["status"], "text": output.get("text") });
         if let Some(paused) = paused(&output) {
             report["paused"] = paused;
+        }
+        if let Some(refused) = refused(&output) {
+            report["refused"] = refused;
         }
         let requests = self.request_views(&output);
         if !requests.is_empty() {
@@ -1143,6 +1156,9 @@ impl ToolEnv {
         }
         if let Some(paused) = paused(&output) {
             report["paused"] = paused;
+        }
+        if let Some(refused) = refused(&output) {
+            report["refused"] = refused;
         }
         if timed_out {
             report["timedOut"] = Value::Bool(true);

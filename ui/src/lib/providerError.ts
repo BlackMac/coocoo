@@ -21,6 +21,8 @@ export interface ProviderError {
   message?: string;
   /** A rate limit or usage quota: another model or a later retry helps. */
   limit: boolean;
+  /** The model's safety filter refused, as hosts up to 0.29 report it. */
+  refusal?: boolean;
   details: ErrorDetail[];
   /** Equal for errors with the same cause (a failed request and its exhausted retries). */
   key: string;
@@ -30,11 +32,12 @@ const RETRIES = /^Retries exhausted:\s*/;
 const ORIGINAL = /^([\s\S]*?)\s*Original error:\s*/;
 const LOG = /^raw-http-request=(.*)$/gm;
 const WAIT = /\s*retry-after-ms=\d+\s*$/;
+const REFUSAL = /^Refusal(?: \(([\w-]+)\))?(?::\s*([\s\S]*))?$/;
 const HTTP = /^(\d{3})\s+([[{][\s\S]*[\]}])$/;
 const RATE = /rate.?limit|too many requests/i;
 const QUOTA = /usage limit|quota|resource.?exhausted|credit balance|billing/i;
 /** Details in display order; the long response body last. */
-const ORDER = ['Retry', 'HTTP status', 'Error type', 'Request ID', 'Request log', 'Response'];
+const ORDER = ['Retry', 'Filter', 'HTTP status', 'Error type', 'Request ID', 'Request log', 'Response'];
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : undefined);
@@ -52,6 +55,14 @@ export function parseError(text: string): ProviderError {
   else if (retries) details.push({ label: 'Retry', value: 'All attempts failed' });
   for (const m of rest.matchAll(LOG)) details.push({ label: 'Request log', value: m[1].trim() });
   rest = rest.replace(LOG, '').replace(WAIT, '').trim();
+
+  const refused = REFUSAL.exec(rest);
+  if (refused) {
+    if (refused[1]) details.push({ label: 'Filter', value: refused[1] });
+    if (refused[2]) details.push({ label: 'Response', value: refused[2] });
+    const filter = refused[1] === 'cyber' ? 'safety filter for cybersecurity' : 'safety filter';
+    return { title: `The model refused to answer: its provider's ${filter} stopped it. This can also happen to harmless work.`, limit: false, refusal: true, details, key: rest.replace(/\s+/g, ' ') };
+  }
 
   let message = rest;
   let status: string | undefined;

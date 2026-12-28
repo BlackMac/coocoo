@@ -687,6 +687,7 @@ impl Agents {
             AgentStatus::Waiting => return end(run, RunOutcome::Skipped, "the coordinator was waiting for an answer"),
             _ if summary.paused.is_some() => return end(run, RunOutcome::Skipped, "the coordinator is paused at a limit of its model provider"),
             AgentStatus::Starting | AgentStatus::Running => return end(run, RunOutcome::Skipped, "the coordinator was busy"),
+            _ if summary.refused.is_some() => return end(run, RunOutcome::Skipped, crate::refusal::RUN_SKIPPED),
             AgentStatus::Idle | AgentStatus::Error | AgentStatus::Hibernated => {}
         }
         let (fleet, improver) = (self.is_fleet_coordinator(&c.agent_id), self.is_improver(&c.agent_id));
