@@ -286,6 +286,7 @@ impl Workspace {
                 let p: PrStateParams = params(p)?;
                 ok(json!({ "state": crate::github::pr_state(&p.url).await? }))
             }
+            "git.change" | "git.pin" | "git.releases" | "git.landed" => self.landing_method(method, p).await,
             "git.prCreate" => {
                 let p: PrCreateParams = params(p)?;
                 ok(self.pr_create(&p.project_id, &p.path, &p.title, &p.body, p.draft, p.base).await?)

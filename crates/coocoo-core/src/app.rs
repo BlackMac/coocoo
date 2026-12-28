@@ -311,12 +311,12 @@ impl App {
             "git" if method == "git.prMerge" => {
                 let merged = self.workspace.dispatch(method, params).await;
                 let agents = self.agents.clone();
-                tokio::spawn(async move { agents.check_needs(true).await });
+                tokio::spawn(async move { tokio::join!(agents.check_needs(true), agents.check_feed(true)) });
                 merged
             }
             "projects" | "git" | "fs" => self.workspace.dispatch(method, params).await,
             "actions" => self.workspace.dispatch_actions(&self.terminals, method, params).await,
-            "agents" | "boards" | "schedules" | "forum" | "needs" | "secrets" | "coordinators" | "fleet" | "improver" | "quota" => self.agents.dispatch(method, params).await,
+            "agents" | "boards" | "schedules" | "forum" | "needs" | "feed" | "secrets" | "coordinators" | "fleet" | "improver" | "quota" => self.agents.dispatch(method, params).await,
             "browser" => self.browser.dispatch(method, params, &caller.sink).await,
             "push" => self.push.dispatch(self, method, params).await,
             "intro" => self.intro_method(method, params).await,

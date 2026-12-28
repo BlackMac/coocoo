@@ -1,5 +1,5 @@
 // Hash routing: `#/`, `#/stats`, `#/workflows`, `#/swarm`, `#/p/<host>/<project>`, `#/a/<host>/<agent>[?at=<ms>]`,
-// `#/forum[/<host>[/<thread>]]`, `#/improver`, `#/settings`, `#/vibe`.
+// `#/forum[/<host>[/<thread>]]`, `#/feed`, `#/improver`, `#/settings`, `#/vibe`.
 
 export type Route =
   | { name: 'overview' }
@@ -10,6 +10,7 @@ export type Route =
   /** `at`: scroll the transcript to this moment (Unix ms), e.g. from a workflow example. */
   | { name: 'agent'; host: string; id: string; at?: number }
   | { name: 'forum'; host?: string; id?: string }
+  | { name: 'feed' }
   | { name: 'improver' }
   | { name: 'settings' }
   /** Full-screen controller view: every agent's state on one display, answers and prompts by voice. */
@@ -24,6 +25,7 @@ function parse(hash: string): Route {
     return { name: 'agent', host: parts[1], id: parts[2], ...(at > 0 ? { at } : {}) };
   }
   if (parts[0] === 'forum') return { name: 'forum', host: parts[1], id: parts[2] };
+  if (parts[0] === 'feed') return { name: 'feed' };
   if (parts[0] === 'improver') return { name: 'improver' };
   if (parts[0] === 'settings') return { name: 'settings' };
   if (parts[0] === 'stats') return { name: 'stats' };
@@ -47,6 +49,8 @@ export function href(route: Route): string {
       return '#/settings';
     case 'forum':
       return ['#/forum', ...[route.host, route.id].filter((x) => x !== undefined).map(encodeURIComponent)].join('/');
+    case 'feed':
+      return '#/feed';
     case 'improver':
       return '#/improver';
     case 'vibe':

@@ -3,6 +3,7 @@
   import { fleet } from '../lib/fleet.svelte';
   import { dateTime } from '../lib/format';
   import { now } from '../lib/clock.svelte';
+  import { byDay, dayName } from '../lib/days';
   import { ui } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import { ArrowUp, Settings, TriangleAlert } from '../lib/icons';
@@ -171,29 +172,12 @@
     older = true;
     void tick().then(see);
   }
-
-  const midnight = (at: number) => new Date(at).setHours(0, 0, 0, 0);
-  function dayName(at: number): string {
-    const days = Math.round((midnight(now.value) - midnight(at)) / 86_400_000);
-    if (days === 0) return 'Today';
-    if (days === 1) return 'Yesterday';
-    return new Date(at).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
-  }
-  function byDay(list: ImproverPost[]) {
-    const days: { day: number; posts: ImproverPost[] }[] = [];
-    for (const p of list) {
-      const day = midnight(p.at);
-      if (days.at(-1)?.day === day) days.at(-1)!.posts.push(p);
-      else days.push({ day, posts: [p] });
-    }
-    return days;
-  }
 </script>
 
 {#snippet days(list: ImproverPost[])}
-  {#each byDay(list) as { day, posts } (day)}
-    <h2 class="day">{dayName(day)}</h2>
-    {#each posts as p (p.id)}
+  {#each byDay(list) as { day, entries } (day)}
+    <h2 class="day">{dayName(day, now.value)}</h2>
+    {#each entries as p (p.id)}
       <Post
         post={p}
         isNew={!!feed?.new.includes(p.id)}

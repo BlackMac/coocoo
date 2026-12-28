@@ -10,6 +10,7 @@ mod fs;
 mod git;
 mod github;
 mod icon;
+mod landed;
 mod load;
 mod persona;
 mod projects;

@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::feed::FeedVisit;
 use crate::types::{FleetHost, FleetRole};
 
 /// What the Improver may do about what it finds.
@@ -46,22 +47,10 @@ pub struct ImproverHome {
     pub next: Option<ImproverNext>,
     /// When the user looks at its feed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub visit: Option<ImproverVisit>,
+    pub visit: Option<FeedVisit>,
     /// It went to another host, with all that belongs to it; its project and chats stay here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gone: bool,
-}
-
-/// The user's latest visit to the feed, on whatever device: looking at it again within half an hour
-/// is the same one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImproverVisit {
-    pub start: i64,
-    pub last: i64,
-    /// When the one before ended.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before: Option<i64>,
 }
 
 /// [`ImproverHome::host`] when Coocoo picks the host.

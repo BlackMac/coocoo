@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
 mod circles;
+mod feed;
 mod improver;
 mod quota;
 mod reports;

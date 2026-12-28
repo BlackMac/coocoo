@@ -1269,7 +1269,7 @@ pub struct CardChange {
 }
 
 /// An agent as remembered on a card: its title at the time, for when it has been deleted since.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRef {
     pub id: String,

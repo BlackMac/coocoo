@@ -54,7 +54,7 @@ mod tests;
 
 pub(crate) use moving::{Handover, Moving};
 use moving::Arrival;
-pub(crate) use store::Store;
+pub(crate) use store::{Store, limit, load_all};
 use store::{MAX_POSTS, MAX_RUNNING, MeasureInput, NewFinding, NewPost};
 
 const DEFAULT_TIMES: [&str; 2] = ["08:00", "18:00"];

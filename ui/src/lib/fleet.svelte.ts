@@ -217,6 +217,11 @@ export class Fleet {
   improverRoles = $derived(latest(namedRoles(this.improvers)));
   /** Counts what changed in the Improver's feed, on any host: the view loads it again. */
   improverChanges = $state(0);
+  /** Posts of the Feed the user has not seen, per host that keeps one (missing: its daemon is too old). */
+  feedNew = $state<Record<string, number>>({});
+  feedUnseen = $derived(Object.values(this.feedNew).reduce((a, b) => a + b, 0));
+  /** Counts what changed in the Feed, on any host: the view loads it again. */
+  feedChanges = $state(0);
   /** Entries of “Needs you” per `host:id`, open and closed today, kept current by `needs.updated`. */
   needs = $state<Record<string, Need>>({});
   /** Per host whose Coocoo knows them: until when dialogs and stopped agents are put off. */
@@ -980,6 +985,9 @@ export class Fleet {
       this.call('improver.get', undefined, host).catch(() => null),
       this.call('needs.list', { closedSince: dayStart(Date.now()) }, host).catch(() => null),
     ]);
+    this.call('feed.list', { limit: 1 }, host)
+      .then((f) => (this.feedNew[host] = f.unseen))
+      .catch(() => delete this.feedNew[host]);
     if (needs) this.needsLater[host] = needs.later;
     else delete this.needsLater[host];
     this.#replace(this.needs, host, needs?.needs ?? [], (n) => n.id);
@@ -1171,6 +1179,10 @@ export class Fleet {
       this.improverChanges++;
     });
     for (const event of ['improver.post', 'improver.order'] as const) c.on(event, () => this.improverChanges++);
+    c.on('feed.changed', ({ unseen }, host) => {
+      this.feedNew[host] = unseen;
+      this.feedChanges++;
+    });
     c.on('needs.updated', ({ need, alert, later }, host) => {
       if (later) this.needsLater[host] = later;
       if (!need) return;

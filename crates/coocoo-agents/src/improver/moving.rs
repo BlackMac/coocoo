@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use coocoo_proto::util::{new_id, read_json, write_json_atomic};
 use coocoo_proto::{
-    AUTOMATIC, HostChoice, HostInfo, ImproverHost, ImproverHosts, ImproverMove, ImproverMoveState, ImproverNext, ImproverFeed, FeedCopy, ImproverSeat, ImproverVisit, LoadHistory,
+    AUTOMATIC, HostChoice, HostInfo, ImproverHost, ImproverHosts, ImproverMove, ImproverMoveState, ImproverNext, ImproverFeed, FeedCopy, ImproverSeat, FeedVisit, LoadHistory,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLockReadGuard;
@@ -56,7 +56,7 @@ pub(crate) struct Bundle {
     #[serde(default)]
     round: Option<ImproverRound>,
     #[serde(default)]
-    visit: Option<ImproverVisit>,
+    visit: Option<FeedVisit>,
     times: Vec<String>,
     timezone: String,
     #[serde(default)]
@@ -175,7 +175,7 @@ pub(super) struct Arrival {
     pub id: String,
     pub agent_ids: Vec<String>,
     pub round: Option<ImproverRound>,
-    pub visit: Option<ImproverVisit>,
+    pub visit: Option<FeedVisit>,
     pub name: Option<String>,
     /// For the chat, and for its first prompt.
     pub notice: String,

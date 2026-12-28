@@ -7,7 +7,7 @@
   import { track } from '../lib/track';
   import { actionDisabled, actionIcon, actionRun, actionsFor, type ActionContext, showRun, startAction } from '../lib/actions';
   import { worktreeOf } from '../lib/git.svelte';
-  import { Bot, CornerDownLeft, FolderGit2, Gamepad2, LayoutDashboard, MessagesSquare, Moon, Plus, Search, Server, Settings, Sprout, Waypoints } from '../lib/icons';
+  import { Bot, CornerDownLeft, FolderGit2, Gamepad2, LayoutDashboard, MessagesSquare, Newspaper, Moon, Plus, Search, Server, Settings, Sprout, Waypoints } from '../lib/icons';
   import StatusDot from './StatusDot.svelte';
 
   let { onnew }: { onnew: () => void } = $props();
@@ -32,6 +32,7 @@
     const out: Entry[] = [
       { id: 'a:new', group: 'Actions', label: 'New agent', hint: 'N', icon: Plus, run: onnew },
       { id: 'a:ov', group: 'Actions', label: 'Go to overview', hint: 'G O', icon: LayoutDashboard, run: () => router.go({ name: 'overview' }) },
+      { id: 'a:feed', group: 'Actions', label: 'Feed', icon: Newspaper, run: () => router.go({ name: 'feed' }) },
       { id: 'a:swarm', group: 'Actions', label: 'Swarm', icon: Waypoints, run: () => router.go({ name: 'swarm' }) },
       { id: 'a:forum', group: 'Actions', label: 'Forum', icon: MessagesSquare, run: () => router.go({ name: 'forum' }) },
       ...(fleet.improverShown ? [{ id: 'a:improver', group: 'Actions' as const, label: 'Improver', icon: Sprout, run: () => router.go({ name: 'improver' }) }] : []),

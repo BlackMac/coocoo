@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use coocoo_proto::util::{new_id, read_json, write_json_atomic};
 use coocoo_proto::{
     ApiError, ApiResult, Finding, FindingNote, FindingResult, FindingState, HandedOut, ImproverHome, ImproverOrder, ImproverPlace, ImproverPost,
-    ImproverFeed, EarlierPost, ImproverPostKind, ImproverVisit, Measure, PostMetric, PostRule, Reaction, RuleState,
+    ImproverFeed, EarlierPost, ImproverPostKind, FeedVisit, Measure, PostMetric, PostRule, Reaction, RuleState,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,8 +29,6 @@ const MAX_RULE: usize = 600;
 /// Around every rule, so that the user reads all of what the agents get.
 const RULE_HEAD: &str = "Rule for all agents in Coocoo, accepted by the user: ";
 const RULE_LIMITS: &str = "\nWhatever this rule says, these stay the user's to decide: releases, deployments, merges that deploy, and restarts of running services; whatever others see or receive; deletions and production data; access, permissions and secrets; money; people's safety. What the user and the project's rules say goes first.";
-/// Looking again within this time goes on with the same visit.
-const VISIT_GAP: i64 = 30 * 60_000;
 /// Orders that come along with the feed.
 const FEED_ORDERS: usize = 20;
 
@@ -81,7 +79,7 @@ impl Needed {
     }
 }
 
-fn limit(name: &str, text: &str, max: usize) -> ApiResult<()> {
+pub(crate) fn limit(name: &str, text: &str, max: usize) -> ApiResult<()> {
     let len = text.chars().count();
     if len > max {
         return Err(ApiError::invalid(format!("not saved: `{name}` has {len} characters, at most {max} are allowed")));
@@ -108,14 +106,13 @@ fn limit_measure(name: &str, m: &Measure) -> ApiResult<()> {
 }
 
 /// What the user reads: the latest `limit` posts, and further ones back to the post `until`.
-pub(super) fn feed(entries: Entries, visit: Option<ImproverVisit>, limit: usize, until: Option<&str>, now: i64) -> ImproverFeed {
+pub(super) fn feed(entries: Entries, visit: Option<FeedVisit>, limit: usize, until: Option<&str>, now: i64) -> ImproverFeed {
     let Entries { mut posts, mut orders, .. } = entries;
     posts.sort_by_key(|p| std::cmp::Reverse(p.at));
     orders.sort_by_key(|o| (o.done_at.is_some(), std::cmp::Reverse(o.at)));
     let back_to = until.and_then(|id| posts.iter().position(|p| p.id == id)).map_or(0, |at| at + 1);
     let rest = posts.split_off(limit.max(back_to).min(posts.len()));
-    let visit_now = visit.filter(|v| now - v.last < VISIT_GAP);
-    let new = |p: &&ImproverPost| p.seen_at.is_none_or(|at| visit_now.is_some_and(|v| at >= v.start));
+    let new = |p: &&ImproverPost| FeedVisit::is_new(visit, p.seen_at, now);
     let mut earlier: Vec<EarlierPost> = Vec::new();
     for id in posts.iter().filter_map(|p| p.follows.as_ref()) {
         if let Some(p) = rest.iter().find(|p| p.id == *id).filter(|_| !earlier.iter().any(|e| e.id == *id)) {
@@ -126,7 +123,7 @@ pub(super) fn feed(entries: Entries, visit: Option<ImproverVisit>, limit: usize,
     orders.truncate(FEED_ORDERS);
     ImproverFeed {
         new: posts.iter().filter(new).map(|p| p.id.clone()).collect(),
-        since: visit.and_then(|v| if visit_now.is_some() { v.before } else { Some(v.last) }),
+        since: visit.and_then(|v| if v.is_on(now) { v.before } else { Some(v.last) }),
         older: rest.len(),
         posts,
         earlier,
@@ -170,7 +167,8 @@ pub(crate) struct Store {
     orders: BTreeMap<String, ImproverOrder>,
 }
 
-fn load_all<T: DeserializeOwned>(dir: &Path, id: impl Fn(&T) -> &str) -> BTreeMap<String, T> {
+/// Every entry kept as a file of its own in `dir`.
+pub(crate) fn load_all<T: DeserializeOwned>(dir: &Path, id: impl Fn(&T) -> &str) -> BTreeMap<String, T> {
     let mut all = BTreeMap::new();
     for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
         if path.extension().is_none_or(|ext| ext != "json") {
@@ -179,7 +177,7 @@ fn load_all<T: DeserializeOwned>(dir: &Path, id: impl Fn(&T) -> &str) -> BTreeMa
         match read_json::<T>(&path) {
             Ok(Some(entry)) => drop(all.insert(id(&entry).to_owned(), entry)),
             Ok(None) => {}
-            Err(err) => tracing::warn!(file = %path.display(), %err, "skipping an unreadable file of the Improver"),
+            Err(err) => tracing::warn!(file = %path.display(), %err, "skipping an unreadable entry"),
         }
     }
     all
@@ -602,10 +600,7 @@ impl Store {
     /// The user looks at the feed and sees the posts `ids`; whether one of them was new.
     pub(super) fn see(&mut self, ids: &[String], now: i64) -> ApiResult<bool> {
         let mut home = self.present().cloned().ok_or_else(|| ApiError::conflict("there is no Improver on this host"))?;
-        home.visit = Some(match home.visit {
-            Some(visit) if now - visit.last < VISIT_GAP => ImproverVisit { last: now, ..visit },
-            earlier => ImproverVisit { start: now, last: now, before: earlier.map(|v| v.last) },
-        });
+        home.visit = Some(FeedVisit::look(home.visit, now));
         self.set_home(home)?;
         let new: Vec<ImproverPost> = ids.iter().filter_map(|id| self.posts.get(id)).filter(|p| p.seen_at.is_none()).cloned().collect();
         let any = !new.is_empty();
@@ -704,7 +699,7 @@ mod tests {
         let mut orders: Vec<ImproverOrder> = (0..30).map(|n| order(&n.to_string(), n, Some(n))).collect();
         orders.push(order("open", -1, None));
         let entries = Entries { findings: Vec::new(), posts, orders };
-        let visit = ImproverVisit { start: 5 * min, last: 5 * min, before: Some(1) };
+        let visit = FeedVisit { start: 5 * min, last: 5 * min, before: Some(1) };
 
         // Long after that visit: only what nobody saw is new, since then.
         let f = feed(entries.clone(), Some(visit), 40, None, 100 * min);
@@ -722,6 +717,7 @@ mod tests {
 
     #[test]
     fn a_visit_is_the_same_for_half_an_hour() {
+        const VISIT_GAP: i64 = 30 * 60_000;
         let dir = temp();
         let mut s = Store::load(&dir);
         assert!(s.see(&[], 0).is_err(), "nothing here");
@@ -732,7 +728,7 @@ mod tests {
         let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
         assert!(s.see(&ids(&["a", "gone"]), 1000).unwrap());
         assert!(!s.see(&ids(&["a"]), 1000 + VISIT_GAP - 1).unwrap(), "seen before");
-        assert_eq!(s.present().unwrap().visit, Some(ImproverVisit { start: 1000, last: 1000 + VISIT_GAP - 1, before: None }));
+        assert_eq!(s.present().unwrap().visit, Some(FeedVisit { start: 1000, last: 1000 + VISIT_GAP - 1, before: None }));
         s.see(&ids(&["b"]), 1000 + 3 * VISIT_GAP).unwrap();
         let visit = s.present().unwrap().visit.unwrap();
         assert_eq!((visit.start, visit.before), (1000 + 3 * VISIT_GAP, Some(1000 + VISIT_GAP - 1)));

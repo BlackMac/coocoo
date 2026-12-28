@@ -21,5 +21,7 @@
 - **Rollout on homebase** (this host): put the binary from the release's `coocoo-linux-x86_64.tar.gz` at
   `~/.local/bin/coocoo` (`mv`, old one as `coocoo.prev`), then `systemctl --user restart coocoo`, only when no
   other agent is starting, running or waiting: a restart interrupts all of them, you included.
+- **Feed** (`feed.*`): Coocoo's own entries appear with a normal release, not with a pre-release. `gh auth status`
+  without `--active` takes a minute on homebase (a second login is locked away).
 - **Shared checkout**: other agents may work here at the same time. Commit only your own changes.
 - **Style**: the user writes German; UI texts, code comments and docs are English.

@@ -1267,6 +1267,27 @@ impl ToolEnv {
         Ok(HostToolOutput::Text(crate::needs::tool_text(&done, &open)))
     }
 
+    /// `coocoo_feed`: what is finished, for the user's Feed.
+    fn feed(&self, args: Map<String, Value>) -> ToolResult {
+        let action = str_arg(&args, "action").unwrap_or_else(|| "post".to_owned());
+        let method = match action.as_str() {
+            "post" => "feed.add",
+            "withdraw" => "feed.withdraw",
+            "live" => "feed.live",
+            "list" => "feed.mine",
+            other => return Err(err(format!("unknown action `{other}` (post, withdraw, live, list)"))),
+        };
+        // Some models fill every field: an empty one says nothing.
+        let empty = |v: &Value| v.is_null() || *v == "" || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(Map::is_empty);
+        let params: Map<String, Value> = args.into_iter().filter(|(key, value)| key != "action" && !empty(value)).collect();
+        let done = self.call(None, method, Value::Object(params))?;
+        Ok(match action.as_str() {
+            "post" => HostToolOutput::Text(crate::feed::tool_text(&done)),
+            "withdraw" => HostToolOutput::Text("Taken back.".to_owned()),
+            _ => text(&done),
+        })
+    }
+
     /// `coocoo_secret_request`: the user types the value into a dialog; the agent only learns
     /// where it went.
     fn secret_request(&self, args: Map<String, Value>, ctx: &HostToolContext) -> ToolResult {
@@ -1483,6 +1504,20 @@ impl ToolEnv {
             if let Some(value) = done.get(key).filter(|v| !v.is_null()) {
                 report[key] = value.clone();
             }
+        }
+        // The card is done, whatever becomes of the entry.
+        if let Some(Value::Object(mut entry)) = args.get("feed").cloned().filter(|f| f.as_object().is_some_and(|f| !f.is_empty())) {
+            entry.insert("cardId".to_owned(), args["cardId"].clone());
+            for (key, value) in [("commit", done.pointer("/commit/sha")), ("pr", done.pointer("/pullRequest/url"))] {
+                if let Some(value) = value.filter(|v| v.is_string()) {
+                    entry.insert(key.to_owned(), value.clone());
+                }
+            }
+            report["feed"] = match self.feed(entry) {
+                Ok(HostToolOutput::Text(said)) => json!(said),
+                Ok(_) => Value::Null,
+                Err(error) => json!(format!("{error}. The card is done; put it in with coocoo_feed")),
+            };
         }
         Ok(text(&report))
     }
@@ -2421,7 +2456,8 @@ Without a column the card goes to the bottom of todo: use that only for work the
                     "commitMessage": { "type": "string", "description": "Describes the change; defaults to the card title." },
                     "note": { "type": "string", "description": format!("Short summary of what was done, shown on the card; at most {MAX_BODY} characters.") },
                     "prTitle": { "type": "string", "description": "Pull request title, when the board opens pull requests; defaults to the card title." },
-                    "prBody": { "type": "string", "description": "Pull request description (Markdown: what changed and why), when the board opens pull requests; defaults to the card, its goal and the commits." }
+                    "prBody": { "type": "string", "description": "Pull request description (Markdown: what changed and why), when the board opens pull requests; defaults to the card, its goal and the commits." },
+                    "feed": { "type": "object", "description": "For the user's Feed, when the user notices the change: `kind`, `title` and the rest as in coocoo_feed.", "properties": feed_props(), "required": ["kind", "title"], "additionalProperties": false }
                 },
                 "required": ["cardId"],
                 "additionalProperties": false
@@ -2601,6 +2637,13 @@ Without a column the card goes to the bottom of todo: use that only for work the
                 }),
             ),
             |env, args, _| env.needs_you(args),
+        ));
+        tools.push(tool(
+            "coocoo_feed",
+            "Feed",
+            FEED_DOC,
+            feed_schema(),
+            |env, args, _| env.feed(args),
         ));
     }
     if forum {
@@ -2979,6 +3022,64 @@ The `reason` of `wait` and `coocoo_wait` is what the user sees while you wait: n
 When you need a secret (API key, token, password, private key), never ask for it in the chat or with `ask`: call `coocoo_secret_request`, which hands it to you as an env var without showing you the value. \
 Never print, echo, log or re-encode (base64, hex, substrings) a secret's value, also not from env vars or .env files. \
 A later task in this chat may start in a fresh session that does not see this conversation: when you learn something about the project that later work needs (how to build, test and deploy it, conventions, what the user prefers), add it in a few words to `AGENTS.md` in the project root, which every session reads, and keep that file short.")
+}
+
+const FEED_DOC: &str = "The user's Feed: what is finished in all projects, for people who know the project but not its code. Post once your work is committed; nobody sees it before it is merged, released or live, as the project's rule says, and Coocoo finds that out by itself, also when you are gone. \
+`feature`: the user can do something they could not do before, or it is clearly different; the text says in two to four plain sentences what they have of it, best with a picture or a small table. `small`: a fix or polish in one line. Internal work (refactoring, tests, tidying up) not at all. \
+One matter is one entry: change yours with its `id` instead of adding another, also for what you improve later. No jargon, no commit messages. Claim only what you checked: say what is different, not that it works where nobody tried. \
+Nothing private in texts and pictures: no secrets, logins, addresses in the home network, chats or personal data. Take pictures that exist (a screenshot, a simple drawing), never an invented screenshot. \
+`live`: you brought the project where it is used and checked there that it runs; that shows what waits for it. `withdraw`: it was taken out again, or is wrong. `list`: what waits and what is shown of your project.";
+
+/// The content of an entry, for `coocoo_feed` and `kanban_done`.
+fn feed_props() -> Value {
+    json!({
+        "kind": { "type": "string", "enum": ["feature", "small"] },
+        "title": { "type": "string", "description": "In the user's language: what is there now. `feature`: at most 80 characters; `small`: the whole line, at most 140." },
+        "text": { "type": "string", "description": "feature: two to four sentences, at most 600 characters, plain text." },
+        "table": {
+            "type": "object",
+            "description": "feature: a small comparison, e.g. before and now. At most 4 columns and 8 rows.",
+            "properties": {
+                "head": { "type": "array", "items": { "type": "string" } },
+                "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } }
+            },
+            "required": ["head", "rows"],
+            "additionalProperties": false
+        },
+        "images": {
+            "type": "array",
+            "maxItems": 3,
+            "description": "feature: files (PNG, JPEG, WebP, SVG; at most 5 MiB each).",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute or relative to your working directory." },
+                    "alt": { "type": "string", "description": "What it shows, in a few words." }
+                },
+                "required": ["path", "alt"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+fn feed_schema() -> Value {
+    let mut schema = json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["post", "withdraw", "live", "list"], "description": "Default: post." },
+            "id": { "type": "string", "description": "post: the entry to change, what you leave out stays; withdraw: the entry." },
+            "commit": { "type": "string", "description": "post: the commit that completes the work, when it is not what you have checked out; live: the commit that is live, the same." },
+            "pr": { "type": "string", "description": "post: address of its GitHub pull request; Coocoo finds that of your branch by itself." },
+            "another": { "type": "boolean", "description": "post: this is about something else than the post that Coocoo names for the same card or branch." },
+            "checked": { "type": "string", "description": "live: how you saw that it runs there, one sentence." }
+        },
+        "additionalProperties": false
+    });
+    if let (Some(all), Value::Object(entry)) = (schema["properties"].as_object_mut(), feed_props()) {
+        all.extend(entry);
+    }
+    schema
 }
 
 const NEEDS_DOC: &str = "The user's list “Needs you”: decisions and tasks of all projects in one place. Add what still needs the user when you end your turn: a decision (offer answers and recommend one) or a to-do only they can do. It stays until it is settled, survives restarts, and the answer comes back to you as a message. \

@@ -80,7 +80,12 @@ pub(crate) async fn run(cwd: &Path, args: &[&str], stdin: Option<&str>) -> ApiRe
 
 /// Whether `gh` is installed and logged in to github.com.
 async fn probe(cwd: &Path) -> GhState {
-    match run(cwd, &["auth", "status", "--hostname", "github.com"], None).await {
+    // Only the account in use: another one whose login is locked away can take a minute.
+    let mut asked = run(cwd, &["auth", "status", "--active", "--hostname", "github.com"], None).await;
+    if asked.as_ref().is_ok_and(|out| !out.ok && out.error_text().contains("unknown flag")) {
+        asked = run(cwd, &["auth", "status", "--hostname", "github.com"], None).await;
+    }
+    match asked {
         Ok(out) if out.ok => GhState::Ready,
         Ok(_) => GhState::LoggedOut,
         Err(err) if err.code == "unavailable" && err.message.contains("not installed") => GhState::Missing,

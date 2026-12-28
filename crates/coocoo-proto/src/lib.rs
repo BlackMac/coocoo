@@ -5,6 +5,7 @@
 //! - [`bus`]: in-process event fan-out ([`Emitter`]) and per-connection sinks ([`ConnSink`]).
 //! - [`ApiError`]: the only error type that crosses a subsystem boundary.
 //! - [`Orchestrator`]: routed calls back into the daemon (local or peer host).
+//! - [`feed`]: what is finished in the projects (`feed.*`).
 //! - [`improver`]: what belongs to the Improver (settings, findings, posts, orders).
 //! - [`insights`]: the usage log contract (events, agent ledger, who caused a request).
 //! - [`paths`], [`util`]: storage locations, atomic JSON persistence, ids, clocks.
@@ -17,6 +18,7 @@
 pub mod bus;
 pub mod cgroup;
 pub mod error;
+pub mod feed;
 pub mod improver;
 pub mod insights;
 pub mod orchestrator;
@@ -28,6 +30,7 @@ pub mod wire;
 
 pub use bus::{ConnSink, Emitter};
 pub use error::{ApiError, ApiResult};
+pub use feed::*;
 pub use improver::*;
 pub use orchestrator::Orchestrator;
 pub use paths::Paths;

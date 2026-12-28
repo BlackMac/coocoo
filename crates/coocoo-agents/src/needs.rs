@@ -230,7 +230,7 @@ impl Needs {
 }
 
 /// `text` on one line: no control characters, and none that reorder what follows.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let hidden = |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
     let text: String = text.chars().filter(|c| !hidden(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -259,7 +259,7 @@ fn clean_link(link: &str) -> ApiResult<String> {
 }
 
 /// The address of a GitHub pull request in its shortest form.
-fn clean_pr(url: &str) -> ApiResult<String> {
+pub(crate) fn clean_pr(url: &str) -> ApiResult<String> {
     let bad = || ApiError::invalid("not stored: `pr` must be the address of a GitHub pull request, like https://github.com/owner/repo/pull/12");
     let rest = url.trim().strip_prefix("https://github.com/").ok_or_else(bad)?;
     let mut parts = rest.split(['/', '?', '#']);

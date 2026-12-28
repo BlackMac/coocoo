@@ -59,6 +59,8 @@ export type Dialog =
   | { kind: 'schedule'; hostId: string; projectId: string; scheduleId?: string }
   /** Set up or change a project's coordinator. */
   | { kind: 'coordinator'; hostId: string; projectId: string }
+  /** From when on finished work of each project appears in the Feed. */
+  | { kind: 'feed' }
   /** The Improver: on, off and its settings. */
   | { kind: 'improver' }
   /** The introduction of a feature, by its name (the usage log says so too). */

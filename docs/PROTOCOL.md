@@ -151,6 +151,10 @@ upstream, ≤ 8 in parallel) and `git.prStatus` — never on watcher or turn ref
 | `git.resetToBase` | `{ projectId, path }` | `{ ok: bool, output: String }` — `git reset --keep <base>` in the linked worktree at `path` (base = the main worktree's branch), then `git branch --unset-upstream` when the upstream is gone. `conflict` on a detached HEAD, with uncommitted files, conflicts or an operation in progress, or when the branch has changes not in the base (`baseAhead` > 0 without `changesInBase`) |
 | `git.push` | `{ projectId, path }` | `{ ok: bool, output: String, rejected: bool }` — pushes the branch checked out in the worktree containing `path`: to its upstream, or without one with `-u` to `<remote>/<branch>` (`GitInfo.remote`). Never forces; `rejected` = refused as non-fast-forward. Same environment and 60 s limit as `git.fetch`. `conflict` on a detached HEAD or without a remote |
 | `git.outgoing` | `{ projectId, path }` | `CommitInfo[]` (newest first, ≤ 200) — what `git.push` would send: `@{upstream}..HEAD`, else the commits no branch of the remote has |
+| `git.change` | `{ projectId, cwd, commit? }` | `{ commit, branch?, main, dirty }` — what a worktree of the project has checked out (or `commit`), whether that is the main branch, and whether anything is not committed |
+| `git.pin` | `{ projectId, id, commit? }` | `{}` — keeps a commit by a ref `refs/coocoo/feed/<id>`; without `commit` lets go of it |
+| `git.landed` | `{ projectId, changes: { id, commit, branch?, pr?, since, landed? }[], target?, releases? }` | `Landing[]` = `{ id, commit? (what brought it into the main branch, or into the commit `target`), reverted, mergedAt?, pr?, dropped (its pull request was closed), release?: { version, url } }` — fetches the main branch first; see `feed` |
+| `git.releases` | `{ projectId }` | `{ git, remote?, github?, latest?: { version, at } }` — the latest release on GitHub that is no pre-release; an error when GitHub cannot be asked |
 | `git.prCreate` | `{ projectId, path, title, body?, draft?: bool, base? }` | `PullRequestInfo` — pushes first when the branch has no upstream (or it is gone) or unpushed commits, then `gh pr create --base <base> --head <branch>` (body via stdin); `base` defaults to the main worktree's branch. `unavailable` without a usable `gh`, `conflict` when the remote is not on GitHub, the push fails or `gh` refuses (e.g. a PR exists already) |
 | `git.prStatus` | `{ projectId, path }` | `PullRequestInfo \| null` — looks the branch's pull request up now (`gh pr list --head <branch> --state all`) and emits `project.updated` with it |
 | `git.prState` | `{ url }` | `{ state: "open" \| "closed" \| "merged" }` — of any GitHub pull request `gh` can read; `unavailable` without `gh` or its login |
@@ -600,6 +604,66 @@ a client shows them without Markdown or images, and a link with where it leads.
 - Hosts up to 0.26 answer `unknown_method`: a client shows their dialogs and stopped agents and says so.
 - Usage log: `needs.add/answer/close/reopen/snooze/calm` (`meta.kind`, `urgent`, `why`, and for an answer
   `recommended`: whether it was the recommended one), without any text.
+
+### feed — `coocoo-agents` (what is finished in the projects)
+Agents tell in an entry what their finished work changes for the user. It waits, seen by nobody, until
+the change is there by the project's rule; the daemon finds that out by itself, without a model and also
+when the agent is gone. Each host keeps the entries of its own projects in `<data_dir>/feed/`
+(`entries/<id>.json`, `images/<id>/`, `settings.json`); a client reads every host and shows one list.
+
+`FeedEntry` = `{ id, hostId, projectId, projectName, kind: "feature" | "small", title, text?, table?: {
+head, rows }, images?: { name, alt, width, height }[], at, by: FeedRule, ref? ("#12", a version), url?,
+change?, seenAt?, takenBackAt? }`. A `feature` is a post, a `small` change one line (`title` only). All
+texts are plain text. `at` is since when it is there. `change` is the change itself, the same on every
+host (address of its pull request, else the commit that brought it): of several hosts' posts about one
+change of a project a client shows the earliest, of lines the same words once.
+
+`FeedRule`, per project:
+
+| Rule | There when |
+|---|---|
+| `merged` | it is in the main branch, the remote's if there is one. `at`: when its pull request was merged, else when Coocoo saw it |
+| `released` | a published GitHub release that is no pre-release has it. `at`: when Coocoo saw that, as GitHub does not say when a pre-release became a normal one |
+| `live` | whoever brought the project where it is used said so and how they checked it (`feed.live`), and that commit has it |
+| `done` | its agent says so |
+
+Coocoo suggests `released` when the latest normal release on GitHub is at most 45 days old, `done`
+without git, else `merged`; the user chooses. That merging does not deliver a project (`live`) cannot be
+seen, so it is never suggested. While GitHub cannot be asked and nothing is chosen, entries wait.
+
+| Method | Who | Params | Result |
+|---|---|---|---|
+| `feed.list` | user | `{ limit? (100, ≤ 1000) }` | `{ entries (the latest first), older: n, new: id[] (new in this visit, as in the Improver's feed), unseen: n (posts, not lines) }` |
+| `feed.image` | user | `{ id, name }` | `{ mime, data (base64) }` — PNG, JPEG, WebP or SVG |
+| `feed.seen` | user | `{ ids }` | `{}` — the user has these on the screen |
+| `feed.check` | user | `{}` | `{}` — looks at what waits, at most once a minute |
+| `feed.projects` | user | – | `{ projectId, rule, suggested: FeedRule, why }[]` |
+| `feed.setRule` | user | `{ projectId, rule }` | the changed one; what waits is looked at again |
+| `feed.add` | agents | `{ kind, title (≤ 80 characters; small: 140), text? (≤ 600; a feature needs it), table? (2–4 columns, ≤ 8 rows), images?: { path, alt }[] (≤ 3, ≤ 5 MiB each), commit?, pr?, cardId?, another? }`, or `{ id, … }` with what changes | `{ id, shown, rule }` |
+| `feed.withdraw` | agents | `{ id }` | `{ id }` — what waits goes, what is shown is marked `takenBackAt` |
+| `feed.live` | agents | `{ commit?, checked }` | `{ rule, shown: title[], waiting: title[] }` |
+| `feed.mine` | agents | – | `{ rule, waiting, shown }` of the agent's project |
+
+- **When it is looked at**: after `feed.add`, `feed.setRule`, `feed.live`, `feed.check` and `git.prMerge`, 20 s after a
+  start and every 15 minutes. `git.landed` fetches the main branch and finds the change there: its pull
+  request (named, or that of its branch) merged there, its commit, or one with the same changes after a
+  squash or rebase. An open pull request never counts. One closed without a merge removes the entry,
+  unless the change is there anyway; so do 90 days without getting anywhere. A squash without a pull request that was
+  also rewritten is not recognized: the entry waits.
+- **Taken back**: for 30 days Coocoo looks once an hour whether a commit in the main branch reverts it
+  (`This reverts commit …` or `Reverts owner/repo#12` in its message), for `released` whether a release
+  without it is out. A revert of the revert brings it back.
+- **One matter, one entry**: `conflict`, naming the entry there is, for the same title, and for a second
+  post about the same card, pull request or branch unless `another` is set. Changing an entry that waits
+  ties it to the commit of now; one that is shown stays where it is and is not new again.
+- **Refused**: work with changes that are not committed (unless `commit` names it) and addresses of
+  private networks (IPv4). Values of secrets that the project or the agent's process knows are masked, in SVG too; EXIF,
+  XMP and comments are taken out of pictures. What a picture shows is not checked.
+- `git.change`, `git.pin`, `git.landed` and `git.releases` do the part that needs git and `gh`. They
+  keep refs of their own in the repository: `refs/coocoo/feed/<id>` (the commit of what waits, so that it
+  outlives its branch) and `refs/coocoo/releases/<tag>`.
+- Tool: `coocoo_feed` (`action`: post, withdraw, live, list), and `feed` in `kanban_done`; not for the
+  Improver. No pushes, nothing in “Needs you”. Usage log: `feed.add`, `feed.shown` (`meta.kind`).
 
 ### coordinators — `coocoo-agents` (one coordinating agent per project)
 Stored per host in `<data_dir>/coordinators.json`. A project's `Coordinator` (`projectId`,
@@ -1338,7 +1402,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   user/switch/fallback/respawn), `retry.start`/`retry.end`, `compaction`, `agent.crash`,
   `agent.hibernate`, `agent.resume`, `context.fresh`, `context.keep`, `command.refused`,
   `fleet.role`, `improver.role`, `prompt.daemon` (a prompt Coocoo itself sent: reports, schedules, rounds, cards,
-  restarts, notices; `meta.chars`), `forum.*` (see `forum`), `needs.*` (see `needs`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
+  restarts, notices; `meta.chars`), `forum.*` (see `forum`), `needs.*` (see `needs`), `feed.*` (see `feed`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
 - **Client events** (`insights.track`): `ui.route`, `ui.tab`, `ui.panel`, `ui.palette.open|run`,
   `ui.shortcut`, `ui.dialog.open|submit|cancel`, `ui.slash`, `ui.model.open|pick`, `ui.context`,
   `ui.leave`, `ui.return`, `ui.example`.
@@ -1419,6 +1483,7 @@ are shown in, with `Connection-Allowlist: ()`, which blocks all connections in b
 | `improver.finding` / `improver.post` / `improver.order` | `Finding` / `ImproverPost` / `ImproverOrder` — new or changed | all |
 | `quota.updated` | `{ provider, until, agents: title[], over, low?, pool? }` — a provider's limit pauses the agents of this host until then (Unix ms), or (`over`) they go on; `low`: nobody is paused, but less than 10 % is left of a window of days (`pool`: of these models only), see “Exhausted quota” | all |
 | `quota.changed` | `{}` — what this host knows about limits changed: a linked host asks with `quota.exchange` | all |
+| `feed.changed` | `{ unseen: n }` — what the Feed of this host shows changed, or the user saw something of it | all |
 | `needs.updated` | `{ need?, alert?, later? }` — an entry of “Needs you” was added, changed or closed (`alert`: it just became urgent), or the whole `later` map changed | all |
 | `forum.thread` | `ForumThread` without its replies — opened, answered, renewed or closed | all |
 | `forum.removed` | `{ id }` — the user deleted the thread | all |
@@ -1498,7 +1563,7 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   `kanban_list`, `kanban_add` (suggestions go to the inbox, work the user asked for to todo; also problems with the task or environment in unattended runs; `topic` for recurring cards, see `boards.cardAdd`), `kanban_edit` (title and/or body of a card), `kanban_move`, `kanban_delete` (inbox cards only), `kanban_done`, `kanban_refine` (attach a refinement with mocks, see `boards.refinementSave`) for the board of the agent's project, `kanban_importers`, `kanban_importer_save` (create/change a script or feed importer; runs it once and reports the result), `kanban_importer_delete` for its inbox importers (agents cannot create or change `command` importers),
   `coocoo_schedules`, `coocoo_schedule_save` (create/change a scheduled run of the agent's project: `cron` or `at` as an ISO 8601 date-time, read in `timezone` without an offset; `agentId: "self"` targets the agent itself) and `coocoo_schedule_delete`,
   `coocoo_forum` (search, list and read the host's Forum) and `coocoo_forum_post` (`action`: post, reply, claim, release, close), unless the Forum is off for the project (see `forum`),
-  `coocoo_needs_you` (the user's list “Needs you”, see `needs`; not for the Improver), and
+  `coocoo_needs_you` (the user's list “Needs you”, see `needs`; not for the Improver), `coocoo_feed` (what is finished, see `feed`; not for the Improver), and
   `coocoo_secret_request` (ask the user for a secret without seeing it, see `secrets`);
 - passes `--append-system-prompt` telling the agent it runs in Coocoo, to call `coocoo_task_summary` first whenever it starts a new task (the first time with a `title`, except coordinators), to get secrets only through `coocoo_secret_request` and never print or re-encode them, and to note what later work needs to know about the project (build, test, deploy, conventions, the user's preferences) briefly in `AGENTS.md` in the project root, which omp loads into every session, since a later task may start in a fresh session (“Fresh context”); while the Forum is on for the project, when to use it (see `forum`); when other agents (not archived) work in the same working copy (the same directory, or within one project's checkout one inside the other; worktrees are separate), it also lists them (title, id, status, task; at most 10) with the rules for shared work (don't revert, stash, reset or reformat their changes, commit only your own, don't switch the branch, coordinate with `coocoo_send`). Agents already in that working copy are told when a new one is created (except the one that started it, its `parentId`: its `coocoo_spawn` result says so): as an `aside` while in a turn, else at the start of their next turn (never woken for it); a process that starts gets the current list instead;
 - enables `set_ask_dialog` and surfaces omp `extension_ui_request`s as `UiRequest`s. omp ≥ 19's `ask` tool sends `method: "form"` with the agent's HTML `<form>` (`payload.html`); clients render it from an allowlist (no scripts, styles or event handlers; an `<img src>` from another address only after a tap), add the "Other" answer omp promises for radio and checkbox groups, and answer with `{ data }` by control name (string, number for `type=number`, string array for checkbox groups and multi-selects; unchecked radios and lone checkboxes omitted) or `{ cancelled: true }`. A `<booldeck>` of yes/no `<card name>`s (omp ≥ 19.4) is rendered as one block per card with its two answers (the deck's or card's `yes`/`no` labels) and answered with a boolean per card name, skipped cards omitted. A `select` that is a tool approval carries `approval: true` (omp ≥ 19.5.1);

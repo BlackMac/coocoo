@@ -18,6 +18,7 @@
   import CoordinatorDialog from './components/CoordinatorDialog.svelte';
   import ImproverDialog from './components/ImproverDialog.svelte';
   import ImproverIntro from './improver/ImproverIntro.svelte';
+  import FeedDialog from './feed/FeedDialog.svelte';
   import SecretDialog from './components/SecretDialog.svelte';
   import Overview from './views/Overview.svelte';
   import ProjectView from './views/ProjectView.svelte';
@@ -33,6 +34,7 @@
   const StatsView = () => import('./views/StatsView.svelte');
   const WorkflowsView = () => import('./views/WorkflowsView.svelte');
   const SwarmView = () => import('./views/SwarmView.svelte');
+  const FeedView = () => import('./views/FeedView.svelte');
   const ImproverView = () => import('./views/ImproverView.svelte');
   const VibeView = () => import('./views/VibeView.svelte');
 
@@ -163,6 +165,8 @@
           {#key `${route.host}:${route.id}`}<AgentView host={route.host} id={route.id} />{/key}
         {:else if route.name === 'forum'}
           <ForumView host={route.host} thread={route.id} />
+        {:else if route.name === 'feed'}
+          {#await FeedView() then m}<m.default />{/await}
         {:else if route.name === 'improver'}
           {#await ImproverView() then m}<m.default />{/await}
         {:else if route.name === 'settings'}
@@ -186,6 +190,8 @@
     <PushDialog dialog={ui.dialog} />
   {:else if ui.dialog?.kind === 'schedule'}
     <ScheduleDialog hostId={ui.dialog.hostId} projectId={ui.dialog.projectId} scheduleId={ui.dialog.scheduleId} />
+  {:else if ui.dialog?.kind === 'feed'}
+    <FeedDialog />
   {:else if ui.dialog?.kind === 'intro.improver'}
     <ImproverIntro />
   {:else if ui.dialog?.kind === 'improver' || (ui.dialog?.kind === 'coordinator' && fleet.improvers[ui.dialog.hostId]?.home?.projectId === ui.dialog.projectId)}

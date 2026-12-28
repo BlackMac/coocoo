@@ -10,6 +10,7 @@
   import { dateTime } from '../lib/format';
   import { renderMarkdown } from '../lib/markdown';
   import { ThumbsDown, ThumbsUp } from '../lib/icons';
+  import PostFrame from '../components/PostFrame.svelte';
 
   // One post of the Improver. Its texts are an agent's: shown as text, `details` as sanitized Markdown.
   let {
@@ -58,30 +59,33 @@
   </div>
 {/snippet}
 
-<article class={post.kind} id="post-{post.id}">
-  <p class="meta">
-    {#if isNew}<span class="new">New</span>{/if}
-    {#if demo?.label}<span class="sample">{demo.label}</span>{/if}
-    <span class="kind">{KINDS[post.kind]}</span>
-    {#if !demo}<time datetime={new Date(post.at).toISOString()}>{time}</time>{/if}
-    {#if demo?.where ?? where}<span class="where">{demo?.where ?? where}</span>{/if}
-  </p>
-  <h3 tabindex="-1">{post.title}</h3>
-  {#if post.follows}
-    {#if earlier}
-      <button class="earlier" type="button" onclick={() => onearlier?.(earlier.id)}>Goes on with “{earlier.title}”</button>
-    {:else}
-      <p class="earlier gone">Goes on with an earlier post that is no longer here</p>
+<div class={post.kind}>
+<PostFrame id={post.id} title={post.title} text={post.text}>
+  {#snippet meta()}
+    <p class="meta">
+      {#if isNew}<span class="new">New</span>{/if}
+      {#if demo?.label}<span class="sample">{demo.label}</span>{/if}
+      <span class="kind">{KINDS[post.kind]}</span>
+      {#if !demo}<time datetime={new Date(post.at).toISOString()}>{time}</time>{/if}
+      {#if demo?.where ?? where}<span class="where">{demo?.where ?? where}</span>{/if}
+    </p>
+  {/snippet}
+  {#snippet lead()}
+    {#if post.follows}
+      {#if earlier}
+        <button class="earlier" type="button" onclick={() => onearlier?.(earlier.id)}>Goes on with “{earlier.title}”</button>
+      {:else}
+        <p class="earlier gone">Goes on with an earlier post that is no longer here</p>
+      {/if}
     {/if}
-  {/if}
-  {#if post.metric}
-    <figure class="metric" class:compare={!!post.metric.before}>
-      {#if post.metric.before}{@render side('was', 'before', post.metric.before)}{/if}
-      {@render side('now', post.metric.before ? 'now' : '', post.metric.value)}
-      <figcaption>{post.metric.label}</figcaption>
-    </figure>
-  {/if}
-  <p class="text">{post.text}</p>
+    {#if post.metric}
+      <figure class="metric" class:compare={!!post.metric.before}>
+        {#if post.metric.before}{@render side('was', 'before', post.metric.before)}{/if}
+        {@render side('now', post.metric.before ? 'now' : '', post.metric.value)}
+        <figcaption>{post.metric.label}</figcaption>
+      </figure>
+    {/if}
+  {/snippet}
   {#if post.rule}
     {@const { text, state, decidedAt } = post.rule}
     <section class="rule" aria-label="Proposed rule">
@@ -122,19 +126,11 @@
     </div>
   {/if}
   {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
-</article>
+</PostFrame>
+</div>
 
 <style>
-  article {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 16px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-lg);
-    background: var(--bg-1);
-    scroll-margin-top: 12px;
-    overflow-wrap: anywhere;
+  .finding {
     --tone: var(--blue);
     --soft: var(--blue-soft);
   }
@@ -151,7 +147,6 @@
     --soft: var(--violet-soft);
   }
   p,
-  h3,
   figure {
     margin: 0;
   }
@@ -190,16 +185,6 @@
     background: var(--amber-soft);
     color: var(--text);
     font-weight: 600;
-  }
-  h3 {
-    font-size: 17px;
-    font-weight: 600;
-    line-height: 1.3;
-    letter-spacing: -0.01em;
-    text-wrap: balance;
-  }
-  h3:focus {
-    outline: none;
   }
   .earlier {
     align-self: flex-start;
@@ -263,11 +248,6 @@
   }
   .compare figcaption {
     grid-column: 2;
-  }
-  .text {
-    font-size: 14px;
-    line-height: 1.5;
-    white-space: pre-line;
   }
   .rule {
     display: flex;

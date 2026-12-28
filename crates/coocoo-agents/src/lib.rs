@@ -19,6 +19,7 @@ mod branch;
 mod coordinator;
 mod coworkers;
 mod cron;
+mod feed;
 mod fleet;
 mod forum;
 mod fresh;
@@ -148,6 +149,10 @@ pub struct Agents {
     forum: parking_lot::Mutex<forum::Forum>,
     /// What agents need from the user ([`needs`]).
     needs: parking_lot::Mutex<needs::Needs>,
+    /// What is finished in the projects ([`feed`]).
+    feed: parking_lot::Mutex<feed::Feed>,
+    /// One look at a time.
+    feed_check: tokio::sync::Mutex<()>,
     /// Limits of the model providers and who waits for their end ([`quota`]).
     quota: Arc<quota::Quota>,
     /// Wakes the scheduler when the schedules, the coordinators or the Forum change.
@@ -220,6 +225,7 @@ impl Agents {
             let mut st = agent.state.lock();
             st.summary.fresh_after = fresh::fresh_after(&config, &st);
         }
+        let host_id = emitter.host_id().to_owned();
         let agents = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             emitter,
@@ -240,6 +246,8 @@ impl Agents {
             schedules_file,
             forum: parking_lot::Mutex::new(forum::Forum::load(&paths.data_dir)),
             needs: parking_lot::Mutex::new(needs::Needs::load(&paths.data_dir)),
+            feed: parking_lot::Mutex::new(feed::Feed::load(&paths.data_dir, &host_id)),
+            feed_check: tokio::sync::Mutex::new(()),
             quota: Arc::new(quota::Quota::load(&paths.data_dir)),
             schedule_wake: Arc::new(tokio::sync::Notify::new()),
             coordinators: parking_lot::Mutex::new(coordinators),
@@ -286,6 +294,7 @@ impl Agents {
             self.start_quota();
             self.start_fleet();
             self.start_improver();
+            self.start_feed();
         }
     }
 
@@ -309,7 +318,7 @@ impl Agents {
         self.agents.read().get(id).map(|agent| agent.summary())
     }
 
-    /// `agents.*`, `boards.*`, `schedules.*`, `forum.*`, `needs.*`, `coordinators.*`, `fleet.*`, `improver.*` and `secrets.*`.
+    /// `agents.*`, `boards.*`, `schedules.*`, `forum.*`, `needs.*`, `feed.*`, `coordinators.*`, `fleet.*`, `improver.*` and `secrets.*`.
     pub async fn dispatch(self: &Arc<Self>, method: &str, params: Value) -> ApiResult<Value> {
         self.runtime.get_or_init(Handle::current);
         self.handle_method(method, params).await

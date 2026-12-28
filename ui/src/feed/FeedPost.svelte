@@ -1,0 +1,189 @@
+<script lang="ts" module>
+  import type { FeedRule } from '../lib/protocol';
+
+  export const THERE: Record<FeedRule, string> = { merged: 'Merged', released: 'Released', live: 'Live', done: 'Finished' };
+</script>
+
+<script lang="ts">
+  import { fleet } from '../lib/fleet.svelte';
+  import type { FeedEntry, FeedImage, Project } from '../lib/protocol';
+  import Dialog from '../components/Dialog.svelte';
+  import PostFrame from '../components/PostFrame.svelte';
+  import ProjectMark from './ProjectMark.svelte';
+
+  // One finished thing. Its texts are an agent's: shown as text only. Its pictures come from the
+  // host that keeps the post, never from another address.
+  let { post, project, name, isNew }: { post: FeedEntry; project: Project | undefined; name: string; isNew?: boolean } = $props();
+
+  const time = $derived(new Date(post.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }));
+  const there = $derived([THERE[post.by], post.ref].filter(Boolean).join(post.by === 'released' ? ' in ' : ' · '));
+  /** Data URLs by name; `''`: cannot be loaded. */
+  let pictures = $state<Record<string, string>>({});
+  let large = $state<FeedImage>();
+
+  $effect(() => {
+    for (const { name } of post.images ?? []) {
+      fleet.call('feed.image', { id: post.id, name }, post.hostId).then(
+        ({ mime, data }) => (pictures[name] = `data:${mime};base64,${data}`),
+        () => (pictures[name] = ''),
+      );
+    }
+  });
+</script>
+
+<PostFrame id={post.id} title={post.title} text={post.text}>
+  {#snippet meta()}
+  <header>
+    <ProjectMark {project} size={32} />
+    <div class="who">
+      <b>{name}</b>
+      <span class="meta">
+        <time datetime={new Date(post.at).toISOString()}>{time}</time>
+        · {#if post.url}<a href={post.url} target="_blank" rel="noopener noreferrer">{there}</a>{:else}{there}{/if}
+      </span>
+    </div>
+    {#if post.takenBackAt}<span class="back">Taken back</span>{:else if isNew}<span class="new">New</span>{/if}
+  </header>
+  {/snippet}
+  {#if post.table}
+    <div class="table">
+      <table>
+        <thead><tr>{#each post.table.head as cell}<th>{cell}</th>{/each}</tr></thead>
+        <tbody>
+          {#each post.table.rows as row}
+            <tr>{#each row as cell, i}{#if i}<td>{cell}</td>{:else}<th scope="row">{cell}</th>{/if}{/each}</tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {/if}
+  {#if post.images?.length}
+    <div class="pictures" class:several={post.images.length > 1} class:odd={post.images.length === 3}>
+      {#each post.images as image (image.name)}
+        {@const src = pictures[image.name]}
+        <button type="button" class:tall={image.height > image.width} style:--ratio="{image.width} / {image.height}" disabled={!src} aria-label="Enlarge: {image.alt}" onclick={() => (large = image)}>
+          {#if src}<img {src} alt={image.alt} />{:else if src === ''}<span class="faint">{image.alt} (cannot be loaded)</span>{/if}
+        </button>
+      {/each}
+    </div>
+  {/if}
+</PostFrame>
+
+{#if large}
+  <Dialog title={large.alt} fill onclose={() => (large = undefined)}>
+    <img class="large" src={pictures[large.name]} alt={large.alt} />
+  </Dialog>
+{/if}
+
+<style>
+  header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .who {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.35;
+  }
+  .meta {
+    color: var(--text-2);
+    font-size: var(--fs-sm);
+  }
+  .meta a:hover {
+    text-decoration: underline;
+  }
+  .new,
+  .back {
+    padding: 0 7px;
+    border-radius: 99px;
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+  }
+  .back {
+    background: var(--amber-soft);
+    color: var(--text);
+  }
+  .table {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    overflow-wrap: normal;
+  }
+  th,
+  td {
+    padding: 7px 10px;
+    text-align: left;
+    vertical-align: top;
+  }
+  thead th {
+    background: var(--bg-2);
+    color: var(--text-2);
+    font-size: var(--fs-sm);
+    font-weight: 500;
+  }
+  tbody tr {
+    border-top: 1px solid var(--border);
+  }
+  tbody th {
+    color: var(--text-2);
+    font-weight: 400;
+  }
+  .pictures {
+    display: grid;
+    gap: 4px;
+    border-radius: var(--r);
+    overflow: hidden;
+  }
+  .several {
+    grid-template-columns: 1fr 1fr;
+  }
+  /* Beside each other all have one shape. */
+  .several button {
+    aspect-ratio: 16 / 10;
+  }
+  .odd button:first-child {
+    grid-column: 1 / 3;
+  }
+  .pictures button {
+    display: grid;
+    aspect-ratio: var(--ratio);
+    width: 100%;
+    max-height: 420px;
+    padding: 0;
+    border: 0;
+    place-items: center;
+    overflow: hidden;
+    background: var(--bg-3);
+    cursor: zoom-in;
+  }
+  .pictures img {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    object-fit: cover;
+  }
+  .pictures .tall img {
+    object-fit: contain;
+  }
+  .large {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    margin: auto;
+  }
+  @media (max-width: 640px) {
+    /* Two would be too small beside each other. */
+    .several:not(.odd) {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

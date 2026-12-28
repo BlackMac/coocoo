@@ -791,6 +791,65 @@ export interface FleetState {
 /** `suggest`: only cards in the inbox; `arrange`: it may also hand out small, reversible, tested work. */
 export type ImproverMode = 'suggest' | 'arrange';
 
+/** When finished work counts as there: merged, in a published release, live, or when its agent says so. */
+export type FeedRule = 'merged' | 'released' | 'live' | 'done';
+
+export interface FeedTable {
+  head: string[];
+  rows: string[][];
+}
+
+export interface FeedImage {
+  /** The key for `feed.image`. */
+  name: string;
+  alt: string;
+  width: number;
+  height: number;
+}
+
+/** Something finished in a project (`feed.*`): a post, or a line in the list of small changes. */
+export interface FeedEntry {
+  id: string;
+  hostId: string;
+  projectId: string;
+  /** Kept with it: the project may be gone. */
+  projectName: string;
+  kind: 'feature' | 'small';
+  title: string;
+  text?: string;
+  table?: FeedTable;
+  images?: FeedImage[];
+  /** Since when it is there (Unix ms). */
+  at: number;
+  by: FeedRule;
+  /** What shows it: `#12`, a version. */
+  ref?: string;
+  url?: string;
+  /** The change itself, the same on every host. */
+  change?: string;
+  /** The user saw it, on any device. */
+  seenAt?: number;
+  takenBackAt?: number;
+}
+
+export interface FeedPage {
+  entries: FeedEntry[];
+  /** Entries not among them. */
+  older: number;
+  /** New in this visit. */
+  new: string[];
+  /** Posts (not small changes) the user has not seen. */
+  unseen: number;
+}
+
+export interface FeedProject {
+  projectId: string;
+  rule: FeedRule;
+  /** What Coocoo would take, and why, from what it finds in the project. */
+  suggested: FeedRule;
+  why: string;
+}
+
 /** The Improver as a host knows it (`improver.*`): off without `role`. */
 export interface ImproverState {
   role?: FleetRole;
@@ -1969,6 +2028,12 @@ export interface Methods {
   /** This host stops following a Fleet Coordinator of another host (one that is gone). */
   'fleet.release': [Empty | undefined, FleetState];
   /** The Improver this host follows, and its settings on its own host. */
+  'feed.list': [{ limit?: number } | undefined, FeedPage];
+  'feed.image': [{ id: string; name: string }, { mime: string; data: string }];
+  'feed.seen': [{ ids: string[] }, Empty];
+  'feed.check': [Empty | undefined, Empty];
+  'feed.projects': [Empty | undefined, FeedProject[]];
+  'feed.setRule': [{ projectId: string; rule: FeedRule }, FeedProject];
   'improver.get': [Empty | undefined, ImproverState];
   /** The user switches the Improver on or off or changes it; what is left out stays.
    *  `conflict` while another host has one. `host`: `auto` or a host id, where it moves once its
@@ -2086,6 +2151,7 @@ export interface Events {
   'project.schedules': { projectId: string; schedules: Schedule[] };
   'project.coordinator': Coordinator;
   'fleet.updated': FleetState;
+  'feed.changed': { unseen: number };
   'improver.updated': ImproverState;
   'improver.post': ImproverPost;
   'improver.order': ImproverOrder;
