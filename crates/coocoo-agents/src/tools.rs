@@ -1309,6 +1309,24 @@ impl ToolEnv {
         })
     }
 
+    /// `coocoo_page`: what runs and can be looked at, beside the user's Feed.
+    fn page(&self, args: Map<String, Value>) -> ToolResult {
+        let action = str_arg(&args, "action").unwrap_or_else(|| "show".to_owned());
+        let method = match action.as_str() {
+            "show" => "pages.show",
+            "withdraw" => "pages.withdraw",
+            "list" => "pages.mine",
+            other => return Err(err(format!("unknown action `{other}` (show, withdraw, list)"))),
+        };
+        let params: Map<String, Value> = args.into_iter().filter(|(key, value)| key != "action" && !value.is_null() && *value != "").collect();
+        let done = self.call(None, method, Value::Object(params))?;
+        Ok(match action.as_str() {
+            "show" => HostToolOutput::Text(crate::pages::tool_text(&done)),
+            "withdraw" => HostToolOutput::Text("Not shown any more.".to_owned()),
+            _ => text(&done),
+        })
+    }
+
     /// `coocoo_secret_request`: the user types the value into a dialog; the agent only learns
     /// where it went.
     fn secret_request(&self, args: Map<String, Value>, ctx: &HostToolContext) -> ToolResult {
@@ -2702,6 +2720,22 @@ Without a column the card goes to the bottom of todo: use that only for work the
             feed_schema(),
             |env, args, _| env.feed(args),
         ));
+        tools.push(tool(
+            "coocoo_page",
+            "Running page",
+            PAGE_DOC,
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["show", "withdraw", "list"], "description": "Default: show." },
+                    "name": { "type": "string", "description": "show: what the user sees there, in their language and in plain words, e.g. “New website, preview”. At most 80 characters." },
+                    "url": { "type": "string", "description": "show: the full address of the very page, with its path, as it opens from the user's devices if it does (the computer's address in its network rather than localhost). Without token or login." },
+                    "id": { "type": "string", "description": "withdraw: the page; show: the one to change." }
+                },
+                "additionalProperties": false
+            }),
+            |env, args, _| env.page(args),
+        ));
     }
     if forum {
         tools.extend([
@@ -3138,6 +3172,9 @@ fn feed_schema() -> Value {
     }
     schema
 }
+
+const PAGE_DOC: &str = "What runs right now for the user to look at in a browser: they find it beside their Feed, in all projects and on all their devices, as long as it answers. Report every page you leave running for them: a preview, a test installation, pages for a decision. Not what only you use for a check, nor databases and interfaces without a page. \
+One address is one entry; several pages of one server are several. Coocoo opens nothing to the outside and forwards nothing: it links to the address as it is and says from where it opens. Reporting is no reason to open a server further than your task needs. `withdraw` a page when you stop it. `list`: what your project shows.";
 
 const NEEDS_DOC: &str = "The user's list “Needs you”: decisions and tasks of all projects in one place. Add what still needs the user when you end your turn: a decision (offer answers and recommend one) or a to-do only they can do; what you could do yourself after a yes is a decision. It stays until it is settled, survives restarts, and the answer comes back to you as a message. \
 An entry takes the user by the hand: somebody who knows nothing of your work settles it without searching. It says what it is about and why it is theirs; what exactly to do or look at, with a button to the very place (`steps`, `link`, `cardId`, `pr`) and the pictures it is about (`pictures`), or what each answer leads to (`effects`); how they see that it worked, what to do if not, and what happens by itself then. Leave out what is obvious: a simple decision stays short. \

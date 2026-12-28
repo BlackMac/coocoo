@@ -6,6 +6,7 @@
 //! - [`ApiError`]: the only error type that crosses a subsystem boundary.
 //! - [`Orchestrator`]: routed calls back into the daemon (local or peer host).
 //! - [`feed`]: what is finished in the projects (`feed.*`).
+//! - [`pages`]: what runs and can be looked at in a browser (`pages.*`).
 //! - [`improver`]: what belongs to the Improver (settings, findings, posts, orders).
 //! - [`insights`]: the usage log contract (events, agent ledger, who caused a request).
 //! - [`paths`], [`util`]: storage locations, atomic JSON persistence, ids, clocks.
@@ -22,6 +23,7 @@ pub mod feed;
 pub mod improver;
 pub mod insights;
 pub mod orchestrator;
+pub mod pages;
 pub mod paths;
 pub mod quota_news;
 pub mod types;
@@ -33,6 +35,7 @@ pub use error::{ApiError, ApiResult};
 pub use feed::*;
 pub use improver::*;
 pub use orchestrator::Orchestrator;
+pub use pages::*;
 pub use paths::Paths;
 pub use quota_news::QuotaNews;
 pub use types::*;

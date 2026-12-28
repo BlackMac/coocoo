@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 mod circles;
 mod feed;
+mod pages;
 mod improver;
 mod quota;
 mod refusal;

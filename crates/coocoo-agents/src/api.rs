@@ -411,6 +411,7 @@ impl Agents {
             m if m.starts_with("schedules.") => self.schedule_method(m, p).await,
             m if m.starts_with("coordinators.") => self.coordinator_method(m, p).await,
             m if m.starts_with("feed.") => self.feed_method(m, p).await,
+            m if m.starts_with("pages.") => self.pages_method(m, p).await,
             m if m.starts_with("needs.") => self.needs_method(m, p).await,
             m if m.starts_with("forum.") => self.forum_method(m, p).await,
             m if m.starts_with("improver.") => self.improver_method(m, p).await,

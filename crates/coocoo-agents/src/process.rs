@@ -468,6 +468,7 @@ impl Agents {
             // Coordinators read it in their role.
             (!coordinator).then(|| crate::needs::SYSTEM_APPENDIX.to_owned()),
             (improver.is_none() && summary.project_id.is_some()).then(|| crate::feed::SYSTEM_APPENDIX.to_owned()),
+            (improver.is_none() && summary.project_id.is_some()).then(|| crate::pages::SYSTEM_APPENDIX.to_owned()),
             self.forum_on(summary.project_id.as_deref()).then(|| crate::forum::SYSTEM_APPENDIX.to_owned()),
             improver.is_none().then(|| self.improver_rule()).flatten(),
             // As of this start: a resumed agent gets the current list, so notices queued while it

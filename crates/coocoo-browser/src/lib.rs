@@ -9,6 +9,7 @@ mod http;
 mod input;
 mod inspect;
 mod limiter;
+mod picture;
 mod profile;
 mod stream;
 mod tabs;
@@ -57,6 +58,8 @@ pub(crate) struct Shared {
     endpoints: Mutex<HashMap<String, discovery::Endpoint>>,
     generation: AtomicU64,
     shutting_down: AtomicBool,
+    /// One picture at a time ([`picture`]).
+    picture: tokio::sync::Mutex<()>,
 }
 
 impl Shared {
@@ -90,6 +93,11 @@ struct TabParams {
 #[derive(Deserialize)]
 struct OpenParams {
     profile: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct PictureParams {
     url: String,
 }
 
@@ -151,6 +159,7 @@ impl Browser {
                 endpoints: Mutex::new(HashMap::new()),
                 generation: AtomicU64::new(0),
                 shutting_down: AtomicBool::new(false),
+                picture: tokio::sync::Mutex::new(()),
             }),
             profiles: Mutex::new(HashMap::new()),
         })
@@ -193,6 +202,10 @@ impl Browser {
                 let url = input::normalize_url(&p.url)?;
                 let profile = self.profile(&p.profile)?;
                 ok(open(&profile, &url).await?)
+            }
+            "browser.picture" => {
+                let url = input::normalize_url(&parse::<PictureParams>(params)?.url)?;
+                ok(json!({ "data": picture::take(&self.shared, &url).await? }))
             }
             "browser.navigate" => {
                 let p: NavigateParams = parse(params)?;

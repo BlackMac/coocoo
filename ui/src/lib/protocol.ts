@@ -893,6 +893,27 @@ export interface FeedProject {
   why: string;
 }
 
+/** Something that runs on a host and can be looked at in a browser (`pages.*`). */
+export interface RunningPage {
+  id: string;
+  hostId: string;
+  projectId: string;
+  projectName: string;
+  /** By its agent, else the title of the page. */
+  name: string;
+  url: string;
+  /** `preview`: an agent put it there to be looked at; `app`: it belongs to a project and is always on. */
+  kind: 'preview' | 'app';
+  /** From where the address opens: only on its host, in the network of that host, everywhere. */
+  reach: 'host' | 'home' | 'anywhere';
+  since: number;
+  agent?: AgentRef;
+  /** Runs for more than a day although its agent is finished. */
+  forgotten?: boolean;
+  /** When the picture was taken (`pages.image`). */
+  picture?: number;
+}
+
 /** The Improver as a host knows it (`improver.*`): off without `role`. */
 export interface ImproverState {
   role?: FleetRole;
@@ -2113,6 +2134,11 @@ export interface Methods {
   'feed.check': [Empty | undefined, Empty];
   'feed.projects': [Empty | undefined, FeedProject[]];
   'feed.setRule': [{ projectId: string; rule: FeedRule }, FeedProject];
+  /** Looks first when nobody did for a while. */
+  'pages.list': [Empty | undefined, RunningPage[]];
+  'pages.image': [{ id: string }, { mime: string; data: string }];
+  /** The user still needs it: no question about it for a week. */
+  'pages.keep': [{ id: string }, Empty];
   'improver.get': [Empty | undefined, ImproverState];
   /** The user switches the Improver on or off or changes it; what is left out stays.
    *  `conflict` while another host has one. `host`: `auto` or a host id, where it moves once its
@@ -2238,6 +2264,7 @@ export interface Events {
   'project.coordinator': Coordinator;
   'fleet.updated': FleetState;
   'feed.changed': { unseen: number };
+  'pages.changed': Empty;
   'improver.updated': ImproverState;
   'improver.post': ImproverPost;
   'improver.order': ImproverOrder;

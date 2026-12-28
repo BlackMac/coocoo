@@ -735,6 +735,48 @@ seen, so it is never suggested. While GitHub cannot be asked and nothing is chos
 - Tool: `coocoo_feed` (`action`: post, withdraw, live, list), and `feed` in `kanban_done`; not for the
   Improver. No pushes, nothing in “Needs you”. Usage log: `feed.add`, `feed.shown` (`meta.kind`).
 
+### pages — `coocoo-agents` (what runs and can be looked at in a browser)
+Beside the Feed a client shows what runs right now on every host: what agents put there to be looked
+at, and what belongs to a project and is always on.
+
+`RunningPage` = `{ id, hostId, projectId, projectName, name, url, kind: "preview" | "app", reach:
+"host" | "home" | "anywhere", since, agent?: AgentRef, forgotten?, picture? (when it was taken) }`.
+`reach` follows from the address: `host` is `127.0.0.1` and the like, `home` a private address. Names
+are plain text.
+
+| Method | Who | Params | Result |
+|---|---|---|---|
+| `pages.list` | user | – | `RunningPage[]`, the latest first. Starts a look when the last one is 45 s old; waits for it (at most 8 s) when that is 5 minutes ago, else `pages.changed` tells what it brought |
+| `pages.image` | user | `{ id }` | `{ mime, data (base64) }` |
+| `pages.keep` | user | `{ id }` | `{}` — not `forgotten` for a week |
+| `pages.show` | agents | `{ name (≤ 80 characters), url }`, or `{ id, … }` with what changes | `{ id, url, reach }` — the same address again is the same page |
+| `pages.withdraw` | agents | `{ id }` | `{ id }` |
+| `pages.mine` | agents | – | `{ id, name, url, answers }[]` of the agent's project |
+
+- **What is listed**, of one port only the first: what agents reported (`preview`); what listens in the
+  folder of a project or of a worktree, as a process of this user or as a container whose Compose file or
+  bind mount lies there; the projects' `devUrls` (`app`). Found in a worktree or started by an agent it is
+  a `preview`, once it runs for 10 minutes (before that it is
+  mostly a check of an agent), else an `app`. A project that is the user's whole home claims nothing. Everything else on
+  the host is left out. So is what cannot be told apart, such as a container with the host's network that
+  runs as root: put its address into `devUrls`.
+- **Whether it is a page**: one GET with `curl`, without cookies, at most 3 s and 64 KiB, redirects only on
+  the same server; HTML with status 2xx, for a reported page also 401. Known ports of databases, mail and
+  the like are not asked. What answers with something else is asked again after 5 minutes. Refused
+  connections end an entry at once, silence the second time. What an agent reported comes back when it
+  answers again, and is forgotten after a week without.
+- **The address**: one of this computer, or on a server in the project's `devUrls`; never with a login, a
+  token or another secret in it (refused, `devUrls` with one are left out). When the page also answers at
+  this computer's address in its network, that one is listed. Coocoo opens and forwards nothing.
+- **Pictures** of previews only: `browser.picture` with an empty profile that is deleted afterwards, at
+  most once an hour while somebody looks, in `<data_dir>/pages/` (0700) until the page is gone. Reports are in
+  `<data_dir>/pages.json` (0600).
+- `forgotten`: a preview that runs for more than 24 hours while its agent does not work. Shown there
+  only: no push, nothing in “Needs you”. A client asks the agent to stop it with `agents.prompt`, an archived one's
+  coordinator instead.
+- Tool: `coocoo_page` (`action`: show, withdraw, list); not for the Improver. Usage log: `pages.show`
+  (`meta.reach`).
+
 ### coordinators — `coocoo-agents` (one coordinating agent per project)
 Stored per host in `<data_dir>/coordinators.json`. A project's `Coordinator` (`projectId`,
 `projectPath` (its directory; empty in records written before it was kept), `agentId`, `enabled`, `time` (`HH:MM`), `moreTimes?` (further rounds a day, only the Improver's), `timezone`, `maxAgents`, `lastRound?`, `nextRoundAt?`, `waitsKnown?`,
@@ -1364,6 +1406,7 @@ records `secrets.set`/`remove`/`provide` with ids only (never name or value).
 | `browser.input` | `{ profile, targetId, event }` | `{}` — `event`: `{type:"mouse", action:"down"\|"up"\|"move"\|"wheel", x, y, button?, clickCount?, deltaX?, deltaY?, modifiers?}`, `{type:"key", action:"down"\|"up", key, code, text?, keyCode?, modifiers?}`, `{type:"text", text}`; coordinates in CSS px of the page viewport; `modifiers` = CDP bitmask (Alt 1, Ctrl 2, Meta 4, Shift 8), a list of names, or `{alt,ctrl,meta,shift}` flags; `button` = DOM name or number |
 | `browser.console` | `{ profile, targetId }` | `BrowserConsoleEntry[]` (last 500) |
 | `browser.screenshot` | `{ profile, targetId }` | `{ data: base64 PNG }` |
+| `browser.picture` | `{ url }` | `{ data: base64 JPEG }` — 500 × 320, of a page opened in a browser of its own with an empty profile, both gone afterwards; one at a time |
 | `browser.inspect` | `{ profile, targetId, x, y }` | `{ selector, tag, html (outer, ≤ 4 KiB), text (≤ 1 KiB), styles: {prop: value} (layout/typography/color subset), box: {x,y,width,height}, screenshot: base64 PNG of the element (≤ 800 px) }` — "design mode": the UI attaches this to a prompt |
 | `browser.highlight` | `{ profile, targetId, x?, y? }` | `{}` — overlay-highlight the element under the point (omit x/y to clear) |
 
@@ -1494,7 +1537,7 @@ It never holds prompt texts, arguments, file contents or paths; `meta` holds ids
   user/switch/fallback/respawn/refusal), `refusal` (`meta.model`, `meta.category`, `meta.again`, `meta.auto`), `retry.start`/`retry.end`, `compaction`, `agent.crash`,
   `agent.hibernate`, `agent.resume`, `context.fresh`, `context.keep`, `command.refused`,
   `fleet.role`, `improver.role`, `prompt.daemon` (a prompt Coocoo itself sent: reports, schedules, rounds, cards,
-  restarts, notices; `meta.chars`), `forum.*` (see `forum`), `needs.*` (see `needs`), `feed.*` (see `feed`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
+  restarts, notices; `meta.chars`), `forum.*` (see `forum`), `needs.*` (see `needs`), `feed.*` (see `feed`), `pages.show` (see `pages`), `card.add`, `card.move` (`meta.from`/`to`), `card.refined`, `card.delete`.
 - **Client events** (`insights.track`): `ui.route`, `ui.tab`, `ui.panel`, `ui.palette.open|run`,
   `ui.shortcut`, `ui.dialog.open|submit|cancel`, `ui.slash`, `ui.model.open|pick`, `ui.context`,
   `ui.leave`, `ui.return`, `ui.example`.
@@ -1576,6 +1619,7 @@ are shown in, with `Connection-Allowlist: ()`, which blocks all connections in b
 | `quota.updated` | `{ provider, until, agents: title[], over, low?, pool? }` — a provider's limit pauses the agents of this host until then (Unix ms), or (`over`) they go on; `low`: nobody is paused, but less than 10 % is left of a window of days (`pool`: of these models only), see “Exhausted quota” | all |
 | `quota.changed` | `{}` — what this host knows about limits changed: a linked host asks with `quota.exchange` | all |
 | `feed.changed` | `{ unseen: n }` — what the Feed of this host shows changed, or the user saw something of it | all |
+| `pages.changed` | `{}` — other pages run on this host, or a picture is new (`pages.list`) | all |
 | `needs.updated` | `{ need?, alert?, remind?, later? }` — an entry of “Needs you” was added, changed or closed (`alert`: it just became urgent; `remind`: its time is near), or the whole `later` map changed | all |
 | `forum.thread` | `ForumThread` without its replies — opened, answered, renewed or closed | all |
 | `forum.removed` | `{ id }` — the user deleted the thread | all |
@@ -1655,7 +1699,7 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   `kanban_list`, `kanban_add` (suggestions go to the inbox, work the user asked for to todo; also problems with the task or environment in unattended runs; `topic` for recurring cards, see `boards.cardAdd`), `kanban_edit` (title and/or body of a card), `kanban_move`, `kanban_delete` (inbox cards only), `kanban_done`, `kanban_refine` (attach a refinement with mocks, see `boards.refinementSave`) for the board of the agent's project, `kanban_importers`, `kanban_importer_save` (create/change a script or feed importer; runs it once and reports the result), `kanban_importer_delete` for its inbox importers (agents cannot create or change `command` importers),
   `coocoo_schedules`, `coocoo_schedule_save` (create/change a scheduled run of the agent's project: `cron` or `at` as an ISO 8601 date-time, read in `timezone` without an offset; `agentId: "self"` targets the agent itself) and `coocoo_schedule_delete`,
   `coocoo_forum` (search, list and read the host's Forum) and `coocoo_forum_post` (`action`: post, reply, claim, release, close), unless the Forum is off for the project (see `forum`),
-  `coocoo_needs_you` (the user's list “Needs you”, see `needs`; not for the Improver), `coocoo_feed` (what is finished, see `feed`; not for the Improver), and
+  `coocoo_needs_you` (the user's list “Needs you”, see `needs`; not for the Improver), `coocoo_feed` (what is finished, see `feed`; not for the Improver), `coocoo_page` (what runs, see `pages`; not for the Improver), and
   `coocoo_secret_request` (ask the user for a secret without seeing it, see `secrets`);
 - passes `--append-system-prompt` telling the agent it runs in Coocoo, to call `coocoo_task_summary` first whenever it starts a new task (the first time with a `title`, except coordinators), to get secrets only through `coocoo_secret_request` and never print or re-encode them, and to note what later work needs to know about the project (build, test, deploy, conventions, the user's preferences) briefly in `AGENTS.md` in the project root, which omp loads into every session, since a later task may start in a fresh session (“Fresh context”); while the Forum is on for the project, when to use it (see `forum`); when other agents (not archived) work in the same working copy (the same directory, or within one project's checkout one inside the other; worktrees are separate), it also lists them (title, id, status, task; at most 10) with the rules for shared work (don't revert, stash, reset or reformat their changes, commit only your own, don't switch the branch, coordinate with `coocoo_send`). Agents already in that working copy are told when a new one is created (except the one that started it, its `parentId`: its `coocoo_spawn` result says so): as an `aside` while in a turn, else at the start of their next turn (never woken for it); a process that starts gets the current list instead;
 - enables `set_ask_dialog` and surfaces omp `extension_ui_request`s as `UiRequest`s. omp ≥ 19's `ask` tool sends `method: "form"` with the agent's HTML `<form>` (`payload.html`); clients render it from an allowlist (no scripts, styles or event handlers; an `<img src>` from another address only after a tap), add the "Other" answer omp promises for radio and checkbox groups, and answer with `{ data }` by control name (string, number for `type=number`, string array for checkbox groups and multi-selects; unchecked radios and lone checkboxes omitted) or `{ cancelled: true }`. A `<booldeck>` of yes/no `<card name>`s (omp ≥ 19.4) is rendered as one block per card with its two answers (the deck's or card's `yes`/`no` labels) and answered with a boolean per card name, skipped cards omitted. A `select` that is a tool approval carries `approval: true` (omp ≥ 19.5.1);

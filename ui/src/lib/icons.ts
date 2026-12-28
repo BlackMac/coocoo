@@ -113,3 +113,4 @@ export { default as ZoomOut } from '@lucide/svelte/icons/zoom-out';
 export { default as Send } from '@lucide/svelte/icons/send';
 export { default as ThumbsDown } from '@lucide/svelte/icons/thumbs-down';
 export { default as ThumbsUp } from '@lucide/svelte/icons/thumbs-up';
+export { default as Wifi } from '@lucide/svelte/icons/wifi';

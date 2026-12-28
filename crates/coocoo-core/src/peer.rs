@@ -843,6 +843,10 @@ fn request_timeout(method: &str) -> Duration {
         // Ask GitHub about each project's releases.
         "feed.projects",
         "feed.setRule",
+        // Look first when nobody did for a while; `pages.show` asks the page itself.
+        "pages.list",
+        "pages.show",
+        "browser.picture",
         "git.landed",
         "git.prMerge",
         "git.diff",

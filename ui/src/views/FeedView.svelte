@@ -5,23 +5,28 @@
   import { RpcError } from '../lib/client';
   import { ui } from '../lib/ui.svelte';
   import { Settings, TriangleAlert } from '../lib/icons';
-  import type { FeedEntry, FeedPage } from '../lib/protocol';
+  import type { FeedEntry, FeedPage, RunningPage } from '../lib/protocol';
   import { byDay, dayName } from '../lib/days';
   import { merged, sourceKey, type FeedSource } from '../feed/feed';
   import FeedPost from '../feed/FeedPost.svelte';
   import ProjectMark from '../feed/ProjectMark.svelte';
   import SmallChanges from '../feed/SmallChanges.svelte';
+  import RunningPages from '../feed/RunningPages.svelte';
+  import { listed } from '../feed/pages';
 
   // What is finished in the projects of all hosts: a post for each thing the user can use now,
-  // fixes and polish as a list beside it (on phones behind the second tab).
+  // fixes and polish as a list beside it, and what runs right now (on phones behind tabs).
   const PAGE = 100;
 
-  let pages = $state<Record<string, FeedPage>>({});
+  let feeds = $state<Record<string, FeedPage>>({});
   let older = $state<Record<string, boolean>>({});
   let failed = $state<Record<string, string>>({});
   let limit = $state(PAGE);
   let source = $state('');
-  let tab = $state<'posts' | 'small'>('posts');
+  let tab = $state<'posts' | 'running' | 'small'>('posts');
+  /** What runs, by host; `null`: its Coocoo does not know that yet. */
+  let pages = $state<Record<string, RunningPage[] | null>>({});
+  let pagesFailed = $state<Record<string, string>>({});
 
   $effect(() => {
     void fleet.feedChanges;
@@ -44,13 +49,46 @@
     return () => document.removeEventListener('visibilitychange', look);
   });
 
+  // What runs is looked at only while somebody looks: at once, then once a minute.
+  $effect(() => {
+    if (fleet.conn !== 'open') return;
+    const hosts = fleet.hostList.filter((h) => h.online).map((h) => h.id);
+    const look = () => {
+      if (document.visibilityState === 'visible') for (const h of hosts) void loadPages(h);
+    };
+    untrack(look);
+    const timer = setInterval(look, 60_000);
+    document.addEventListener('visibilitychange', look);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', look);
+    };
+  });
+  let heard: Record<string, number> = {};
+  $effect(() => {
+    for (const [host, n] of Object.entries(fleet.pagesChanges)) {
+      if (heard[host] !== n && document.visibilityState === 'visible') untrack(() => void loadPages(host));
+      heard[host] = n;
+    }
+  });
+
+  async function loadPages(host: string) {
+    try {
+      pages[host] = await fleet.call('pages.list', undefined, host);
+      delete pagesFailed[host];
+    } catch (err) {
+      if (err instanceof RpcError && err.code === 'unknown_method') pages[host] = null;
+      else pagesFailed[host] = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   async function load(host: string, limit: number) {
     try {
-      pages[host] = await fleet.call('feed.list', { limit }, host);
+      feeds[host] = await fleet.call('feed.list', { limit }, host);
       delete older[host];
       delete failed[host];
       if (document.visibilityState !== 'visible') return;
-      const ids = pages[host].entries.filter((e) => !e.seenAt).map((e) => e.id);
+      const ids = feeds[host].entries.filter((e) => !e.seenAt).map((e) => e.id);
       if (ids.length) fleet.call('feed.seen', { ids }, host).catch(() => {});
     } catch (err) {
       if (err instanceof RpcError && err.code === 'unknown_method') older[host] = true;
@@ -62,7 +100,7 @@
   const nameOf = (e: FeedEntry) => projectOf(e)?.name ?? e.projectName;
   const keyOf = (e: FeedEntry) => sourceKey(e, projectOf(e));
   /** Without hosts that are not linked any more. */
-  const known = $derived(Object.entries(pages).flatMap(([host, page]) => (fleet.host(host) ? [page] : [])));
+  const known = $derived(Object.entries(feeds).flatMap(([host, page]) => (fleet.host(host) ? [page] : [])));
   const news = $derived(new Set(known.flatMap((p) => p.new)));
 
   const entries = $derived(merged(known.flatMap((p) => p.entries), keyOf));
@@ -75,11 +113,24 @@
   const posts = $derived(shown.filter((e) => e.kind === 'feature'));
   const small = $derived(shown.filter((e) => e.kind === 'small'));
   const newPosts = $derived(entries.filter((e) => e.kind === 'feature' && news.has(e.id)).length);
+  const pageKey = (p: RunningPage) => sourceKey(p, fleet.project(p.hostId, p.projectId));
+  const running = $derived(
+    listed(fleet.hostList.flatMap((h) => (h.online && pages[h.id]) || [])).filter((p) => !source || pageKey(p) === source),
+  );
+  const previews = $derived(running.filter((p) => p.kind === 'preview').length);
+  /** Of the hosts missing here the ones above say nothing. */
+  const unknown = $derived(
+    fleet.hostList.flatMap((h) => {
+      if (!h.online) return [];
+      if (pages[h.id] === null) return [`${h.name} has an older Coocoo and does not tell what runs there.`];
+      return pagesFailed[h.id] ? [`${h.name}: ${pagesFailed[h.id]}`] : [];
+    }),
+  );
   const more = $derived(known.some((p) => p.older > 0));
 
   const missing = $derived(
     fleet.hostList.flatMap((h) => {
-      if (!h.online) return [`${h.name} is offline. ${pages[h.id] ? 'Its latest news may be missing.' : 'Its news follow once it is back.'}`];
+      if (!h.online) return [`${h.name} is offline. ${feeds[h.id] ? 'Its latest news may be missing.' : 'Its news follow once it is back.'}`];
       // Without projects there it lacks nothing.
       if (older[h.id] && Object.values(fleet.projects).some((p) => p.hostId === h.id)) return [`${h.name} has an older Coocoo without the Feed. Its news follow after an update.`];
       if (failed[h.id]) return [`${h.name}: ${failed[h.id]}`];
@@ -113,6 +164,7 @@
 
     <div class="tabs" role="tablist">
       <button type="button" role="tab" aria-selected={tab === 'posts'} onclick={() => (tab = 'posts')}>New <span class="num">{posts.length}</span></button>
+      <button type="button" role="tab" aria-selected={tab === 'running'} onclick={() => (tab = 'running')}>Running <span class="num">{previews}</span></button>
       <button type="button" role="tab" aria-selected={tab === 'small'} onclick={() => (tab = 'small')}>Small changes <span class="num">{small.length}</span></button>
     </div>
 
@@ -127,10 +179,21 @@
           <p class="empty">{known.length ? 'Nothing here yet. When something is finished, it stands here.' : ''}</p>
         {/each}
       </section>
-      <aside aria-label="Small changes">
-        <h2>Small changes</h2>
-        <SmallChanges entries={small} {projectOf} {nameOf} isNew={(e) => news.has(e.id)} />
-      </aside>
+      <div class="side">
+        <aside class="running" aria-label="Running">
+          <h2>Running now</h2>
+          {#if Object.keys(pages).length || unknown.length}
+            <RunningPages pages={running} />
+          {:else}
+            <span class="spinner"></span>
+          {/if}
+          {#each unknown as text (text)}<p class="faint unknown">{text}</p>{/each}
+        </aside>
+        <aside class="small" aria-label="Small changes">
+          <h2>Small changes</h2>
+          <SmallChanges entries={small} {projectOf} {nameOf} isNew={(e) => news.has(e.id)} />
+        </aside>
+      </div>
     </div>
     {#if more}<button class="btn older" type="button" onclick={() => (limit += PAGE)}>Show earlier</button>{/if}
   </div>
@@ -231,11 +294,21 @@
     gap: 14px;
     min-width: 0;
   }
-  aside {
+  .side {
     position: sticky;
     top: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
     max-height: calc(100cqh - 40px);
     overflow-y: auto;
+  }
+  .unknown {
+    margin-top: 10px;
+    font-size: var(--fs-sm);
+  }
+  aside {
+    flex: none;
     padding: 16px;
     border: 1px solid var(--border);
     border-radius: var(--r-lg);
@@ -262,7 +335,7 @@
     }
     .tabs {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: 1fr 1.1fr 1.5fr;
       gap: 3px;
       padding: 3px;
       border-radius: var(--r-lg);
@@ -288,11 +361,12 @@
     .columns {
       grid-template-columns: minmax(0, 1fr);
     }
-    [data-tab='posts'] aside,
-    [data-tab='small'] .posts {
+    .columns:not([data-tab='posts']) .posts,
+    .columns:not([data-tab='running']) .running,
+    .columns:not([data-tab='small']) .small {
       display: none;
     }
-    aside {
+    .side {
       position: static;
       max-height: none;
       overflow: visible;

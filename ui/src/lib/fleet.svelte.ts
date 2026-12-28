@@ -239,6 +239,8 @@ export class Fleet {
   feedUnseen = $derived(Object.values(this.feedNew).reduce((a, b) => a + b, 0));
   /** Counts what changed in the Feed, on any host: the view loads it again. */
   feedChanges = $state(0);
+  /** Counts changes of what runs, per host: the Feed's view loads that list again. */
+  pagesChanges = $state<Record<string, number>>({});
   /** Entries of “Needs you” per `host:id`, open and closed today, kept current by `needs.updated`. */
   needs = $state<Record<string, Need>>({});
   /** Per host whose Coocoo knows them: until when dialogs and stopped agents are put off. */
@@ -1242,6 +1244,7 @@ export class Fleet {
       this.feedNew[host] = unseen;
       this.feedChanges++;
     });
+    c.on('pages.changed', (_, host) => (this.pagesChanges[host] = (this.pagesChanges[host] ?? 0) + 1));
     c.on('needs.updated', ({ need, alert, remind, later }, host) => {
       if (later) this.needsLater[host] = later;
       if (!need) return;

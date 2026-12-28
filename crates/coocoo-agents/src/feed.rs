@@ -403,10 +403,10 @@ impl Agents {
     }
 
     /// The agent of this host that asks.
-    fn feed_agent(&self) -> ApiResult<Arc<Agent>> {
+    pub(crate) fn feed_agent(&self) -> ApiResult<Arc<Agent>> {
         match current_origin() {
             Some(o) if o.actor == Actor::Agent && current_peer().is_none() => self.get(o.agent_id.as_deref().unwrap_or_default()),
-            _ => Err(ApiError::new("forbidden", "only this host's agents write in its Feed")),
+            _ => Err(ApiError::new("forbidden", "only this host's agents write here")),
         }
     }
 
@@ -592,7 +592,7 @@ impl Agents {
         self.edit_board(project_id, |b| Ok((b.cards.iter().find(doing).map(|c| c.id.clone()), false))).ok()?
     }
 
-    fn feed_redactors(&self, agent: &Agent, project_id: &str) -> Vec<Arc<crate::secret::Redactor>> {
+    pub(crate) fn feed_redactors(&self, agent: &Agent, project_id: &str) -> Vec<Arc<crate::secret::Redactor>> {
         let process = agent.state.lock().proc.as_ref().map(|p| p.redactor.clone());
         [self.project_redactor(Some(project_id))].into_iter().chain(process).collect()
     }

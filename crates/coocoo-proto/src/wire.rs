@@ -106,6 +106,8 @@ pub mod events {
     pub const NEEDS_UPDATED: &str = "needs.updated";
     /// `{ "unseen": usize }` — the Feed of this host changed; so many posts in it are new to the user.
     pub const FEED_CHANGED: &str = "feed.changed";
+    /// `{}` — which pages run on this host changed (`pages.list`).
+    pub const PAGES_CHANGED: &str = "pages.changed";
     /// `QuotaEvent` — a provider's limit pauses agents of this host, or they go on again.
     pub const QUOTA_UPDATED: &str = "quota.updated";
     /// `{}` — what this host knows about limits changed: a linked host asks (`quota.exchange`).
