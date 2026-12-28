@@ -33,6 +33,8 @@
 //!   Work of which it is not known what it is for keeps those orders open that came before it.
 //! - Work for an order is always handed out after the order came, so orders never wait for each
 //!   other in a circle, on however many hosts.
+//! - What the agent added, changed or closed in “Needs you” for an order is named in the next answer
+//!   about it ([`Entered`]), so that whoever sent the order does not add it once more.
 //! - A notice (`coocoo_send` with `notice`) owes nothing.
 //! - Agents on linked hosts report the same way through [`crate::mailbox`].
 //! - Collecting the answer with `coocoo_wait` drops the report ([`Agents::report_collected`]).
@@ -53,7 +55,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use coocoo_proto::util::{new_id, now_ms, truncate};
-use coocoo_proto::{AgentRole, AgentStatus, FromAgent, FromAgentKind, ItemKind, Quiet, UiRequest};
+use coocoo_proto::{AgentRef, AgentRole, AgentStatus, FromAgent, FromAgentKind, ItemKind, Quiet, UiRequest};
 use omp_rpc::PromptStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -137,6 +139,37 @@ impl About {
     fn read_something(&self) -> bool {
         self.notice || self.other
     }
+}
+
+/// What the agent did with an entry of “Needs you” since its latest answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Entered {
+    pub id: String,
+    pub title: String,
+    pub what: EntryChange,
+    /// What it worked on then ([`State::orders`]).
+    orders: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum EntryChange {
+    Added,
+    Changed,
+    Closed,
+}
+
+/// What a report says about `entered`; `None`: nothing.
+fn entered_text(entered: &[&Entered]) -> Option<String> {
+    let mut parts = Vec::new();
+    for (what, done) in [(EntryChange::Added, "added to"), (EntryChange::Changed, "changed in"), (EntryChange::Closed, "closed in")] {
+        let list: Vec<String> = entered.iter().filter(|e| e.what == what).map(|e| format!("“{}” (id {})", title(&e.title), e.id)).collect();
+        if !list.is_empty() {
+            parts.push(format!("{} {} {done} “Needs you”: {}.", list.len(), if list.len() == 1 { "entry" } else { "entries" }, list.join(", ")));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("(Coocoo: {} The agent sees to that itself, and the user's answers go to it: add none of it again.)", parts.join(" ")))
 }
 
 /// What an agent does and says about one message with reports, as long as all of it may be quiet
@@ -246,6 +279,7 @@ pub(crate) struct Ended {
     works: Vec<Work>,
     /// Requests of its agents that it passed on to the user, by agent.
     asked: Vec<(String, Value)>,
+    entered: Vec<Entered>,
 }
 
 /// Something the agent will hear of.
@@ -330,6 +364,7 @@ impl Ended {
         let mut notes: Vec<String> = Vec::new();
         if fits.contains(&Fit::Yes) {
             let for_these = |orders: &Vec<String>| told.orders.iter().flatten().any(|o| orders.contains(o));
+            notes.extend(entered_text(&self.entered.iter().filter(|e| for_these(&e.orders)).collect::<Vec<_>>()));
             let asks = |agent: &String| self.works.iter().any(|w| w.agent_id == *agent && w.orders.as_ref().is_some_and(for_these));
             let asked: Vec<&Value> = self.asked.iter().filter(|(agent, _)| asks(agent)).map(|(_, request)| request).collect();
             if !asked.is_empty() {
@@ -398,6 +433,20 @@ impl State {
             return Some(about.orders.clone());
         }
         self.jobs.clone().filter(|jobs| !jobs.is_empty())
+    }
+
+    /// The agent did `what` with the entry `id` of “Needs you”: its next answer says so.
+    pub(crate) fn enter(&mut self, id: &str, title: &str, what: EntryChange) {
+        let Some(mut orders) = self.orders().filter(|orders| !orders.is_empty()) else { return };
+        let before = self.entered.iter().position(|e| e.id == id).map(|at| self.entered.remove(at));
+        let what = match before.as_ref().map(|e| e.what) {
+            // Nobody heard of it.
+            Some(EntryChange::Added) if what == EntryChange::Closed => return,
+            Some(EntryChange::Added) => EntryChange::Added,
+            _ => what,
+        };
+        orders.extend(before.into_iter().flat_map(|e| e.orders));
+        self.entered.push(Entered { id: id.to_owned(), title: title.to_owned(), what, orders });
     }
 
     /// What reports of `agent_id` are about; `None`: not known.
@@ -502,6 +551,7 @@ impl State {
         }
         self.about = Some(About::default());
         let mut ended = self.answer(report, last, about);
+        self.entered.clear();
         if background {
             ended.works.push(Work { agent_id: String::new(), orders: self.jobs.clone(), since: i64::MAX });
         }
@@ -519,7 +569,7 @@ impl State {
             works.extend(self.on_their_way().map(|orders| Work { agent_id: String::new(), orders: orders.clone(), since: i64::MAX }));
             asked.extend(self.relays.iter().filter_map(|r| Some((r.relay.as_ref()?.agent_id.clone(), crate::relay::request_view(r, true)))));
         }
-        Ended { report, read: self.working.clone(), last, about, coordinator, works, asked }
+        Ended { report, read: self.working.clone(), last, about, coordinator, works, asked, entered: self.entered.clone() }
     }
 
     /// How the turn ended; `None` when the agent is not between turns.
@@ -785,6 +835,15 @@ impl Agents {
         !self.owners_of(target).is_empty() || self.watched(target)
     }
 
+    /// Who sent `agent` the messages `orders` and waits for the answer, here or on a linked host.
+    pub(crate) fn senders(&self, agent: &str, orders: &[String]) -> Vec<AgentRef> {
+        let mine = |a: &Awaited| a.agent_id == agent && a.host.is_none() && a.watch.as_ref().is_some_and(|w| orders.contains(w));
+        let here = self.owners_of(agent).into_iter().filter(|o| o.state.lock().awaiting.iter().any(mine));
+        let mut senders: Vec<AgentRef> = here.map(|o| AgentRef { id: o.id.clone(), title: o.summary().title, host_id: None }).collect();
+        senders.extend(self.watchers(agent, orders));
+        senders
+    }
+
     /// Agents owed a report by `target`.
     fn owners_of(&self, target: &str) -> Vec<Arc<Agent>> {
         self.agents.read().values().filter(|a| a.state.lock().awaiting.iter().any(|w| w.agent_id == target)).cloned().collect()
@@ -926,7 +985,7 @@ impl Agents {
         let Some(watch) = watch else { return };
         let report = Report { error: Some(why), ..Report::new(agent, Outcome::Error) };
         let (read, about) = (vec![watch.clone()], Some(vec![watch]));
-        self.hand_in(agent, &Ended { report, read, last: false, about, coordinator: false, works: Vec::new(), asked: Vec::new() });
+        self.hand_in(agent, &Ended { report, read, last: false, about, coordinator: false, works: Vec::new(), asked: Vec::new(), entered: Vec::new() });
     }
 
     /// `agent` opened `request` for the user: tell its owners, with what it asks when that is about

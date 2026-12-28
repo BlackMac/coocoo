@@ -618,3 +618,38 @@ async fn cards_of_other_hosts_and_of_entries_opened_again() {
     assert!(need.closed.is_none() && need.card_id.as_deref() == Some(card_id.as_str()));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn a_coordinator_adds_its_own_while_it_works_for_another() {
+    let root = temp();
+    let (agents, _) = host(&root);
+    // Agent `b` asked the coordinator something, which it reads now.
+    assert!(agents.await_report("b", "c", Some("w1")));
+    agents.get("c").unwrap().state.lock().has_read(Some("w1".into()), false, None, 0);
+    let id = added(&agents, "c", decision("When?")).await;
+    for n in 0..4 {
+        added(&agents, "c", todo(&format!("Task {n}"))).await;
+    }
+    assert!(by(&agents, Some("c"), "needs.add", todo("Task 4")).await.unwrap_err().message.contains("5 open already"));
+    // Closed before anybody heard of it: nothing to tell. Changed: still an added one.
+    let gone = agents.needs.lock().open().last().unwrap().id.clone();
+    by(&agents, Some("c"), "needs.close", json!({ "id": gone })).await.unwrap();
+    by(&agents, Some("c"), "needs.update", json!({ "id": id, "reason": "Quiet day." })).await.unwrap();
+    let entered = agents.get("c").unwrap().state.lock().entered.clone();
+    assert_eq!((entered.len(), entered.iter().all(|e| e.what == EntryChange::Added)), (4, true));
+
+    // The answer is the coordinator's; the other one hears of it, also after a crash, and once.
+    agents.edit_needs(|needs, _| Ok((needs.entry(&id)?.senders[0].title.clear(), vec![NeedsEvent::default()]))).unwrap();
+    by(&agents, None, "needs.answer", json!({ "id": id, "answer": "Tuesday" })).await.unwrap();
+    assert_eq!((left(&agents, "c").len(), left(&agents, "b").len()), (1, 0), "no message, so no turn");
+    agents.edit_needs(|needs, _| Ok((needs.entry(&id)?.untold = true, vec![NeedsEvent::default()]))).unwrap();
+    crate::write_meta(&agents.get("b").unwrap());
+    drop(agents);
+    let (agents, _) = host(&root);
+    agents.needs_after_restart();
+    let news = agents.get("b").unwrap().state.lock().settled.clone();
+    assert!(news.len() == 1 && news[0].starts_with("“When?”: the user answered “Tuesday”") && news[0].contains("agentId c"), "{news:?}");
+    let message = wrap(&news, "Go on");
+    assert_eq!((strip(&message), strip("Go on")), ("Go on", "Go on"));
+    let _ = std::fs::remove_dir_all(root);
+}

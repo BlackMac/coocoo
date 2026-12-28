@@ -134,11 +134,12 @@ fn utf16(text: &str) -> u64 {
 }
 
 /// `text` without the notes Coocoo puts in front of a message: the handoff of a fresh session
-/// (outermost), mentions in the Forum, a coordinator's new name and a question still open.
+/// (outermost), mentions in the Forum, what became of entries in “Needs you”, a coordinator's new name and a question still open.
 pub fn without_notes(text: &str) -> &str {
-    const NOTES: [(&str, &str); 4] = [
+    const NOTES: [(&str, &str); 5] = [
         ("[Coocoo handoff: ", "[End of the handoff; the user's message follows.]"),
         ("[Coocoo Forum: ", "[End of the Forum notice; the message to you follows.]"),
+        ("[Coocoo: news of the user's list “Needs you”", "[End of the news; the message to you follows.]"),
         // Not what a coordinator is told in a turn, which goes on behind it on the same line.
         (RENAMED, "”.]\n\n"),
         ("[Coocoo: the user has not answered yet what you asked before Coocoo restarted (", "do not ask it again.]\n\n"),
@@ -272,7 +273,8 @@ mod tests {
     #[test]
     fn notes_in_front_are_not_part_of_the_prompt() {
         let note = "[Coocoo handoff: earlier]\nstuff\n[End of the handoff; the user's message follows.]\n\n\
-                    [Coocoo Forum: you were mentioned in these threads.]\n- x\n[End of the Forum notice; the message to you follows.]\n\n";
+                    [Coocoo Forum: you were mentioned in these threads.]\n- x\n[End of the Forum notice; the message to you follows.]\n\n\
+                    [Coocoo: news of the user's list “Needs you”, about x.]\n- y\n[End of the news; the message to you follows.]\n\n";
         assert_eq!(without_notes(&format!("{note}go on")), "go on");
         let events = [prompted(T, Actor::User, "go on"), prompted(T + 5, Actor::Agent, "something else")];
         assert_eq!(check(&events, &[(T + 100, &format!("{note}go on")), (T + 200, &format!("{note}{MESSAGE}"))]), [true, false]);

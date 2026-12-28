@@ -13,6 +13,8 @@
 //!   owner's host fetches it with `fleet.mail`, writes it into the owner's `meta.json` and only
 //!   then acknowledges it, which deletes it here. Fetched again after a crash in between, a mail
 //!   whose watch is settled (or whose `seq` was seen) is dropped: every report arrives once.
+//! - **News** about entries of “Needs you” ([`News`]) go the same way beside the mail, where an older
+//!   Coocoo does not look: it never gets them, and nothing else is held up.
 //! - **Reconciling**: every fetch also names the watches and passed-on requests still open here;
 //!   what the owner's host has beyond them can never be settled and is dropped.
 //! - Fetches happen when a link comes up, on `fleet.mail`, after handing out, and once a minute
@@ -23,7 +25,7 @@ use std::sync::Arc;
 
 use coocoo_proto::insights::{Actor, current_origin, current_peer};
 use coocoo_proto::util::{now_ms, write_json_atomic};
-use coocoo_proto::{ApiError, ApiResult, ItemKind, UiRequest, events};
+use coocoo_proto::{AgentRef, ApiError, ApiResult, ItemKind, UiRequest, events};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -87,6 +89,18 @@ pub(crate) struct Mail {
     pub body: Body,
 }
 
+/// What became of an entry of “Needs you” that `agent_id` added while it worked for `owner`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct News {
+    seq: i64,
+    owner: String,
+    agent_id: String,
+    /// Of the agent.
+    title: String,
+    text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Queued {
     host: String,
@@ -101,6 +115,9 @@ pub(crate) struct Mailbox {
     watches: Vec<Watch>,
     pub relays: Vec<RemoteRelay>,
     queue: Vec<Queued>,
+    /// With the host each is for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    news: Vec<(String, News)>,
 }
 
 impl Mailbox {
@@ -115,6 +132,7 @@ impl Mailbox {
     fn prune(&mut self) {
         let old = now_ms() - KEEP_MS;
         self.queue.retain(|q| q.mail.seq > old);
+        self.news.retain(|(_, n)| n.seq > old);
         self.watches.retain(|w| w.since.max(w.told) > old);
     }
 }
@@ -124,6 +142,8 @@ impl Mailbox {
 #[serde(rename_all = "camelCase")]
 struct Delivery {
     items: Vec<Mail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    news: Vec<News>,
     /// Ids of the watches of the calling host's agents that are still open.
     watches: Vec<String>,
     /// Passed-on requests still open: `[agentId, requestId]`.
@@ -223,6 +243,23 @@ impl Agents {
     /// An agent of a linked host is owed a report by `agent_id`.
     pub(crate) fn watched(&self, agent_id: &str) -> bool {
         self.mail.lock().watches.iter().any(|w| w.agent_id == agent_id)
+    }
+
+    /// Agents of linked hosts that sent `agent_id` the messages `orders`.
+    pub(crate) fn watchers(&self, agent_id: &str, orders: &[String]) -> Vec<AgentRef> {
+        let mail = self.mail.lock();
+        let watches = mail.watches.iter().filter(|w| w.agent_id == agent_id && orders.contains(&w.id));
+        watches.map(|w| AgentRef { id: w.owner.clone(), title: String::new(), host_id: Some(w.host.clone()) }).collect()
+    }
+
+    /// Tell `owner` on `host` what became of an entry of `agent` in “Needs you”.
+    pub(crate) fn mail_news(&self, host: &str, owner: &str, agent: &AgentRef, text: &str) {
+        self.mailbox(|m| {
+            m.prune();
+            m.seq = (m.seq + 1).max(now_ms());
+            m.news.push((host.to_owned(), News { seq: m.seq, owner: owner.to_owned(), agent_id: agent.id.clone(), title: agent.title.clone(), text: text.to_owned() }));
+            ((), true, vec![host.to_owned()])
+        });
     }
 
     /// What `agent_id` owes agents of linked hosts, for each owner.
@@ -365,16 +402,18 @@ impl Agents {
         let MailParams { ack } = coocoo_proto::error::params(p)?;
         let peer = self.calling_peer()?;
         let delivery = self.mailbox(|m| {
-            let before = m.queue.len();
+            let before = m.queue.len() + m.news.len();
             if let Some(ack) = ack {
                 m.queue.retain(|q| q.host != peer || q.mail.seq > ack);
+                m.news.retain(|(host, n)| *host != peer || n.seq > ack);
             }
             let delivery = Delivery {
                 items: m.queue.iter().filter(|q| q.host == peer).map(|q| q.mail.clone()).collect(),
+                news: m.news.iter().filter(|(host, _)| *host == peer).map(|(_, n)| n.clone()).collect(),
                 watches: m.watches.iter().filter(|w| w.host == peer).map(|w| w.id.clone()).collect(),
                 relays: m.relays.iter().filter(|r| r.host == peer).map(|r| (r.agent_id.clone(), r.request_id.clone())).collect(),
             };
-            (delivery, m.queue.len() != before, Vec::new())
+            (delivery, m.queue.len() + m.news.len() != before, Vec::new())
         });
         coocoo_proto::error::ok(delivery)
     }
@@ -450,6 +489,14 @@ impl Agents {
                     }
                 }
                 last = Some(seq);
+            }
+            for news in delivery.news.into_iter().filter(|_| !held) {
+                last = last.max(Some(news.seq));
+                if let Ok(owner) = self.get(&news.owner)
+                    && self.settled_for(&owner, Some(host), &news.agent_id, &news.title, &news.text)
+                {
+                    stored.insert(owner.id.clone(), owner);
+                }
             }
             if !held && last.is_none() {
                 self.drop_unknown(host, open, &delivery.watches, &delivery.relays, &mut stored);

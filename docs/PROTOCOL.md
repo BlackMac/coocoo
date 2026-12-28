@@ -579,7 +579,7 @@ itself then. Refused are a to-do without `steps`, `link`, `pr` and `cardId`, and
 
 | Method | Who | Params | Result |
 |---|---|---|---|
-| `needs.list` | user, agents | `{ closedSince? }` | `{ needs: Need[], later, asks: true }` — the open entries and those closed since then; `later` maps `request:<id>` and `agent:<id>` to until when the user put that dialog or stopped agent off. An agent gets the open ones of its project (the Fleet Coordinator: of the host) |
+| `needs.list` | user, agents | `{ closedSince?, projectId? }` | `{ needs: Need[], later, asks: true }` — the open entries and those closed since then; `later` maps `request:<id>` and `agent:<id>` to until when the user put that dialog or stopped agent off. An agent gets the open ones of its project (the Fleet Coordinator: of the host) |
 | `needs.add` | agents | `{ kind, title (≤ 120 characters), reason (≤ 240), options? (decision: 2–4 of ≤ 80), effects? (as many, ≤ 160), recommended? (decision: one of them), link? (≤ 500), linkLabel? (≤ 40), steps? (≤ 8: { text (≤ 200), link?, linkLabel?, copy? (one line, ≤ 1000) }), pictures? (≤ 6: { file, caption? (≤ 80) }, images or HTML of ≤ 5 MiB, copied), worked?, otherwise?, after? (≤ 240 each), due? (a date, or a date and time in the host's zone or with an offset), lead? (minutes, 15), pr?, cardId?, urgent?, tellWhenDone?, projectId?, host? }` | `Need`; `projectId`/`host` (another project, also of a linked host) only from the Fleet Coordinator |
 | `needs.update` | user, agents | `{ id, … }` | `Need` — an agent changes any of these fields (an empty text or list removes one; a list replaces the old one), with `note?` for what the user asked; the user sends `urgent: ""` (not urgent, for good) or nothing (still relevant) |
 | `needs.close` | user, agents | `{ id, note? }` | `Need` — of an urgent entry an agent only reports that it is solved |
@@ -593,9 +593,15 @@ itself then. Refused are a to-do without `steps`, `link`, `pr` and `cardId`, and
 - **Who.** An agent changes its own entries, a coordinator all of its project on its host. An agent has
   at most one open entry, a coordinator five per project (the Fleet Coordinator five for each project it
   adds entries for), either of them five urgent ones besides; a refusal names what is open. An agent
-  that works for another one adds none that is not urgent: its report goes there. Refused as well are
+  that works for another one adds none that is not urgent: its report goes there. A coordinator always
+  adds those of its own project itself; the report to whoever it works for ends with the entries it
+  added, changed or closed for that order, once each, and when the user settles one that agent is told
+  in front of its next prompt, which starts no turn (to a linked host with `news` of `fleet.mail`; one
+  up to 0.28 does not look at it). Refused as well are
   a second open entry about the same `pr`, `cardId` or title, and one that names an open dialog (its
-  request id or agent id): that goes to the user with `coocoo_request_relay`. Agents use the tool
+  request id or agent id): that goes to the user with `coocoo_request_relay`. For the Fleet Coordinator
+  that holds also against the entries on the project's own host, which it can list (`needs.list
+  { projectId }` there; hosts up to 0.28 refuse that, and nothing is compared). Agents use the tool
   `coocoo_needs_you` (`action`: list, add, update, close), whose result always lists what is open.
   Secrets of the agent's process and of both projects are masked before anything is stored.
 - **The answer** is a message to the agent that begins with `[From the user's list “Needs you”: `, with

@@ -1226,7 +1226,7 @@ impl ToolEnv {
         const FIELDS: &[&str] = &["title", "reason", "options", "effects", "recommended", "link", "linkLabel", "steps", "pictures", "worked", "otherwise", "after", "due", "lead", "pr", "cardId", "urgent", "tellWhenDone"];
         let action = required(&args, "action")?;
         let (method, keys, own): (_, &[&str], &[&str]) = match action.as_str() {
-            "list" => ("needs.list", &[], &[]),
+            "list" => ("needs.list", &[], &["projectId", "host"]),
             "add" => ("needs.add", FIELDS, &["kind", "projectId", "host"]),
             "update" => ("needs.update", FIELDS, &["id", "note"]),
             "close" => ("needs.close", &[], &["id", "note"]),
@@ -1243,10 +1243,15 @@ impl ToolEnv {
             }
             params[key] = value.clone();
         }
+        if method == "needs.list" {
+            let host = self.host(&params.as_object().cloned().unwrap_or_default());
+            if let Some(params) = params.as_object_mut() {
+                params.remove("host");
+            }
+            return Ok(HostToolOutput::Text(crate::needs::tool_text("", &self.call(host, method, params)?)));
+        }
         let own_project = params.get("projectId").is_none();
-        let done = if method == "needs.list" {
-            String::new()
-        } else {
+        let done = {
             let need = self.call(None, method, params)?;
             let (id, title) = (need["id"].as_str().unwrap_or("?"), need["title"].as_str().unwrap_or_default());
             match action.as_str() {
@@ -2668,8 +2673,8 @@ Without a column the card goes to the bottom of todo: use that only for work the
                     "additionalProperties": false
                 }),
                 json!({
-                    "projectId": { "type": "string", "description": "add: the project it is about, when not yours." },
-                    "host": { "type": "string", "description": "add: that project's host, when not this one." }
+                    "projectId": { "type": "string", "description": "add, list: the project it is about, when not yours. Before you add something, look at what its coordinator has open there." },
+                    "host": { "type": "string", "description": "add, list: that project's host, when not this one." }
                 }),
             ),
             |env, args, _| env.needs_you(args),

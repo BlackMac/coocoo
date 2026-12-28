@@ -6,8 +6,10 @@
 //!   that added the entry. So the last way of an answer always stays on one machine, and the Fleet
 //!   Coordinator can add entries about projects of hosts whose Coocoo is older.
 //! - **Who**: an agent adds, changes and closes its own entries, a coordinator all of its project.
-//!   Who adds one comes from the request's origin. Whoever works for another agent adds none: its
-//!   report goes there. The number of open ones is limited; two about the same pull request, card
+//!   Who adds one comes from the request's origin. An agent that works for another one adds none: its
+//!   report goes there. A coordinator always adds those of its project itself; the report to whoever
+//!   it works for names them ([`crate::report::Entered`]), and what the user says to one comes to that
+//!   agent as news in front of its next prompt ([`Agents::tell_senders`]). The number of open ones is limited; two about the same pull request, card
 //!   or dialog are refused.
 //! - **Answers** are stored first and then left in the agent's outbox under a fixed id
 //!   ([`Agents::leave_message`]), so the agent gets each once, whenever the daemon dies. An agent
@@ -42,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Agents;
+use crate::report::EntryChange;
 use crate::state::{Agent, Life};
 
 const DAY_MS: i64 = 86_400_000;
@@ -99,6 +102,24 @@ struct Delivery {
     handed: bool,
 }
 
+const NEWS_OPEN: &str = "[Coocoo: news of the user's list “Needs you”, about entries that agents added while they worked for you. For your information: they got the answers themselves.]";
+const NEWS_CLOSE: &str = "[End of the news; the message to you follows.]";
+/// Waiting news of one agent, and characters of each.
+const MAX_NEWS: usize = 20;
+const MAX_NEWS_TEXT: usize = 500;
+
+/// `message` with [`State::settled`] in front ([`strip`] takes it off for the chat).
+///
+/// [`State::settled`]: crate::state::State::settled
+pub(crate) fn wrap(settled: &[String], message: &str) -> String {
+    format!("{NEWS_OPEN}\n- {}\n{NEWS_CLOSE}\n\n{message}", settled.join("\n- "))
+}
+
+/// `text` without leading news.
+pub(crate) fn strip(text: &str) -> &str {
+    text.strip_prefix(NEWS_OPEN).and_then(|rest| rest.split_once(NEWS_CLOSE)).map_or(text, |(_, message)| message.trim_start_matches('\n'))
+}
+
 /// A question of the user that is not in the agent's outbox yet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +150,12 @@ struct Entry {
     /// The user opened it again: its card no longer closes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     loose: bool,
+    /// Whoever its agents worked for when they added or changed it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    senders: Vec<AgentRef>,
+    /// They have yet to hear how it ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    untold: bool,
 }
 
 /// `needs.json`.
@@ -151,6 +178,8 @@ pub(crate) struct Needs {
 struct ListParams {
     /// Also entries closed since then (Unix ms).
     closed_since: Option<i64>,
+    /// Only this project's (agents).
+    project_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -325,20 +354,22 @@ impl Needs {
         }
     }
 
-    /// Refuse an entry like an open one: the same pull request or card, or, of the same project,
-    /// the same title.
+    /// Refuse an entry [`same`] as an open one.
     fn check_double(&self, need: &Need) -> ApiResult<()> {
-        let same = |n: &&Need| {
-            n.id != need.id
-                && ((need.pr.is_some() && n.pr == need.pr)
-                    || (need.card_id.is_some() && n.card_id == need.card_id)
-                    || (n.project_id == need.project_id && n.title.to_lowercase() == need.title.to_lowercase()))
-        };
-        match self.open().find(same) {
+        match self.open().find(|n| same(n, need)) {
             Some(n) => Err(ApiError::conflict(format!("not stored: “{}” (id {}) is about the same and still open. Change that one (action `update`) if there is something new", n.title, n.id))),
             None => Ok(()),
         }
     }
+}
+
+/// Two entries about one matter: the same pull request or card, or, of the same project, the same
+/// title.
+fn same(a: &Need, b: &Need) -> bool {
+    a.id != b.id
+        && ((a.pr.is_some() && a.pr == b.pr)
+            || (a.card_id.is_some() && a.card_id == b.card_id)
+            || (a.project_id == b.project_id && a.title.to_lowercase() == b.title.to_lowercase()))
 }
 
 /// Characters nobody sees, or that reorder what follows.
@@ -682,6 +713,14 @@ impl Agents {
     }
 
     async fn needs_call(self: &Arc<Self>, method: &str, p: Value) -> ApiResult<Value> {
+        if method == "needs.list" && current_peer().is_some() && current_origin().is_none_or(|o| o.actor == Actor::Agent) {
+            // The Fleet Coordinator there, or its host as it adds something about a project here.
+            self.calling_peer().map(drop).or_else(|_| self.fleet_caller().map(drop))?;
+            let ListParams { project_id, .. } = params(p)?;
+            let project = project_id.ok_or_else(|| ApiError::invalid("`projectId` is missing"))?;
+            let needs = self.needs.lock();
+            return Ok(json!({ "needs": needs.open().filter(|n| here(n) == Some(&project)).collect::<Vec<_>>() }));
+        }
         let caller = self.needs_caller()?;
         match method {
             "needs.list" => self.needs_list(&caller, params(p)?),
@@ -747,7 +786,7 @@ impl Agents {
         }
         let with_pictures = needs.stored.entries.iter().filter(|e| !e.need.pictures.is_empty());
         let entries_before: Vec<String> = with_pictures.map(|e| e.need.id.clone()).collect();
-        let unhanded = |e: &Entry| !e.asks.is_empty() || e.delivery.as_ref().is_some_and(|d| !d.handed);
+        let unhanded = |e: &Entry| e.untold || !e.asks.is_empty() || e.delivery.as_ref().is_some_and(|d| !d.handed);
         needs.stored.entries.retain(|e| unhanded(e) || e.need.closed.as_ref().is_none_or(|c| c.at > now - KEEP_MS));
         needs.stored.later.retain(|_, until| *until > now - DAY_MS);
         if let Err(err) = write_json_atomic(&needs.file, &needs.stored) {
@@ -789,7 +828,8 @@ impl Agents {
                 let fleet = self.is_fleet_coordinator(&me.id);
                 let mine = |n: &&Need| n.author.id == me.id || (n.project_host.is_none() && n.project_id.is_some() && n.project_id == me.project_id) || fleet;
                 let needs = self.needs.lock();
-                Ok(json!({ "needs": needs.open().filter(mine).collect::<Vec<_>>() }))
+                let wanted = |n: &&Need| p.project_id.is_none() || n.project_id == p.project_id;
+                Ok(json!({ "needs": needs.open().filter(mine).filter(wanted).collect::<Vec<_>>() }))
             }
         }
     }
@@ -1016,11 +1056,12 @@ impl Agents {
         let me = agent.summary();
         let coordinator = self.coordinator_of(&me.id);
         let urgent = p.urgent.as_deref().filter(|u| !u.trim().is_empty()).map(|u| field("urgent", u, MAX_REASON)).transpose()?;
-        if urgent.is_none() && self.works_for_another(agent, coordinator.is_some()) {
-            return Err(ApiError::conflict("not stored: you work for another agent, and your final answer of this turn goes to it by itself. Put it there, with your recommendation: it decides what goes to the user. What you need before you can go on is a question for `ask`"));
-        }
         let host = p.host.filter(|h| !h.is_empty() && h != self.host_id());
         let project_id = p.project_id.filter(|id| !id.is_empty()).or_else(|| me.project_id.clone().filter(|_| host.is_none()));
+        let leads = coordinator.is_some() && host.is_none() && project_id == me.project_id;
+        if urgent.is_none() && !leads && self.works_for_another(agent, coordinator.is_some()) {
+            return Err(ApiError::conflict("not stored: you work for another agent, and your final answer of this turn goes to it by itself. Put it there, with your recommendation: it decides what goes to the user. What you need before you can go on is a question for `ask`"));
+        }
         if (host.is_some() || project_id != me.project_id) && !self.is_fleet_coordinator(&me.id) {
             return Err(ApiError::new("forbidden", "only the Fleet Coordinator adds entries about other projects"));
         }
@@ -1091,6 +1132,8 @@ impl Agents {
         if let Some(card) = &need.card_id {
             self.check_card(&need, card).await?;
         }
+        self.check_double_there(&need).await?;
+        let senders = self.senders_of(agent);
         let limit = match (need.urgent.is_some(), coordinator.is_some()) {
             (true, _) => MAX_URGENT,
             (false, true) => MAX_COORDINATOR,
@@ -1113,15 +1156,40 @@ impl Agents {
                 )));
             }
             (need.created_at, need.updated_at) = (now, now);
-            needs.stored.entries.push(Entry { need: need.clone(), delivery: None, earlier: None, asks: Vec::new(), asked_id: None, loose: false });
+            needs.stored.entries.push(Entry { need: need.clone(), delivery: None, earlier: None, asks: Vec::new(), asked_id: None, loose: false, senders, untold: false });
             Ok((need.clone(), vec![NeedsEvent { alert: need.urgent.is_some(), ..Self::changed_need(&need) }]))
         });
         if added.is_err() && !files.is_empty() {
             self.tidy_pictures(&id).await;
         }
         let need = added?;
+        self.entered(agent, &need, EntryChange::Added);
         self.record_need("needs.add", &need, |event| event);
         Ok(need)
+    }
+
+    /// The project's coordinator on a linked host adds its entries there: refuse one it has already.
+    async fn check_double_there(&self, need: &Need) -> ApiResult<()> {
+        let (Some(host), Some(project)) = (&need.project_host, &need.project_id) else { return Ok(()) };
+        // An older Coocoo does not say.
+        let Ok(there) = self.orch()?.call(Some(host.clone()), "needs.list".to_owned(), json!({ "projectId": project })).await else { return Ok(()) };
+        let there: Vec<Need> = serde_json::from_value(there["needs"].clone()).unwrap_or_default();
+        match there.iter().find(|n| same(n, need)) {
+            Some(n) => Err(ApiError::conflict(format!("not stored: the project has “{}” (id {}, by “{}”) in “Needs you” already, on its own host. If something is new, tell its coordinator", n.title, n.id, crate::report::title(&n.author.title)))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whoever `agent` works for right now.
+    fn senders_of(&self, agent: &Agent) -> Vec<AgentRef> {
+        let orders = agent.state.lock().orders().unwrap_or_default();
+        self.senders(&agent.id, &orders)
+    }
+
+    /// `agent` did `what` with `need`: its next report says so.
+    fn entered(&self, agent: &Arc<Agent>, need: &Need, what: EntryChange) {
+        agent.state.lock().enter(&need.id, &need.title, what);
+        self.changed(agent);
     }
 
     /// What `agent` says at the end of its turn goes to whoever it works for.
@@ -1230,6 +1298,7 @@ impl Agents {
         };
         let alert = need.urgent.is_some() && before.urgent.is_none();
         self.write_pictures(&p.id, &files).await?;
+        let senders = agent.map(|agent| self.senders_of(agent)).unwrap_or_default();
         let changed = self.edit_needs(|needs, now| {
             if agent.is_some() {
                 needs.check_double(&need)?;
@@ -1250,6 +1319,11 @@ impl Agents {
                 need.asked = entry.need.asked.clone();
             }
             entry.loose &= need.card_id == before.card_id;
+            for sender in senders {
+                if !entry.senders.iter().any(|s| (&s.host_id, &s.id) == (&sender.host_id, &sender.id)) {
+                    entry.senders.push(sender);
+                }
+            }
             need.updated_at = now;
             entry.need = need.clone();
             Ok((need.clone(), vec![NeedsEvent { alert, ..Self::changed_need(&need) }]))
@@ -1258,6 +1332,9 @@ impl Agents {
             self.tidy_pictures(&p.id).await;
         }
         let need = changed?;
+        if let Some(agent) = agent {
+            self.entered(agent, &need, EntryChange::Changed);
+        }
         if matches!(caller, Caller::User) && before.urgent.is_some() && need.urgent.is_none() {
             self.record_need("needs.calm", &need, |event| event);
         }
@@ -1280,12 +1357,17 @@ impl Agents {
                         entry.need.solved = Some(NeedSolved { at: now, note });
                         Ok((entry.need.clone(), vec![Self::changed_need(&entry.need)]))
                     })?;
+                    self.entered(agent, &need, EntryChange::Changed);
                     return ok(need);
                 }
                 NeedEnd::Agent
             }
         };
-        ok(self.end_need(&p.id, why, None, note)?)
+        let need = self.end_need(&p.id, why, None, note)?;
+        if let Caller::Agent(agent) = caller {
+            self.entered(agent, &need, EntryChange::Closed);
+        }
+        ok(need)
     }
 
     // ─── the user ─────────────────────────────────────────────────────────────────────────
@@ -1444,6 +1526,7 @@ impl Agents {
             let entry = needs.open_entry(id)?;
             entry.need.closed = Some(NeedClosed { at: now, why, answer, note });
             entry.need.updated_at = now;
+            entry.untold = !entry.senders.is_empty() && matches!(why, NeedEnd::Answered | NeedEnd::Done | NeedEnd::Merged | NeedEnd::PrClosed | NeedEnd::CardDone);
             entry.delivery = receiver.filter(|_| tells(&entry.need)).map(|to| Delivery { id: format!("need:{}", new_id()), to: to.id.clone(), handed: false });
             Ok((entry.need.clone(), vec![Self::changed_need(&entry.need)]))
         })?;
@@ -1456,7 +1539,50 @@ impl Agents {
             }
         });
         self.hand_over(id);
+        self.tell_senders(id);
         Ok(need)
+    }
+
+    /// Let whoever its agent worked for know how entry `id` ended, if that is still to do. It starts
+    /// no turn there.
+    fn tell_senders(&self, id: &str) {
+        let Some((need, senders)) = self.needs.lock().entry(id).ok().filter(|e| e.untold).map(|e| (e.need.clone(), e.senders.clone())) else { return };
+        let Some(closed) = &need.closed else { return };
+        let text = format!("“{}”: {}", need.title, ended(closed));
+        for sender in &senders {
+            match &sender.host_id {
+                Some(host) => self.mail_news(host, &sender.id, &need.author, &text),
+                None => {
+                    if let Ok(agent) = self.get(&sender.id)
+                        && self.settled_for(&agent, None, &need.author.id, &need.author.title, &text)
+                    {
+                        self.changed(&agent);
+                    }
+                }
+            }
+        }
+        let noted = self.edit_needs(|needs, _| {
+            needs.entry(id)?.untold = false;
+            Ok(((), vec![Self::changed_need(&need)]))
+        });
+        if let Err(err) = noted {
+            tracing::warn!(need = %id, %err, "could not note that the news of an entry went out");
+        }
+    }
+
+    /// Keep for `owner` what became of an entry of `agent_id` (on `host`); whether it is new to it.
+    pub(crate) fn settled_for(&self, owner: &Agent, host: Option<&str>, agent_id: &str, title: &str, text: &str) -> bool {
+        let text: String = crate::report::title(&one_line(text)).chars().take(MAX_NEWS_TEXT).collect();
+        let place = host.map(|h| format!(", host {h}")).unwrap_or_default();
+        let line = format!("{text} (entry of agent “{}”, agentId {agent_id}{place})", crate::report::title(title));
+        let mut st = owner.state.lock();
+        if st.deleted || st.life == Life::Stopped || st.settled.contains(&line) {
+            return false;
+        }
+        st.settled.push(line);
+        let over = st.settled.len().saturating_sub(MAX_NEWS);
+        st.settled.drain(..over);
+        true
     }
 
     /// Leave the message about the end of entry `id` with its agent, if that is still to do.
@@ -1499,14 +1625,18 @@ impl Agents {
     /// After a start: outcomes the last daemon stored but did not hand over any more, and entries of
     /// agents that are gone.
     pub(crate) fn needs_after_restart(self: &Arc<Self>) {
-        let (due, asked, open): (Vec<String>, Vec<String>, Vec<Need>) = {
+        let (due, asked, untold, open): (Vec<String>, Vec<String>, Vec<String>, Vec<Need>) = {
             let needs = self.needs.lock();
             let asked = needs.stored.entries.iter().filter(|e| !e.asks.is_empty()).map(|e| e.need.id.clone()).collect();
             let due = needs.stored.entries.iter().filter(|e| e.delivery.as_ref().is_some_and(|d| !d.handed)).map(|e| e.need.id.clone()).collect();
-            (due, asked, needs.open().cloned().collect())
+            let untold = needs.stored.entries.iter().filter(|e| e.untold).map(|e| e.need.id.clone()).collect();
+            (due, asked, untold, needs.open().cloned().collect())
         };
         for id in asked {
             self.hand_asks(&id);
+        }
+        for id in untold {
+            self.tell_senders(&id);
         }
         for id in due {
             self.hand_over(&id);

@@ -620,7 +620,8 @@ impl Agents {
     /// the `command_output` that arrives ahead of the response.
     ///
     /// The first prompt of a fresh session carries the handoff note in front
-    /// ([`crate::handoff`]), and any prompt what mentions the agent in the Forum; both stay for
+    /// ([`crate::handoff`]), and any prompt what mentions the agent in the Forum and
+    /// what became of entries in “Needs you” ([`State::settled`]); all of it stays for
     /// the next prompt when this one does not reach the agent.
     ///
     /// `entry`: its place in the outbox ([`crate::outbox`]), which then follows it; one that was
@@ -641,12 +642,12 @@ impl Agents {
                 return Err(err);
             }
         };
-        let (note, mentions, renamed, open) = if slash.is_none() && !repeated {
+        let (note, mentions, settled, renamed, open) = if slash.is_none() && !repeated {
             let mut st = agent.state.lock();
             let renamed = std::mem::take(&mut st.renamed).then(|| st.summary.title.clone());
-            (st.handoff.take(), std::mem::take(&mut st.mentions), renamed, st.still_open())
+            (st.handoff.take(), std::mem::take(&mut st.mentions), std::mem::take(&mut st.settled), renamed, st.still_open())
         } else {
-            (None, Vec::new(), None, None)
+            (None, Vec::new(), Vec::new(), None, None)
         };
         let message = match &open {
             Some(open) => crate::kept::wrap(open, &message),
@@ -656,6 +657,7 @@ impl Agents {
             Some(title) => crate::own_name::wrap(title, &message),
             None => message,
         };
+        let message = if settled.is_empty() { message } else { crate::needs::wrap(&settled, &message) };
         let message = if mentions.is_empty() { message } else { crate::forum::wrap(&mentions, &message) };
         let message = match &note {
             Some(note) => crate::handoff::wrap(note, &message),
@@ -688,12 +690,17 @@ impl Agents {
                 let told = format!("With this message the agent learned of its mentions in the Forum:\n{}", mentions.join("\n"));
                 self.push_item(agent, ItemKind::Notice, told).await;
             }
+            if !settled.is_empty() {
+                let told = format!("With this message the agent learned what became of entries in “Needs you”:\n{}", settled.join("\n"));
+                self.push_item(agent, ItemKind::Notice, told).await;
+            }
         } else {
             let mut st = agent.state.lock();
             if let Some(note) = note {
                 st.handoff.get_or_insert(note);
             }
             st.mentions.splice(0..0, mentions);
+            st.settled.splice(0..0, settled);
             st.renamed |= renamed.is_some();
         }
         match &result {

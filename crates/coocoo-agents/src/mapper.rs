@@ -769,9 +769,9 @@ impl Mapper {
                     None => (String::new(), Vec::new()),
                 };
                 // The first prompt of a fresh session comes back with its handoff note in front;
-                // the chat shows that at the `contextCut` item. A notice about Forum mentions has a
-                // notice of its own, and who renamed the agent knows it.
-                let text = crate::kept::strip(crate::own_name::strip(crate::forum::strip(crate::handoff::strip(&text)))).to_owned();
+                // the chat shows that at the `contextCut` item. Forum mentions and what became of
+                // entries in “Needs you” have a notice of their own, and who renamed the agent knows it.
+                let text = crate::kept::strip(crate::own_name::strip(crate::needs::strip(crate::forum::strip(crate::handoff::strip(&text))))).to_owned();
                 if text.is_empty() && images.is_empty() {
                     return;
                 }

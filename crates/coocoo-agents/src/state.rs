@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::outbox::Outbox;
 use crate::relay::RelayAgain;
-use crate::report::{About, Awaited, Report, Stretch, Topic};
+use crate::report::{About, Awaited, Entered, Report, Stretch, Topic};
 use crate::timeline::Timeline;
 use crate::title::TitleFrom;
 
@@ -216,6 +216,10 @@ pub(crate) struct Meta {
     pub relay_again: Vec<RelayAgain>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entered: Vec<Entered>,
     #[serde(default)]
     pub forum_seen: i64,
     /// Absent in files of versions up to 0.25.
@@ -263,6 +267,11 @@ pub(crate) struct State {
     /// Forum posts that mention this agent and that it was not told about yet, one line each
     /// ([`crate::forum`]): sent with [`State::notices`], or in front of its next prompt.
     pub mentions: Vec<String>,
+    /// What became of entries of “Needs you” that others added while they worked for this agent,
+    /// one line each: in front of its next prompt ([`crate::needs`]).
+    pub settled: Vec<String>,
+    /// What it did in “Needs you” since its latest answer ([`State::enter`]).
+    pub entered: Vec<Entered>,
     /// Up to when its current session knows what is new in the Forum.
     pub forum_seen: i64,
     /// Where its title comes from ([`crate::title`]); `None`: not known, from an earlier version.
@@ -368,6 +377,8 @@ impl State {
             queued_live_steered: 0,
             notices: Vec::new(),
             mentions: Vec::new(),
+            settled: Vec::new(),
+            entered: Vec::new(),
             forum_seen: 0,
             title_from: None,
             renamed: false,
@@ -450,6 +461,8 @@ impl State {
         }
         state.relay_again = meta.relay_again;
         state.mentions = meta.mentions;
+        state.settled = meta.settled;
+        state.entered = meta.entered;
         state.forum_seen = meta.forum_seen;
         state.title_from = meta.title_from.or(meta.named.then_some(TitleFrom::Given));
         state.renamed = meta.renamed;
@@ -486,6 +499,8 @@ impl State {
             dialogs: self.dialogs().filter(|r| crate::kept::keepable(r)).cloned().collect(),
             relay_again: self.relay_again.clone(),
             mentions: self.mentions.clone(),
+            settled: self.settled.clone(),
+            entered: self.entered.clone(),
             forum_seen: self.forum_seen,
             title_from: self.title_from,
             named: false,
@@ -939,6 +954,8 @@ pub(crate) mod tests {
             dialogs: Vec::new(),
             relay_again: Vec::new(),
             mentions: Vec::new(),
+            settled: Vec::new(),
+            entered: Vec::new(),
             forum_seen: 0,
             title_from: None,
             named: false,

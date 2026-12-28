@@ -2482,3 +2482,57 @@ async fn a_question_about_a_todo_reaches_its_agent() {
     assert_eq!((&list["asks"], &list["needs"][0]["asked"]["reply"]["note"]), (&json!(true), &json!("I did the first half.")), "{list}");
     f.stop().await;
 }
+
+/// A coordinator adds an entry itself while it works for the Fleet Coordinator, on this and on
+/// another host: the report names it once, the answer is the coordinator's, and the Fleet Coordinator
+/// hears of it without a turn and cannot add it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_coordinator_adds_entries_while_it_works_for_the_fleet() {
+    let mut f = Fleet::new("entries").await;
+    let (q, d) = f.ui.project(None, &f.home_a, "q").await;
+    let (b, x) = (f.b_id.clone(), f.x.clone());
+    for (host, project, agent, title) in [(Some(b.as_str()), f.p.clone(), f.c.clone(), "Far?"), (None, q, d, "Near?")] {
+        let entry = json!({ "action": "add", "kind": "decision", "title": title, "reason": "Tested.", "options": ["Yes", "No"], "effects": ["", ""], "recommended": "Yes" });
+        let order = format!("Look. {title}\nRUN {}", json!([{ "tool": "coocoo_needs_you", "args": entry }, { "sleep": 2.0 }]));
+        f.ui.run(None, &x, json!([{ "tool": "coocoo_send", "args": { "agentId": agent, "host": host, "message": order } }])).await;
+        let list = f.ui.until(host, "needs.list", json!({}), |l| l["needs"].as_array().unwrap().iter().any(|n| n["title"] == title)).await;
+        let id = list["needs"].as_array().unwrap().iter().find(|n| n["title"] == title).unwrap()["id"].clone();
+        if host.is_none() {
+            // While the order is under way.
+            f.ui.ok(host, "needs.answer", json!({ "id": id, "answer": "Yes" })).await;
+        }
+        let named = format!("1 entry added to “Needs you”: “{title}” (id {}).", id.as_str().unwrap());
+        for _ in 0..200 {
+            if f.ui.chat(None, &x, "user").await.iter().any(|t| t.contains(&named)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        f.ui.idle(None, &x).await;
+        if host.is_some() {
+            let mut again = entry.clone();
+            (again["projectId"], again["host"]) = (json!(project), json!(host));
+            let refused = f.ui.result(None, &x, json!([{ "tool": "coocoo_needs_you", "args": again }])).await;
+            assert!(refused.contains(id.as_str().unwrap()) && refused.contains("on its own host"), "{refused}");
+            let there = f.ui.result(None, &x, json!([{ "tool": "coocoo_needs_you", "args": { "action": "list", "projectId": project, "host": host } }])).await;
+            assert!(there.contains(title), "{there}");
+            f.ui.ok(host, "needs.answer", json!({ "id": id, "answer": "Yes" })).await;
+        }
+        for _ in 0..200 {
+            if f.ui.chat(host, &agent, "user").await.iter().any(|t| t.contains("The user answered (as you recommended): Yes")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let before = f.ui.chat(None, &x, "user").await;
+        assert_eq!(before.iter().filter(|t| t.contains(&named)).count(), 1, "named once: {before:?}");
+        assert!(!before.iter().any(|t| t.contains("the user answered")), "no turn for the answer: {before:?}");
+        f.ui.ok(None, "agents.prompt", json!({ "id": x, "message": format!("How is {title}") })).await;
+        f.ui.idle(None, &x).await;
+        assert!(f.ui.chat(None, &x, "user").await.contains(&format!("How is {title}")), "the news are not in the user's message");
+        let notices = f.ui.chat(None, &x, "notice").await;
+        assert!(notices.iter().any(|t| t.contains(&format!("“{title}”: the user answered “Yes”"))), "{notices:?}");
+    }
+    f.stop().await;
+}
