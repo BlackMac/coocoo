@@ -6,21 +6,13 @@ $release = gh_latest();
 $platform = detect_platform($_SERVER['HTTP_USER_AGENT'] ?? '');
 $download = primary_download($platform, $release);
 $installers = release_installers($release);
-$stats = site('stats');
 $version = $release['tag'];
-
-// Pill text: the release title without the redundant "Coocoo vX.Y.Z".
-$pillTitle = trim(str_ireplace(['coocoo', $version], '', $release['name']), " \t-–·:");
-$pillTitle = $pillTitle !== '' ? $pillTitle : "What's new";
-
-$primaryKind = PLATFORM_INSTALLER[$platform] ?? null;
-$others = array_filter($installers, static fn ($k) => $k !== $primaryKind, ARRAY_FILTER_USE_KEY);
 
 $jsonld = json_encode([
     '@context' => 'https://schema.org',
     '@type' => 'SoftwareApplication',
     'name' => 'Coocoo',
-    'description' => 'Agentic development environment for omp: many coding agents, many machines, one calm overview.',
+    'description' => 'Say what should happen, and a team of AI agents gets to work on your own computers. A coordinator per project hands out the work; only real decisions reach you.',
     'applicationCategory' => 'DeveloperApplication',
     'operatingSystem' => 'macOS, Windows, Linux',
     'softwareVersion' => ltrim($version, 'v'),
@@ -32,322 +24,314 @@ $jsonld = json_encode([
 ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG);
 
 page_head([
-    'title' => 'Coocoo — Run ten agents. Answer only the ones that need you.',
-    'description' => 'Coocoo runs omp coding agents in parallel on your laptop and your servers and puts everything that needs you in one queue. The daemon idles at 7 MB.',
+    'title' => 'Coocoo: say what you want done, then get on with your day',
+    'description' => 'A team of AI agents on your own computers takes the whole job: it shares out the work, keeps going overnight and comes to you only for real decisions.',
     'path' => '/',
     'jsonld' => $jsonld,
     'vary_ua' => true,
     'body_class' => 'home',
+    'world' => true,
 ]);
 
-function download_button(array $download, array $release, string $extraClass = ''): void
+function download_button(array $download, array $release): void
 {
     ?>
-<a class="btn primary lg <?= e($extraClass) ?>" href="<?= e($download['href']) ?>" data-download<?= download_data_attrs($release) ?>>
-  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 2v8m0 0L5 7m3 3 3-3M3 13h10"/></svg><span data-download-label><?= e($download['label']) ?></span>
-</a>
+<a class="btn primary" href="<?= e($download['href']) ?>" data-download<?= download_data_attrs($release) ?>><span data-download-label><?= e($download['label']) ?></span></a>
+<?php
+}
+
+/** The still picture of a scene: shown without the 3D view, and until it has drawn its first frame. */
+function still(int $n, string $alt): void
+{
+    $wide = asset("assets/img/scene-$n-wide.webp");
+    $tall = asset("assets/img/scene-$n-tall.webp");
+    ?>
+<picture class="still"><source media="(max-aspect-ratio: 1/1)" srcset="<?= e($tall) ?>" width="840" height="1680"><img src="<?= e($wide) ?>" width="1600" height="1000" alt="<?= e($alt) ?>"<?= $n === 0 ? ' fetchpriority="high"' : ' loading="lazy"' ?> decoding="async"></picture>
 <?php
 }
 ?>
+<canvas id="world" aria-hidden="true"></canvas>
+<div class="labels" aria-hidden="true">
+  <?php foreach (['Spec', 'Plan', 'Code', 'Test', 'Review'] as $i => $station): ?>
+  <span data-label="line:<?= $i ?>" data-at="1"><?= $station ?></span>
+  <?php endforeach ?>
+  <span data-label="spark" data-at="2">Your sentence</span>
+  <span data-label="coordinator" data-at="3">The coordinator</span>
+  <span data-label="agent" data-at="3">An agent</span>
+  <span data-label="shop" data-at="3">Your shop</span>
+  <span data-label="forum" data-at="4">The Forum</span>
+  <span data-label="you" data-at="5">You talk to this one</span>
+  <span data-label="laptop" data-at="5">Your laptop</span>
+  <span data-label="desktop" data-at="5">Another computer</span>
+  <span data-label="server" data-at="5">A server</span>
+  <span data-label="improver" data-at="8">The Improver</span>
+</div>
 <main id="main">
-<header class="hero">
-  <div class="hero-bg" aria-hidden="true">
-    <div class="grid-bg"></div>
-    <svg class="arcs" viewBox="0 0 1100 1100"><defs><linearGradient id="arc-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7a88ff" stop-opacity=".9"/><stop offset="1" stop-color="#4a57f0" stop-opacity="0"/></linearGradient></defs><circle class="a1" cx="550" cy="550" r="520"/><circle class="a2" cx="550" cy="550" r="300"/></svg>
-  </div>
-  <div class="wrap">
-    <div class="hero-copy">
-      <a class="pill" href="/changelog"><b><?= e($version) ?></b> <?= e($pillTitle) ?> <span aria-hidden="true">→</span></a>
-      <h1><span class="soft">Run ten agents.</span><br>Answer only the ones that <span class="rot" data-rotate="need you.|are stuck.|are ready.|want a yes.">need you.</span></h1>
-      <p class="lede">Coocoo runs <b>omp</b> coding agents in parallel on your laptop and your servers, and puts every question, approval and finished diff in <b>one queue</b>. The daemon idles at <b><?= (int) floor((float) $stats['daemon_rss_mb']) ?>&nbsp;MB</b>.</p>
-      <div class="cta">
-        <?php download_button($download, $release) ?>
-        <a class="btn lg" href="#start" data-open-tab="tab-server"><span class="mono dim">$</span>&nbsp;coocoo serve</a>
-      </div>
-      <p class="cta-meta">
-        <?= e($version) ?><?php if ($download['format'] !== ''): ?> · <?= e($download['format']) ?><?php endif ?>
-        <?php if ($others !== []): ?> · <?= $download['installer'] ? 'also for' : 'for' ?>
-          <?php $links = []; foreach ($others as $kind => $asset) { $links[] = '<a href="' . e($asset['url']) . '">' . e($kind === 'deb' ? '.deb' : INSTALLER_LABELS[$kind][0]) . '</a>'; } echo implode(', ', $links); ?>
-        <?php endif ?>
-        · MIT, free, open source
-      </p>
-      <p class="cta-meta" data-mobile-note<?= in_array($platform, ['ios', 'android'], true) ? '' : ' hidden' ?>>On your phone? Run <code>coocoo pair</code> on any machine with Coocoo and scan the QR code.</p>
-    </div>
 
-    <section class="stage" data-demo="hero" aria-label="Interactive demo of the Coocoo overview">
-      <div class="try" data-try aria-hidden="true">Answer it — the agent is waiting</div>
-      <div class="app">
-        <div class="chrome" aria-hidden="true"><i></i><i></i><i></i><span>Coocoo — Overview</span></div>
-        <div class="app-body">
-          <aside class="side" aria-hidden="true">
-            <div class="chips"><span class="chip on">All hosts</span><span class="chip"><span class="dot g"></span>studio</span><span class="chip"><span class="dot g"></span>gpu-box</span><span class="chip"><span class="dot g"></span>phone</span></div>
-            <div class="nav-i on">▦ Overview <span class="badge" data-badge>0</span></div>
-            <div class="nav-i">⌕ Jump to… <kbd>⌘K</kbd></div>
-            <div class="sec-h">Projects</div>
-            <div class="nav-i">▸ atlas-web</div>
-            <div class="ag"><span class="dot b work" data-sdot="0"></span>Migrate billing to Stripe…</div>
-            <div class="ag"><span class="dot b work" data-sdot="1"></span>Dark mode polish for inv…</div>
-            <div class="nav-i">▸ coocoo</div>
-            <div class="ag"><span class="dot g"></span>Fix WebSocket reconnect…</div>
-            <div class="nav-i">▸ vision-train</div>
-            <div class="ag"><span class="dot b work"></span>Port data loader to Web…</div>
-          </aside>
-          <div class="main">
-            <div class="ov-h">
-              <h2>Overview</h2>
-              <div class="ov-st" aria-hidden="true">
-                <span><span class="dot b"></span><b data-count-working>3</b><span class="lab"> working</span></span>
-                <span><span class="dot o"></span><b data-count-need>0</b><span class="lab"> need you</span></span>
-                <span><span class="dot g"></span><b data-count-ready>1</b><span class="lab"> ready</span></span>
-              </div>
-            </div>
-            <div class="hosts" aria-hidden="true">
-              <div class="host">
-                <div class="hn">▭ studio <span class="dot g"></span><span class="n">2/3</span></div>
-                <div class="bar">CPU<span class="tr"><i data-host="cpu:23:100:%"></i></span><span class="v">23%</span></div>
-                <div class="bar">RAM<span class="tr"><i data-host="ram:42:64: GB"></i></span><span class="v">27.1 GB</span></div>
-                <div class="bd">daemon <b><?= e($stats['daemon_rss_mb']) ?> MB</b> · omp <b>412 MB</b>×2</div>
-              </div>
-              <div class="host">
-                <div class="hn">▤ gpu-box <span class="dot g"></span><span class="n">1/1</span></div>
-                <div class="bar">CPU<span class="tr"><i data-host="cpu:60:100:%"></i></span><span class="v">60%</span></div>
-                <div class="bar">RAM<span class="tr"><i data-host="ram:58:128: GB"></i></span><span class="v">73.9 GB</span></div>
-                <div class="bd">daemon <b>8.1 MB</b> · omp <b>188 MB</b>×1</div>
-              </div>
-              <div class="host phone">
-                <div class="hn">▯ phone <span class="dot g"></span><span class="n">viewer</span></div>
-                <div class="bar">via<span class="tr"><i class="full"></i></span><span class="v">tailnet</span></div>
-                <div class="bd">same UI in the browser · answers from the couch</div>
-              </div>
-            </div>
-            <div class="q-h"><span>⌂ Needs you</span> <small data-queue-note>· nothing right now</small><span class="keys" aria-hidden="true"><kbd>J</kbd><kbd>K</kbd> move · <kbd>↵</kbd> open</span></div>
-            <div class="queue">
-              <div class="row" data-row="0">
-                <span class="ic"><span class="dot b work" data-dot="0"></span></span>
-                <div class="ti">Migrate billing to Stripe Checkout v3 <span class="chip"><span class="dot g"></span>studio</span></div>
-                <div class="meta">2m</div>
-                <div class="sub" data-sub="0"><span class="todo"><span class="prog"><i class="s2" data-prog="0"></i></span><span data-prog-t="0">2/5</span></span><span>Editing <code>billing/checkout.ts</code></span></div>
-                <div class="ask" data-ask hidden>
-                  <div class="lbl">QUESTION</div>
-                  <p id="ask-q">Run the database migration <code>2026_10_23_add_checkout_sessions</code> against staging?</p>
-                  <div class="opts" role="group" aria-labelledby="ask-q">
-                    <button type="button" class="opt" data-answer="yes">Yes, run it <span class="rec">Recommended</span><kbd aria-hidden="true">1</kbd></button>
-                    <button type="button" class="opt" data-answer="dry">Dry run first <kbd aria-hidden="true">2</kbd></button>
-                    <button type="button" class="opt" data-answer="no">Not yet <kbd aria-hidden="true">3</kbd></button>
-                  </div>
-                </div>
-              </div>
-              <div class="row" data-row="1">
-                <span class="ic"><span class="dot b work" data-dot="1"></span></span>
-                <div class="ti">Dark mode polish for the invoices table <span class="chip"><span class="dot g"></span>studio</span></div>
-                <div class="meta">6m</div>
-                <div class="sub" data-sub="1"><span class="todo"><span class="prog"><i class="s3" data-prog="1"></i></span><span data-prog-t="1">3/5</span></span><span>Checking contrast in the browser</span></div>
-              </div>
-              <div class="row" data-row="2">
-                <span class="ic"><span class="dot b work"></span></span>
-                <div class="ti">Port data loader to WebDataset shards <span class="chip"><span class="dot g"></span>gpu-box</span></div>
-                <div class="meta">11m</div>
-                <div class="sub"><span class="todo"><span class="prog"><i class="s1" data-prog="2"></i></span><span data-prog-t="2">1/5</span></span><span>context 38% · $0.41</span></div>
-              </div>
-              <div class="row" data-row="3">
-                <span class="ic"><span class="ok">✓</span></span>
-                <div class="ti">Fix WebSocket reconnect backoff jitter <span class="chip"><span class="dot g"></span>studio</span></div>
-                <div class="meta">18m</div>
-                <div class="sub"><span class="diff">4 files <span class="p">+65</span> <span class="m">−7</span></span><span>Full-jitter exponential backoff, reset after 10 s stable.</span></div>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="toast" role="status" aria-live="polite" data-toast><span class="ok" aria-hidden="true">✓</span><span data-toast-text></span></div>
+<header class="scene hero" data-scene="0" id="top">
+  <div class="pin">
+    <?php still(0, 'An open double ring of folded paper, the Coocoo logo, with a glowing point in its opening. Paper birds circle around it in the morning light.') ?>
+    <div class="copy">
+      <h1>Say what you want done. Then get on with your&nbsp;day.</h1>
+      <p class="strip" data-strip><span class="typed">My bakery needs an online shop.</span><i data-spark aria-hidden="true"></i></p>
+      <p class="say">A whole team of AI agents builds your shop, your app or your own tool, on your own computers. They share out the work, keep at it overnight, and come to you only when something is yours to decide.</p>
+      <div class="cta" data-low>
+        <?php download_button($download, $release) ?>
+        <a class="btn" href="#line">See what happens</a>
       </div>
-      <p class="sr-only" aria-live="polite" data-announce></p>
-    </section>
+      <p class="meta">Free and open source, for macOS, Windows and Linux. You bring your own AI subscription.<span data-mobile-note<?= in_array($platform, ['ios', 'android'], true) ? '' : ' hidden' ?>> It runs on a computer; your phone is for watching and answering.</span></p>
+    </div>
   </div>
 </header>
 
-<section class="proof wrap" aria-label="Measured resource use">
-  <div class="nums reveal">
-    <div class="num"><div class="v"><span data-count-to="<?= e($stats['daemon_rss_mb']) ?>"><?= e($stats['daemon_rss_mb']) ?></span><small>MB</small></div><div class="l">daemon memory, idle</div><div class="s">RSS, peered, one hibernated agent</div></div>
-    <div class="num"><div class="v"><span data-count-to="0">0</span><small>CPU</small></div><div class="l">when nobody is watching</div><div class="s">0 ticks in 30 s, no polling</div></div>
-    <div class="num"><div class="v"><span data-count-to="<?= e($stats['binary_mb']) ?>"><?= e($stats['binary_mb']) ?></span><small>MB</small></div><div class="l">one binary, web UI inside</div><div class="s">Rust daemon, no Node, no Electron</div></div>
-    <div class="num"><div class="v"><span data-count-to="<?= e($stats['ui_kb']) ?>"><?= e($stats['ui_kb']) ?></span><small>KB</small></div><div class="l">initial UI bundle</div><div class="s">gzipped, Svelte 5</div></div>
+<section class="scene" data-scene="1" id="line">
+  <div class="pin">
+    <?php still(1, 'A grey conveyor belt runs through five identical gates: spec, plan, code, test, review. The same block moves along it over and over.') ?>
+    <div class="copy">
+      <h2>Until now, AI helpers needed a boss:&nbsp;you.</h2>
+      <p class="say">To get more out of them, people build a factory: a fixed line of steps that you set up, watch, repair, and rebuild when something new comes along.</p>
+      <p class="tech" data-low>The software factory: spec, plan, code, test, review. Agents fill fixed stations, output drops out at the end, and whoever built the line keeps tuning it.</p>
+    </div>
   </div>
-  <p class="note">Measured on <?= e($stats['measured']) ?>. <a href="<?= e($stats['method_url']) ?>">Method</a></p>
 </section>
 
-<section class="feat wrap" id="queue">
-  <div class="split">
-    <div class="txt reveal">
-      <p class="eyebrow">01 · ONE QUEUE</p>
-      <h2>Stop tab-hopping.<br><span class="dim">The agents come to you.</span></h2>
-      <p class="big">Questions, approvals, errors and finished turns from every agent on every machine land in one needs-you queue. Triage it with J/K and answer inline.</p>
-      <ul class="checks">
-        <li><span><b>Structured questions,</b> not a terminal prompt you have to find. omp's ask dialogs become buttons.</span></li>
-        <li><span><b>Diff stat, todo progress, context and cost</b> for every agent at a glance.</span></li>
-        <li><span><b>Git state per agent:</b> branch, ahead/behind, conflicts, other agents in the same checkout.</span></li>
+<section class="scene" data-scene="2" id="free">
+  <div class="pin">
+    <?php still(2, 'The line has come apart. The slats of the belt have folded into coloured paper birds that rise together into a blue sky.') ?>
+    <div class="copy">
+      <h2>Now you only say what you&nbsp;want.</h2>
+      <p class="say">No line to build, no steps to wire up. The right team forms around your job, and a different one around the next.</p>
+      <p class="tech" data-low>No pipeline, no graph, no roles to define up front. Who does what is decided per task, while the work is running. Tests, a reviewer or a pull request are part of it when your rules ask for them.</p>
+    </div>
+  </div>
+</section>
+
+<section class="scene" data-scene="3" id="team">
+  <div class="pin">
+    <?php still(3, 'In the middle stands the ring, the coordinator. Six paths lead to six small tables. At each one a bird works on a piece, and the pieces become an online shop with a striped awning.') ?>
+    <div class="copy">
+      <h2>Somebody else runs the&nbsp;team.</h2>
+      <p class="say">A coordinator takes your job, finds the right ones for it and puts the finished pieces together. You don’t assign, remind or chase.</p>
+      <p class="tech" data-low>Every project has a coordinator. It hands a task to an agent that fits or starts a new one, in its own git worktree and branch when others are at work, on a model picked by your rules. It asks once per kind of task and keeps the answer in the repository.</p>
+    </div>
+  </div>
+</section>
+
+<section class="scene" data-scene="4" id="forum">
+  <div class="pin">
+    <?php still(4, 'Birds carry small notes to a notice board and read what others have pinned there.') ?>
+    <div class="copy">
+      <h2>They sort things out among themselves.</h2>
+      <p class="say">What one finds out, it pins to a board for the others. Finished work is reported by itself. You are no longer the messenger.</p>
+      <p class="tech" data-low>The Forum holds findings with their evidence, questions, and claims on what only one agent can use at a time, like a port or a heavy build. Results are reported to the coordinator on their own and start the next step, such as the merge.</p>
+    </div>
+  </div>
+</section>
+
+<section class="scene" data-scene="5" id="fleet">
+  <div class="pin">
+    <?php still(5, 'Seen from far away: the project stood on a laptop. Next to it a desktop computer and a server carry more projects, each with its own ring. Birds fly between them and one large ring in front.') ?>
+    <div class="copy">
+      <h2>All your projects move. You&nbsp;talk&nbsp;to&nbsp;one.</h2>
+      <p class="say">That was one project. Have several, on several computers. One chief coordinator knows who looks after what, and brings you the results.</p>
+      <p class="tech" data-low>The Fleet Coordinator leads the project coordinators on every linked machine. It hands them work, gets their reports, and passes their questions on to you. Machines link over your network, Tailscale or SSH.</p>
+    </div>
+  </div>
+</section>
+
+<section class="scene dark" data-scene="6" id="night">
+  <div class="pin">
+    <?php still(6, 'The same computers at night under the stars. The rings glow, the birds keep flying. One project rests for a while.') ?>
+    <div class="copy">
+      <h2>It goes on while you&nbsp;sleep.</h2>
+      <ul class="hours" aria-label="A night, as an example">
+        <li><b>23:40</b> Your AI subscription hits its limit. The agents pause.</li>
+        <li><b>02:00</b> The limit is over. They go on where they stopped.</li>
+        <li><b>08:00</b> One message: what got finished, and what needs you.</li>
       </ul>
-    </div>
-    <div class="card glow reveal" data-demo="triage" aria-hidden="true">
-      <div class="tri-keys"><kbd data-key="j">J</kbd><kbd data-key="k">K</kbd><span>triage</span></div>
-      <div class="qrow sel" data-tri>
-        <span class="ic"><span class="dot o pulse"></span></span>
-        <div class="ti">Host stats panel with per-agent memory</div><div class="meta">4m</div>
-        <div class="sub">How should CPU and memory history be shown?</div>
-        <div class="opts"><span class="opt">Sparklines <span class="rec">Recommended</span></span><span class="opt">Stacked area</span><span class="opt">Numbers only</span></div>
-      </div>
-      <div class="qrow" data-tri>
-        <span class="ic err">!</span>
-        <div class="ti">Port data loader to WebDataset shards</div><div class="meta">11m</div>
-        <div class="sub err">anthropic: 529 overloaded_error — retries exhausted (3/3)</div>
-      </div>
-      <div class="qrow" data-tri>
-        <span class="ic ok">✓</span>
-        <div class="ti">Dark mode polish for the invoices table</div><div class="meta">9m</div>
-        <div class="sub"><span class="diff">3 files <span class="p">+10</span> <span class="m">−5</span></span> Ready for review</div>
-      </div>
+      <p class="tech" data-low>When a usage limit with a known end is reached, agents pause instead of failing and resume the interrupted turn once the window resets. Messages, reports and open questions survive a restart of Coocoo.</p>
     </div>
   </div>
 </section>
 
-<section class="feat wrap" id="fleet">
-  <div class="split rev">
-    <div class="txt reveal">
-      <p class="eyebrow">02 · EVERY MACHINE</p>
-      <h2>Your laptop, your GPU box,<br><span class="dim">your phone. One window.</span></h2>
-      <p class="big">The same daemon runs on desktops and headless servers. Link them over LAN, Tailscale or an SSH tunnel Coocoo supervises itself, and agents on one host can spawn and await agents on another.</p>
-      <div class="term"><span class="c"># on the server</span><br><span class="pr">$</span> coocoo pair<br><span class="c">→ http://gpu-box:7421/#token=…  (QR code for your phone)</span><br><span class="pr">$</span> <span class="caret"></span></div>
+<section class="scene dark" data-scene="7" id="decide">
+  <div class="pin">
+    <?php still(7, 'Everything is quiet. The birds are asleep around the ring. A single amber light is on its way to you.') ?>
+    <div class="copy">
+      <h2>What is left for you: the&nbsp;decisions.</h2>
+      <p class="say">They wait for you in one list, on your phone too, while the others carry on. Go ahead, decide this one.</p>
+      <p class="tech" data-low>“Needs you” collects questions, approvals and decisions from every machine. Coordinators answer what your rules already settle. Secrets and permissions always come to you.</p>
     </div>
-    <div class="card glow fleet reveal" data-demo="fleet" aria-hidden="true">
-      <svg class="lines" data-lines></svg>
-      <div class="node home n0"><div class="nh"><span class="dot g"></span>studio <span class="k">laptop · home</span></div><div class="mini"><i></i><i></i><i></i><i></i><i></i></div><div class="ram">daemon <?= e($stats['daemon_rss_mb']) ?> MB</div></div>
-      <div class="node n1"><div class="nh"><span class="dot g"></span>gpu-box <span class="k">ssh tunnel</span></div><div class="mini"><i></i><i></i><i></i><i></i><i></i></div><div class="ram">daemon 8.1 MB</div></div>
-      <div class="node n2"><div class="nh"><span class="dot g"></span>ci-runner <span class="k">tailnet</span></div><div class="mini"><i></i><i></i><i></i><i></i><i></i></div><div class="ram">daemon 7.9 MB</div></div>
-    </div>
-  </div>
-</section>
-
-<section class="feat wrap" id="browser">
-  <div class="split">
-    <div class="txt reveal">
-      <p class="eyebrow">03 · AGENTS THAT SEE</p>
-      <h2>One browser.<br><span class="dim">Agent drives, you can grab the wheel.</span></h2>
-      <p class="big">Each project gets a Chromium owned by the daemon, on the host where the code runs. omp's browser tool drives it; you watch the same tab live and take over with mouse and keyboard, even from your phone.</p>
-      <ul class="checks">
-        <li><span><b>Design mode:</b> click an element, it becomes prompt context: screenshot, selector, computed styles, HTML.</span></li>
-        <li><span><b>Starts on first use, stops when idle.</b> No browser eating RAM in the background.</span></li>
-      </ul>
-    </div>
-    <div class="shot reveal" data-demo="picker">
-      <img src="<?= e(asset('assets/img/agent-browser.webp')) ?>" srcset="<?= e(asset('assets/img/agent-browser-720.webp')) ?> 720w, <?= e(asset('assets/img/agent-browser.webp')) ?> 1280w" sizes="(max-width: 900px) 100vw, 640px" width="1280" height="800" loading="lazy" decoding="async" alt="A Coocoo agent driving the project's browser, with the live view on the right">
-      <div class="pk pk0 on" aria-hidden="true"><span>h1 · Demo Counter</span></div>
-      <div class="pk pk1" aria-hidden="true"><span>button#inc · design mode</span></div>
-      <div class="pk pk2" aria-hidden="true"><span>button · Reset</span></div>
-      <div class="cur-track c0" aria-hidden="true"><svg class="cursor" viewBox="0 0 24 24"><path d="M3 2l7 19 2.5-7.5L20 11z" fill="#fff" stroke="#000" stroke-width="1.2"/></svg></div>
-    </div>
-  </div>
-</section>
-
-<section class="feat wrap" id="ram">
-  <div class="split rev">
-    <div class="txt reveal">
-      <p class="eyebrow">04 · STAYS OUT OF YOUR RAM</p>
-      <h2>The memory goes to<br><span class="dim">the agents. Not to us.</span></h2>
-      <p class="big">A Rust daemon instead of Node and Electron, a Tauri shell on the system webview. Idle agents hibernate after <?= (int) $stats['hibernate_min'] ?> minutes and resume their omp session on the next prompt.</p>
-    </div>
-    <div class="card glow reveal" data-demo="ram">
-      <div class="ramviz">
-        <div class="rv"><span class="lab">Coocoo daemon</span><span class="tr"><i class="daemon"></i></span><span class="val"><?= e($stats['daemon_rss_mb']) ?> MB</span></div>
-        <div class="rv"><span class="lab">omp agent, busy</span><span class="tr"><i class="agent"></i></span><span class="val"><?= e($stats['agent_mb']) ?> MB</span></div>
-        <div class="rv"><span class="lab">Chromium tab</span><span class="tr"><i class="chromium"></i></span><span class="val"><?= e($stats['chromium_mb']) ?> MB</span></div>
-        <div class="rv"><span class="lab">hibernated agent</span><span class="tr"><i class="hib"></i></span><span class="val">0 MB</span></div>
-      </div>
-      <div class="timeline">
-        <p class="tl-h">One agent, one afternoon</p>
-        <div class="tl"><span class="tl-l">status</span><span class="segs"><i class="s-work w30"></i><i class="s-wait w8"></i><i class="s-work w14"></i><i class="s-idle w18"></i><i class="s-hib w30"></i></span></div>
-        <div class="tl"><span class="tl-l">memory</span><span class="segs"><i class="s-mem w70"></i><i class="s-zero w30"></i></span></div>
-        <p class="tl-n">Idle for <?= (int) $stats['hibernate_min'] ?> min → the process exits, the session stays → 0 MB until your next prompt.</p>
+    <div class="phone" data-fade data-low role="group" aria-label="Example of a question in Coocoo">
+      <div class="ui">
+        <p class="ui-h">Overview</p>
+        <p class="ui-s"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>Needs you</p>
+        <article class="need" data-need>
+          <p class="n-h"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2zM13 8H7M17 12H7"/></svg><b>Decision</b><span>Bakery shop</span><small>2m</small></p>
+          <h3 id="q">Should the shop take orders on Sundays?</h3>
+          <p class="n-r">Everything else is ready.</p>
+          <div class="opts" role="radiogroup" aria-labelledby="q">
+            <button type="button" class="opt" role="radio" aria-checked="true" data-value="yes" data-text="Yes, on Sundays too" data-result="The shop takes orders on Sundays too."><i></i><span>Yes, on Sundays too</span><em>Recommended</em></button>
+            <button type="button" class="opt" role="radio" aria-checked="false" tabindex="-1" data-value="no" data-text="No, closed on Sundays" data-result="The shop stays closed on Sundays."><i></i><span>No, closed on Sundays</span></button>
+          </div>
+          <button type="button" class="send" data-send>Send “Yes, on Sundays too”</button>
+          <p class="n-f">Your answer goes to Bakery shop coordinator.</p>
+        </article>
+        <div class="calm" data-after hidden>
+          <p class="c-l" role="status"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg><span>Nothing needs you right now.</span></p>
+          <p class="n-r"><b data-outcome></b> The team is back at work.</p>
+          <button type="button" class="again" data-again>Decide again</button>
+        </div>
       </div>
     </div>
   </div>
 </section>
 
-<section class="feat wrap" id="kanban">
-  <div class="split">
-    <div class="txt reveal">
-      <p class="eyebrow">05 · QUEUE THE WORK</p>
-      <h2>A board per project.<br><span class="dim">Agents finish their own cards.</span></h2>
-      <p class="big">Ask for a refinement and the agent researches, asks you the rest, and attaches a plan with UI mocks. Hand the card over and it commits when done. Importers fill the inbox from RSS, any command, or a script.</p>
-    </div>
-    <div class="card glow reveal" data-demo="kanban" aria-hidden="true">
-      <div class="kb" data-board>
-        <div class="col"><h3>Inbox <span>2</span></h3><div class="kc">Homepage<div class="who"><span class="dot"></span>refined · 2 mocks</div></div><div class="kc">Changelog page<div class="who"><span class="dot"></span>inbox · from RSS</div></div></div>
-        <div class="col"><h3>Todo <span>2</span></h3><div class="kc">Dark mode for diff view<div class="who"><span class="dot"></span>todo</div></div><div class="kc">SSH peer docs<div class="who"><span class="dot"></span>todo</div></div></div>
-        <div class="col"><h3>Doing <span>1</span></h3><div class="kc">Host stats history<div class="who"><span class="dot b work"></span>agent · studio</div></div></div>
-        <div class="col"><h3>Done <span>1</span></h3><div class="kc">Fix reconnect jitter<div class="who"><span class="dot g"></span>committed a41f2c9</div></div></div>
-      </div>
+<section class="scene" data-scene="8" id="improve">
+  <div class="pin">
+    <?php still(8, 'A path full of knots, coloured red. A green ring travels along it and leaves the path straight and green behind it. At its end the pile of finished blocks grows.') ?>
+    <div class="copy">
+      <h2>And it improves how it&nbsp;works.</h2>
+      <p class="say">The Improver watches the others. It counts what keeps going wrong, gets one small thing changed, and counts again.</p>
+      <article class="post" aria-label="Example of a post by the Improver">
+        <p class="p-m"><span class="p-ex">Invented example</span><b>Result</b></p>
+        <h3>Two agents no longer block each other</h3>
+        <div class="p-n"><p><small>before</small>1 in 6</p><p><small>now</small>1 in 50<span>jobs had to be started again</span></p></div>
+      </article>
+      <p class="tech" data-low>In a factory you tune the line. Here the Improver does: a starting value first, a small reversible change, then the value after it. It is off until you switch it on, only suggests until you allow more, and uses your quota.</p>
     </div>
   </div>
 </section>
 
-<section class="feat wrap" id="omp">
-  <div class="center reveal">
-    <p class="eyebrow">06 · BUILT FOR OMP</p>
-    <h2>No lowest common denominator.</h2>
-    <p class="big">Coocoo speaks <a href="https://github.com/can1357/oh-my-pi">omp</a>'s RPC protocol directly. That is why it can show you things other wrappers can't.</p>
-  </div>
-  <div class="omp">
-    <div class="card glow reveal"><div class="ic2" aria-hidden="true">?</div><h3>Real dialogs</h3><p>ask, confirm, select and input become answerable cards on any client.</p></div>
-    <div class="card glow reveal"><div class="ic2" aria-hidden="true">⇄</div><h3>Cross-host orchestration</h3><p>Spawn, message and wait for agents on any host. Injected as host tools, no MCP server.</p></div>
-    <div class="card glow reveal"><div class="ic2" aria-hidden="true">%</div><h3>Quota where you type</h3><p>The composer shows your provider's 5-hour and weekly windows, the way the provider meters them.</p></div>
-  </div>
-</section>
-
-<section class="start wrap" id="start">
-  <div class="reveal">
-    <p class="eyebrow">GET STARTED</p>
-    <h2>Two minutes to your first fleet.</h2>
-    <p class="big">You need <a href="https://github.com/can1357/oh-my-pi">omp</a> installed and logged in, plus git. Chromium is optional, for browser features.</p>
-    <div class="tabs" role="tablist" aria-label="Setup">
-      <button type="button" role="tab" id="tab-desktop" aria-controls="panel-desktop" aria-selected="true">Desktop</button>
-      <button type="button" role="tab" id="tab-server" aria-controls="panel-server" aria-selected="false" tabindex="-1">Server</button>
-      <button type="button" role="tab" id="tab-phone" aria-controls="panel-phone" aria-selected="false" tabindex="-1">Phone</button>
-    </div>
-    <div class="term panel" role="tabpanel" id="panel-desktop" aria-labelledby="tab-desktop">
-      <div><span class="c"># download the installer for your OS and open it</span></div>
-      <div><span class="c"># macOS: after the first blocked launch, System Settings → Privacy &amp; Security → Open Anyway</span></div>
-      <div><span class="c"># closing the window hides it to the tray, agents keep running</span></div>
-    </div>
-    <div class="term panel" role="tabpanel" id="panel-server" aria-labelledby="tab-server" hidden>
-      <button type="button" class="copy" data-copy>Copy</button>
-      <div><span class="c"># easiest: desktop app → Hosts &amp; Settings → Add host → SSH → user@server, tick “install”</span></div>
-      <div><span class="c"># or install it on the server (Linux, macOS; no Rust needed):</span></div>
-      <div><span class="pr">$</span> <span data-cmd>curl -fsSL https://coocoo.dev/install.sh | sh</span></div>
-      <div><span class="pr">$</span> <span data-cmd>coocoo serve --listen 0.0.0.0:7421</span> <span class="c"># LAN / Tailscale</span></div>
-      <div><span class="pr">$</span> <span data-cmd>coocoo pair</span> <span class="c"># connect link + QR code</span></div>
-    </div>
-    <div class="term panel" role="tabpanel" id="panel-phone" aria-labelledby="tab-phone" hidden>
-      <button type="button" class="copy" data-copy>Copy</button>
-      <div><span class="pr">$</span> <span data-cmd>coocoo pair</span> <span class="c"># on any machine running Coocoo</span></div>
-      <div><span class="c"># scan the QR code: same UI as the desktop, on your LAN or tailnet</span></div>
-    </div>
-  </div>
-
-  <div class="final reveal" id="download">
-    <svg class="final-logo" aria-hidden="true"><use href="#logo"/></svg>
-    <h2>Let them work.<br>You decide.</h2>
-    <div class="cta">
-      <?php download_button($download, $release) ?>
-      <a class="btn lg" href="<?= e(repo_url()) ?>">★ Star on GitHub</a>
-    </div>
-    <?php if ($installers !== []): ?>
-    <ul class="os">
-      <?php foreach ($installers as $kind => $asset): ?>
-      <li><a href="<?= e($asset['url']) ?>"><?= e(INSTALLER_LABELS[$kind][0] . ' ' . INSTALLER_LABELS[$kind][1]) ?></a><?php if ($asset['size'] > 0): ?> <span><?= e(fmt_size($asset['size'])) ?></span><?php endif ?></li>
+<div class="sheet" id="gain">
+  <section class="in">
+    <h2>What it takes off your hands</h2>
+    <p class="lead">One agent saves you typing. Five agents give you a new job: looking after five agents. Coocoo does that job.</p>
+    <ul class="gains">
+      <?php foreach ([
+          ['Handing out work', 'You decide who does what, set everything up, and write the same briefing again.', 'You write one sentence to the coordinator. It picks who does it, and how.'],
+          ['Keeping up', 'You go from window to window to see who is done, who is stuck and who is waiting.', 'Results come back to the coordinator. You read one answer.'],
+          ['Being there', 'At night an agent runs into a limit or has a question, and the work stands still until you look.', 'After a limit they go on by themselves. A question waits in your list while the others carry on.'],
+          ['Repairing the setup', 'Something fails every tenth time. You notice weeks later, or never.', 'The Improver counts it, suggests a fix and checks whether it helped.'],
+      ] as [$job, $before, $now]): ?>
+      <li><h3><?= $job ?></h3><p><b>Today</b> <?= $before ?></p><p><b>With Coocoo</b> <?= $now ?></p></li>
       <?php endforeach ?>
     </ul>
-    <?php endif ?>
-    <p class="os-note"><?= e($version) ?> · <a href="<?= e($release['html_url']) ?>">release notes</a> · macOS: after the first blocked launch, System Settings → Privacy &amp; Security → Open Anyway</p>
+  </section>
+
+  <section class="in" id="after">
+    <h2>For experts: after the&nbsp;factory</h2>
+    <p class="lead">What is different, point by point. “Factory” means the usual design: a fixed pipeline of agents from spec to pull request.</p>
+    <div class="versus" role="table" aria-label="Software factory and Coocoo compared">
+      <div role="row" class="v-h"><span role="columnheader"></span><span role="columnheader">Factory</span><span role="columnheader">Coocoo</span></div>
+      <?php foreach ([
+          ['Who decides the steps', 'You, in advance, when you design the pipeline.', 'The project’s coordinator, per task, while the work runs. It can change course after every report.'],
+          ['Who does the work', 'A fixed role per station.', 'An existing agent that fits, or a new one. Idle agents are archived and merged worktrees removed.'],
+          ['Which model', 'Set per station.', 'Your rules in <code>.coocoo/coordinator.md</code>. For a new kind of task the coordinator asks once and writes the answer down.'],
+          ['What agents know', 'What the station before hands over.', 'They search the Forum of their machine: findings with evidence, open questions, and claims on what only one can use.'],
+          ['Who checks the work', 'A test and a review station, the same for every job.', 'What your rules ask for: tests, a second agent as reviewer, or a pull request you merge yourself. A project’s board can open one for every finished card.'],
+          ['More than one project', 'One line each.', 'A Fleet Coordinator leads the project coordinators across all linked machines.'],
+          ['Your part', 'Write the spec, review the output, keep the line running.', 'Say what should happen. Answer what is really yours to decide.'],
+          ['How it gets better', 'You tune the line.', 'The Improver measures, gets a small change made and measures again. You decide how far it may go.'],
+      ] as [$what, $factory, $coocoo]): ?>
+      <div role="row"><span role="rowheader"><?= $what ?></span><span role="cell"><?= $factory ?></span><span role="cell"><?= $coocoo ?></span></div>
+      <?php endforeach ?>
+    </div>
+  </section>
+
+  <section class="in two">
+    <div>
+      <h2>What it looks like</h2>
+      <p class="lead">You write to the coordinator as you would to a colleague. What its agents report folds into one line. What you asked for, errors and questions stay open.</p>
+      <p>Every agent also has its own chat, terminal, browser and diff, on every device. You can take over at any point.</p>
+    </div>
+    <figure class="chat">
+      <div class="ui">
+        <p class="t-b"><b>Task</b><span>Online shop for the bakery: products, basket, payment.</span><small>4/5</small></p>
+        <p class="t-u">My bakery needs an online shop.</p>
+        <p class="t-a">I split this into three tasks. Products and basket go to new agents on their own branches. Payment goes to the agent that built the invoices, it knows the code.</p>
+        <p class="t-f"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/></svg><span>4 reports from agents, nothing for you<small>52 min · Last: Basket is merged, all tests pass</small></span></p>
+        <p class="t-a">The shop is ready on the test address. One thing is left for you: orders on Sundays, yes or no? It is in <em>Needs you</em>.</p>
+      </div>
+      <figcaption>Illustration with an invented project.</figcaption>
+    </figure>
+  </section>
+
+  <section class="in">
+    <h2>Good to know first</h2>
+    <dl class="facts">
+      <div><dt>It needs an AI subscription or key</dt><dd>Coocoo brings no model of its own. It runs <a href="https://github.com/can1357/oh-my-pi">omp</a>, an open source coding agent, with the accounts you already have.</dd></div>
+      <div><dt>Coordinators can be wrong</dt><dd>They are language models that follow instructions. That is why the hard limits are in the program: before uncommitted files or unmerged commits are deleted, Coocoo itself asks you.</dd></div>
+      <div><dt>Looking after things costs, too</dt><dd>A coordinator’s daily round and the Improver use your quota. Four rounds of the Improver we measured came to $0.65 to $1.55 each at API prices, that is $39 to $93 a month at two rounds a day. Rounds are skipped when nothing happened. And several agents use up a subscription faster than one.</dd></div>
+      <div><dt>It runs on your machines</dt><dd>Projects, chats and keys stay on your computers. What an agent reads goes to the model provider you chose. Agents run as your user, so give them a machine you trust them with.</dd></div>
+      <div><dt>In the background it is small</dt><dd>With nothing to do, Coocoo takes <?= e(site('stats')['daemon_rss_mb']) ?> MB of memory and no measurable processor time (version <?= e(site('stats')['version']) ?>, fresh install on Linux, <?= e(site('stats')['measured']) ?>). Agents need more while they work, and go to sleep when idle.</dd></div>
+      <div><dt>Do I have to be a programmer?</dt><dd>Not to say what you want. But Coocoo is made for software projects, and somebody has to be at ease with a terminal once, to set it up.</dd></div>
+    </dl>
+  </section>
+</div>
+
+<section class="scene last" data-scene="9" id="download">
+  <div class="pin">
+    <?php still(9, 'Morning again. The paper birds circle around the ring, and the glowing point rests in its opening: the Coocoo logo.') ?>
+    <div class="copy">
+      <h2>What would you hand over&nbsp;first?</h2>
+      <p class="say">Free and open source. You need an AI subscription, and somebody who is at ease with a terminal, once, to set it up.</p>
+      <div class="cta">
+        <?php download_button($download, $release) ?>
+        <a class="btn" href="<?= e(repo_url()) ?>">Source on GitHub</a>
+      </div>
+      <?php if ($installers !== []): ?>
+      <ul class="os">
+        <?php foreach ($installers as $kind => $asset): ?>
+        <li><a href="<?= e($asset['url']) ?>"><?= e(INSTALLER_LABELS[$kind][0] . ' ' . INSTALLER_LABELS[$kind][1]) ?></a><?php if ($asset['size'] > 0): ?> <span><?= e(fmt_size($asset['size'])) ?></span><?php endif ?></li>
+        <?php endforeach ?>
+      </ul>
+      <?php endif ?>
+      <p class="meta"><?= e($version) ?>, <a href="<?= e($release['html_url']) ?>">release notes</a></p>
+    </div>
   </div>
 </section>
+
+<div class="sheet" id="start">
+  <section class="in two">
+    <div>
+      <h2>Set it up</h2>
+      <p class="lead">You need <a href="https://github.com/can1357/oh-my-pi">omp</a>, installed and logged in, and git on every machine that runs agents. A Chromium browser is optional.</p>
+    </div>
+    <div class="setup">
+      <div class="tabs" role="tablist" aria-label="Setup">
+        <button type="button" role="tab" id="tab-desktop" aria-controls="panel-desktop" aria-selected="true">Desktop</button>
+        <button type="button" role="tab" id="tab-server" aria-controls="panel-server" aria-selected="false">Server</button>
+        <button type="button" role="tab" id="tab-phone" aria-controls="panel-phone" aria-selected="false">Phone</button>
+      </div>
+      <div class="panel" data-title="Desktop" role="tabpanel" id="panel-desktop" aria-labelledby="tab-desktop">
+        <ol>
+          <li>Download the installer for your system and open it.</li>
+          <li>Add a project. It gets a coordinator by itself.</li>
+          <li>Tell the coordinator what should happen.</li>
+        </ol>
+        <p>Closing the window hides Coocoo in the tray. The agents keep running.</p>
+      </div>
+      <div class="panel" data-title="Server" role="tabpanel" id="panel-server" aria-labelledby="tab-server">
+        <p>From the desktop app: <em>Hosts &amp; Settings → Add host → SSH</em>, enter <code>user@server</code> and tick <em>install</em>. Or by hand on Linux or macOS:</p>
+        <div class="term"><button type="button" class="copy-btn" data-copy>Copy</button>
+<code data-cmd>curl -fsSL https://coocoo.dev/install.sh | sh</code>
+<code data-cmd>coocoo serve --listen 0.0.0.0:7421</code>
+<code data-cmd>coocoo pair</code></div>
+        <p><code>pair</code> prints a link and a QR code. Use it in a network you trust or over a VPN such as Tailscale.</p>
+      </div>
+      <div class="panel" data-title="Phone" role="tabpanel" id="panel-phone" aria-labelledby="tab-phone">
+        <ol>
+          <li>On the computer: <em>Hosts &amp; Settings → Web &amp; phone access</em>, allow other devices.</li>
+          <li>Scan the QR code with your phone. It opens the same Coocoo in the browser.</li>
+        </ol>
+        <p>Your phone has to be in the same network or VPN.</p>
+      </div>
+    </div>
+  </section>
+  <?php foot() ?>
+</div>
 </main>
-<?php page_foot();
+<button type="button" class="pause" data-pause aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="i-pause" d="M4.5 3v10M11.5 3v10"/><path class="i-play" d="M4.5 2.5v11l8.5-5.5z"/></svg><span>Pause motion</span></button>
+</body>
+</html>
