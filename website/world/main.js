@@ -103,7 +103,7 @@ function start() {
     spark: () => [world.spark[0], world.spark[1] + 0.9, world.spark[2]],
     coordinator: () => [0, 6.6, 0],
     agent: () => [2.35, 3.6, 7.2],
-    shop: () => [7.3, 8.6, -4.6],
+    app: () => [7.3, 8.6, -4.6],
     forum: () => [-7.4, 6, -4.4],
     laptop: () => [0, 44, -34],
     desktop: () => [world.map.tower[0], 58, world.map.tower[1]],

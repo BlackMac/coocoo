@@ -11,7 +11,7 @@ import { TAU, clamp, euler, fract, lerp, mix3, random, rgb, smooth } from './mat
 
 const C = {
   blue: rgb('#3f55f5'), soft: rgb('#aab6ff'), amber: rgb('#ffae1f'), coral: rgb('#ff6a4d'), white: rgb('#f4f5fa'),
-  paper: rgb('#e9ebf3'), grey: rgb('#b9bdc6'), dark: rgb('#8d929e'), ink: rgb('#1c2447'), green: rgb('#36c47e'), loaf: rgb('#e8a25c'),
+  paper: rgb('#e9ebf3'), grey: rgb('#b9bdc6'), dark: rgb('#8d929e'), ink: rgb('#1c2447'), green: rgb('#36c47e'),
   night: rgb('#0f1533'), kraft: rgb('#d9dce6'),
 };
 const ID = euler(0);
@@ -23,7 +23,7 @@ const TABLES = [168, 138, 108, 76, 46, 16].map((d, i) => {
   const a = (d * Math.PI) / 180, r = i % 2 ? 8.9 : 7.6;
   return [Math.cos(a) * r, Math.sin(a) * r];
 });
-const SHOP = { x: 7.3, z: -4.6, yaw: -0.42 };
+const APP = { x: 7.3, z: -4.6, yaw: -0.42 };
 const BOARD = { x: -7.4, z: -4.4, yaw: 0.52 };
 
 // The other projects: device, place on it, radius, product. Two layouts, the narrow one for upright screens.
@@ -226,7 +226,7 @@ export class World {
 
     if (p < 7.98) {
       this.board(p, y, time);
-      this.shop(p, y, time);
+      this.app(p, y);
     }
     if (lamp > 0) this.light(0, 5, 2.5, 17, mix3(C.soft, C.white, 0.5), lamp * (1.1 - 0.75 * smooth(6.85, 7.1, p) * (1 - smooth(7.8, 8, p)) * (this.answer ? 1 - smooth(0.4, 1.6, this.wake) : 1)));
   }
@@ -248,47 +248,62 @@ export class World {
     }
   }
 
-  /** The online shop from the sentence, put together piece by piece. */
-  shop(p, y, time) {
-    const q = euler(SHOP.yaw), s = Math.sin(SHOP.yaw), c = Math.cos(SHOP.yaw);
-    const grow = smooth(2.98, 4.35, p) * 21 * (1 - smooth(7.86, 7.98, p)) + smooth(3, 3.2, p);
-    const at = (u, v, w) => [SHOP.x + u * c + w * s, y + v, SHOP.z - u * s + w * c];
+  /** The photo app from the sentence with its paid plans, put together piece by piece. */
+  app(p, y) {
+    const q = euler(APP.yaw), s = Math.sin(APP.yaw), c = Math.cos(APP.yaw);
+    const grow = smooth(2.98, 4.35, p) * 29 * (1 - smooth(7.86, 7.98, p)) + smooth(3, 3.2, p);
+    const at = (u, v, w) => [APP.x + u * c + w * s, y + v, APP.z - u * s + w * c];
     let i = 0;
-    const piece = (u, v, w, sx, sy, sz, col, { glow = 0, ball = 0, ring = 0, roll = 0 } = {}) => {
+    const piece = (u, v, w, sx, sy, sz, col, { glow = 0, ball = 0 } = {}) => {
       const k = clamp(grow - i++);
       if (k <= 0) return;
       const e = 1 - (1 - k) ** 3, pop = e * (1 + Math.sin(e * Math.PI) * 0.12);
       const [x, yy, z] = at(u, v + (1 - e) * 2.2, w + (1 - e) * 1.6);
-      if (ball) this.balls.add(x, yy, z, euler(SHOP.yaw, 0, roll), sx * pop, sy * pop, sz * pop, 0, col, 0, glow);
-      else if (ring) this.inner.add(x, yy, z, euler(SHOP.yaw, 0, roll), sx * pop, sx * pop, sx * pop, 0, col, 0, glow);
-      else this.box(x, yy, z, euler(SHOP.yaw, 0, roll), sx * pop, sy * pop, sz * pop, col, glow, 0.07);
+      if (ball) this.balls.add(x, yy, z, q, sx * pop, sy * pop, sz * pop, 0, col, 0, glow);
+      else this.box(x, yy, z, q, sx * pop, sy * pop, sz * pop, col, glow, 0.07);
     };
     const lit = this.lamp * 0.35;
     piece(0, 3.9, 0, 7, 7.2, 0.4, C.white, { glow: lit * 0.4 });
     piece(0, 7.15, 0.28, 7, 0.72, 0.2, C.ink);
     for (const [k, col] of [C.coral, C.amber, C.green].entries()) piece(-3.05 + k * 0.42, 7.16, 0.42, 0.26, 0.26, 0.14, col, { ball: 1 });
-    // The awning says "shop" in every language.
-    for (let k = 0; k < 7; k++) piece(-3 + k, 5.95, 0.78, 0.99, 1.15, 0.9, k % 2 ? C.white : C.blue, { glow: k % 2 ? lit * 0.4 : lit });
-    // Six things from the oven.
-    for (let k = 0; k < 6; k++) {
-      const u = -2.15 + (k % 3) * 2.15, v = k < 3 ? 4.15 : 2.35;
-      if (k === 0 || k === 4) piece(u, v, 0.42, 1.5, 0.72, 0.6, C.loaf, { ball: 1, glow: lit * 0.6, roll: 0.2 });
-      else if (k === 2 || k === 3) piece(u, v, 0.42, 0.42, 0, 0, C.loaf, { ring: 1, glow: lit * 0.6, roll: k });
-      else piece(u, v, 0.42, 1.25, 0.95, 0.55, k === 1 ? C.loaf : C.coral, { glow: lit * 0.6, roll: k === 1 ? 0 : 0.08 });
+    // Three photos: sky, sun, land.
+    for (const [k, [sky, sun, land]] of [[C.soft, C.white, C.blue], [C.coral, C.amber, C.ink], [C.soft, C.amber, C.green]].entries()) {
+      const u = (k - 1) * 2.2;
+      piece(u, 5.72, 0.3, 2, 1.7, 0.24, sky, { glow: lit * 0.7 });
+      piece(u + 0.45 - k * 0.4, 5.95, 0.44, 0.62, 0.62, 0.2, sun, { ball: 1, glow: lit });
+      piece(u, 5.11, 0.46, 2, 0.48, 0.16, land, { glow: lit * 0.7 });
     }
-    piece(1.35, 1.05, 0.34, 3.4, 0.72, 0.36, C.blue, { glow: lit * 1.4 });
-    piece(-2.1, 1.05, 0.3, 1.9, 0.26, 0.16, C.kraft);
-    // The visitor's answer hangs next to it: a sun for "also on Sundays", a moon for "closed".
+    // Under them the plans: price, what is in it, a button. The one in the middle is the one to take.
+    for (let k = 0; k < 3; k++) {
+      const u = (k - 1) * 2.2, best = k === 1, w = best ? 0.62 : 0.34, v = 2.5;
+      piece(u, v, w, 2, best ? 4 : 3.4, 0.3, best ? C.blue : C.kraft, { glow: lit * (best ? 1.2 : 0.4) });
+      piece(u - 0.25, v + 1.1, w + 0.2, 1.05, 0.56, 0.16, best ? C.white : C.ink, { glow: best ? lit : 0 });
+      for (let r = 0; r < 2; r++) piece(u - r * 0.15, v + 0.3 - r * 0.45, w + 0.18, 1.5 - r * 0.3, 0.17, 0.1, best ? C.soft : C.dark);
+      piece(u, v - 1.1, w + 0.22, 1.5, 0.52, 0.24, best ? C.amber : C.white, { glow: lit * (best ? 1.4 : 0.6) });
+    }
+    // The visitor's answer hangs next to it: a present for the free trial, a coin for "paid from the start".
     if (this.answer && p > 7) {
       const k = smooth(1.0, 1.7, this.wake), swing = Math.sin(this.wake * 3) * Math.exp(-this.wake * 0.7) * 0.4;
-      const [x, yy, z] = at(-4.9, 5.4, 0.7);
-      const qq = euler(SHOP.yaw, 0, swing);
+      // Beside an upright screen's app; on a wide one further left, clear of the phone.
+      const [gu, gv] = this.tall ? [-4.9, 5.4] : [-7.7, 7.3];
+      const [x, yy, z] = at(gu, gv, 0.7);
+      const qq = euler(APP.yaw, 0, swing);
       const yes = this.answer.value === 'yes';
-      this.box(x, yy, z, qq, 2.5 * k, 2.5 * k, 0.24, yes ? C.white : C.ink, lit, 0.08);
-      const [bx, by, bz] = at(-4.9, 5.4, 0.95);
-      this.balls.add(bx, by, bz, qq, 1.35 * k, 1.35 * k, 0.4 * k, 0, yes ? C.amber : C.soft, 0, 0.5 + lit);
-      if (!yes) { const [mx, my, mz] = at(-4.55, 5.68, 1.02); this.balls.add(mx, my, mz, qq, 1.15 * k, 1.15 * k, 0.42 * k, 0, C.ink); }
-      this.e.addGlow(bx, by, bz, 2.8 * k, yes ? C.amber : C.soft, 0.4 * this.lamp, 0);
+      this.box(x, yy, z, qq, 2.5 * k, 2.5 * k, 0.24, yes ? C.amber : C.ink, yes ? 0.3 + lit : lit, 0.08);
+      const [bx, by, bz] = at(gu, gv, 0.95);
+      if (yes) {
+        this.box(bx, by, bz, qq, 0.46 * k, 2.54 * k, 0.3, C.coral, 0.2 + lit, 0.04);
+        this.box(bx, by, bz, qq, 2.54 * k, 0.46 * k, 0.3, C.coral, 0.2 + lit, 0.04);
+        for (const side of [-1, 1]) {
+          const [lx, ly, lz] = at(gu + side * 0.48, gv + 1.48, 0.8);
+          this.box(lx, ly, lz, euler(APP.yaw, 0, swing + side * 0.45), 0.95 * k, 0.55 * k, 0.4, C.coral, 0.2 + lit, 0.2);
+        }
+      } else {
+        this.balls.add(bx, by, bz, qq, 1.7 * k, 1.7 * k, 0.36 * k, 0, C.amber, 0, 0.4 + lit);
+        const [mx, my, mz] = at(gu, gv, 1.12);
+        this.box(mx, my, mz, qq, 0.24 * k, 0.9 * k, 0.2, C.ink, 0, 0.05);
+      }
+      this.e.addGlow(bx, by, bz, 2.8 * k, C.amber, 0.4 * this.lamp, 0);
     }
   }
 
@@ -542,7 +557,7 @@ export class World {
   /** One of the six: from the coordinator to its own table, to the finished thing, and back. */
   worker(b, time, p, o) {
     const u = fract(time / 11 + b.i / 6), [x, z] = TABLES[b.i];
-    const ring = [1.6, 4, 0.8], table = [x, 2.5, z], shop = [SHOP.x - 0.6, 5, SHOP.z + 2.2], board = [BOARD.x + 1.2 + Math.cos(b.i * 2.1) * 1.7, 3.6 + (b.i % 3) * 0.8, BOARD.z + 2 + Math.sin(b.i * 2.1) * 0.8];
+    const ring = [1.6, 4, 0.8], table = [x, 2.5, z], app = [APP.x - 0.6, 5, APP.z + 2.2], board = [BOARD.x + 1.2 + Math.cos(b.i * 2.1) * 1.7, 3.6 + (b.i % 3) * 0.8, BOARD.z + 2 + Math.sin(b.i * 2.1) * 0.8];
     const talks = p > 3.95 && p < 4.95;
     let t, k;
     const go = (a, c, s) => { k = s * s * (3 - 2 * s); t = mix3(a, c, k); t[1] += Math.sin(k * Math.PI) * 1.8; };
@@ -552,10 +567,10 @@ export class World {
     else if (talks && u < 0.48) t = board;
     else if (talks && u < 0.56) go(board, table, (u - 0.48) / 0.08);
     else if (talks && u < 0.6) t = table;
-    else if (u < 0.74) go(table, shop, (u - 0.6) / 0.14);
-    else if (u < 0.8) t = shop;
-    else go(shop, ring, (u - 0.8) / 0.2);
-    const still = t === table || t === board || t === shop, w = time * 2.2 + b.a * 9;
+    else if (u < 0.74) go(table, app, (u - 0.6) / 0.14);
+    else if (u < 0.8) t = app;
+    else go(app, ring, (u - 0.8) / 0.2);
+    const still = t === table || t === board || t === app, w = time * 2.2 + b.a * 9;
     o.x = t[0] + (still ? Math.cos(w) * 0.8 : 0);
     o.y = t[1] + Math.sin(time * 3 + b.b * 8) * 0.15;
     o.z = t[2] + (still ? Math.sin(w) * 0.8 : 0);
