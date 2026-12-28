@@ -957,9 +957,56 @@ pub struct TimelineItem {
     /// got them (fetch with `agents.image`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<TimelineImage>,
+    /// On a `user` item that other agents wrote, not the user: what each of them says. Absent when
+    /// the daemon is not sure of that, and from daemons up to 0.28.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<FromAgent>,
     /// On an agent's answer: everything from `quiet.from` up to it needs nothing from the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet: Option<Quiet>,
+}
+
+/// What another agent says in a message, for people: without the header and the notes that the item's
+/// `text` has for the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FromAgent {
+    pub kind: FromAgentKind,
+    pub agent_id: String,
+    pub host_id: String,
+    /// The agent's title at that time.
+    pub title: String,
+    /// The sender of a message is one of these; checked by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<LeadAgent>,
+    /// With a report: it still works on this, another report follows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+    /// Markdown; empty when it says nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FromAgentKind {
+    /// It wrote with `coocoo_send`.
+    Message,
+    /// Reports on work it was given: it answered, its turn was aborted or failed.
+    Finished,
+    Aborted,
+    Error,
+    /// It asks the user something; `text` is the question.
+    Waiting,
+    /// What it asked the user is settled; `text` says how.
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LeadAgent {
+    Fleet,
+    Improver,
 }
 
 /// Reports of other agents and what the agent did and said about them, none of which is for the

@@ -13,7 +13,7 @@ use std::time::Instant;
 use coocoo_proto::cgroup::Leaf;
 use coocoo_proto::util::{now_ms, preview};
 use coocoo_proto::{
-    AgentRole, ApiError, ApiResult, CommandsEvent, DiffStat, ItemKind, Orchestrator, TimelineDelta, TimelineImage, TimelineItem, TodoPhase,
+    AgentRole, ApiError, ApiResult, CommandsEvent, DiffStat, FromAgent, ItemKind, Orchestrator, TimelineDelta, TimelineImage, TimelineItem, TodoPhase,
     TodoTask, UiRequest, events,
 };
 use omp_rpc::{
@@ -718,6 +718,7 @@ impl Agents {
                         tool: None,
                         partial: false,
                         images: Vec::new(),
+                        from: Vec::new(),
                         quiet: None,
                     };
                     if let Err(err) = agent.timeline.lock().upsert(&item) {
@@ -739,7 +740,7 @@ impl Agents {
     fn run_events(self: Arc<Self>, agent: &Arc<Agent>, generation: u64, events: Receiver<Event>, spawn_redactor: Arc<Redactor>) {
         let mut mapper = Mapper::new();
         let secrets = SinkSecrets { project_id: agent.summary().project_id, spawn: spawn_redactor, cached: None, held: None };
-        let mut sink = LiveSink { agents: &self, agent, generation, unsaved: Vec::new(), secrets, subagent_images: SubagentImages::default() };
+        let mut sink = LiveSink { agents: &self, agent, generation, unsaved: Vec::new(), secrets, subagent_images: SubagentImages::default(), from: Vec::new() };
         loop {
             let event = match mapper.deadline() {
                 Some(deadline) => match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -915,6 +916,8 @@ struct LiveSink<'a> {
     unsaved: Vec<String>,
     secrets: SinkSecrets,
     subagent_images: SubagentImages,
+    /// The agents that wrote the message just read, for its item, which comes next.
+    from: Vec<FromAgent>,
 }
 
 /// The images subagents' tool calls returned, shown on the tool item that started them. omp
@@ -1083,6 +1086,9 @@ impl Sink for LiveSink<'_> {
                     item.images.retain(|image| !self.unsaved.contains(&image.name));
                     self.unsaved.clear();
                 }
+                if item.kind == ItemKind::User {
+                    item.from = std::mem::take(&mut self.from);
+                }
                 // The item carries the whole text; anything held back from its stream is in it.
                 if self.secrets.held.as_ref().is_some_and(|(id, _)| *id == item.id) {
                     self.secrets.held = None;
@@ -1172,16 +1178,18 @@ impl Sink for LiveSink<'_> {
                     false
                 });
                 let background = client.is_some_and(|c| c.call(&GetStateCommand {}).is_ok_and(|s| s.has_pending_async_work));
-                let (mut ours, mut ended, mut quiet) = (false, None, None);
+                let (mut ours, mut ended, mut quiet, mut from) = (false, None, None, Vec::new());
                 self.update(|st| {
                     ended = st.answer_ended(&agent.id, background);
                     quiet = st.quiet_answer.take();
                     if let Some(seen) = st.outbox.seen(&text) {
                         ours = seen.sure;
+                        from = seen.from;
                         st.has_read(seen.watch, seen.goes_on, seen.topic, seen.reports);
                     }
                     true
                 });
+                self.from = from;
                 agents.note_quiet(agent, quiet);
                 if let Some(ended) = ended {
                     agents.hand_in(agent, &ended);

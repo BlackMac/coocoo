@@ -190,7 +190,7 @@ mod tests {
         for (kind, text) in [(ItemKind::User, "remember PAPAGEI"), (ItemKind::Assistant, "noted")] {
             let mut timeline = agent.timeline.lock();
             let seq = timeline.alloc();
-            let item = TimelineItem { seq, id: seq.to_string(), ts: 1, kind, text: Some(text.into()), tool: None, partial: false, images: Vec::new(), quiet: None };
+            let item = TimelineItem { seq, id: seq.to_string(), ts: 1, kind, text: Some(text.into()), tool: None, partial: false, images: Vec::new(), from: Vec::new(), quiet: None };
             timeline.upsert(&item).unwrap();
         }
         agents.agents.write().insert("c".into(), agent.clone());

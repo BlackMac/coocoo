@@ -1335,7 +1335,8 @@ mod tests {
         let r = Redactor::new([("API_KEY", "sk-abc123def456")]);
         let mut item: TimelineItem = serde_json::from_value(json!({
             "seq": 1, "id": "1", "ts": 0, "kind": "tool", "text": "sk-abc123def456",
-            "tool": { "name": "bash", "args": "{\"command\":\"echo sk-abc123def456\"}", "status": "ok", "output": "sk-abc123def456\n" }
+            "tool": { "name": "bash", "args": "{\"command\":\"echo sk-abc123def456\"}", "status": "ok", "output": "sk-abc123def456\n" },
+            "from": [{ "kind": "finished", "agentId": "w", "hostId": "h", "title": "w", "text": "It is sk-abc123def456." }]
         }))
         .unwrap();
         assert!(r.redact_item(&mut item));

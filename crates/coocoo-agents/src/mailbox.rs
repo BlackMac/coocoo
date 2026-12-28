@@ -563,6 +563,7 @@ impl Agents {
                         order.unsorted = before + 1;
                         if before > 0 {
                             report.text = Some(UNSORTED.to_owned());
+                            report.shown = Some(String::new());
                             told = before == 1 || !report.more;
                         }
                     }

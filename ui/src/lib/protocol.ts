@@ -470,9 +470,28 @@ export interface TimelineItem {
   /** Images of a user message or a tool result (screenshots, viewed image files), as the agent
    *  got them (fetch with `agents.image`). */
   images?: TimelineImage[];
+  /** On a `user` item that other agents wrote, not the user: what each of them says. Absent when the
+   *  daemon is not sure of that, and from daemons up to 0.28. */
+  from?: FromAgent[];
   /** On an agent's answer: everything from `seq` `from` (a message with `reports` reports of other
    *  agents, at `since`) up to it needs nothing from the user. Absent from daemons up to 0.26. */
   quiet?: { from: number; since: number; reports: number };
+}
+
+/** What another agent says in a message, without the header and notes that `text` has for the model. */
+export interface FromAgent {
+  /** `message` of `coocoo_send`; else a report: it answered, was stopped or failed, asks the user
+   *  something (`waiting`), or that is settled (`closed`). */
+  kind: 'message' | 'finished' | 'aborted' | 'error' | 'waiting' | 'closed';
+  agentId: string;
+  hostId: string;
+  title: string;
+  /** The sender is the Fleet Coordinator or the Improver, checked by the daemon. */
+  lead?: 'fleet' | 'improver';
+  /** It still works on this: another report follows. */
+  more?: boolean;
+  /** Markdown; absent when it says nothing. */
+  text?: string;
 }
 
 /** One image of a user message or tool result, stored with the agent. */

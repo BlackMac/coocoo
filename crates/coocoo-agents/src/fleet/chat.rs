@@ -240,7 +240,7 @@ mod tests {
     use super::*;
 
     fn item(seq: u64, kind: ItemKind, text: &str) -> TimelineItem {
-        TimelineItem { seq, id: seq.to_string(), ts: 0, kind, text: Some(text.to_owned()), tool: None, partial: false, images: Vec::new(), quiet: None }
+        TimelineItem { seq, id: seq.to_string(), ts: 0, kind, text: Some(text.to_owned()), tool: None, partial: false, images: Vec::new(), from: Vec::new(), quiet: None }
     }
 
     fn ask(items: &[TimelineItem], p: ChatParams) -> Page {

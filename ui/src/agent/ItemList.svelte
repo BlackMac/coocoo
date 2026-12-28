@@ -5,6 +5,7 @@
   import { key } from '../lib/fleet.svelte';
   import { folds } from '../lib/quiet';
   import { ui } from '../lib/ui.svelte';
+  import AgentMessage from './AgentMessage.svelte';
   import UserItem from './UserItem.svelte';
   import AssistantItem from './AssistantItem.svelte';
   import ThinkingItem from './ThinkingItem.svelte';
@@ -108,12 +109,20 @@
     if (open) onunfold?.();
     for (const m of b.marks) opened[m.id] = open;
   }
+  /** Messages of other agents (`<item id>/<index>`) the user opened or closed. */
+  let messages = $state<Record<string, boolean>>({});
+  function toggleMessage(id: string, open: boolean) {
+    if (open) onunfold?.();
+    messages[id] = open;
+  }
   // A link into a fold opens it for good.
   $effect.pre(() => {
     const id = highlight;
     if (!id) return;
     const b = untrack(() => blocks.find((b) => b.kind === 'fold' && b.blocks.some((c) => inBlock(c, id))));
     if (b?.kind === 'fold') for (const m of b.marks) opened[m.id] = true;
+    const from = untrack(() => items.find((it) => it.id === id)?.from);
+    from?.forEach((_, i) => (messages[`${id}/${i}`] = true));
   });
   const lastId = $derived(blocks.at(-1)?.id);
   const inBlock = (b: Block, id: string) => (b.kind === 'item' ? b.item.id === id : b.items.some((it) => it.id === id));
@@ -132,6 +141,12 @@
     {/if}
   {:else if b.kind === 'error'}
     <ErrorItem error={mergeErrors(b.errors)} actions={b.id === lastId ? erroractions : undefined} />
+  {:else if b.item.from?.length}
+    {@const item = b.item}
+    {#each item.from ?? [] as from, i (i)}
+      {@const id = `${item.id}/${i}`}
+      <AgentMessage {from} {id} ts={item.ts} open={messages[id]} unfolded={!ui.foldReports} ontoggle={(open) => toggleMessage(id, open)} />
+    {/each}
   {:else if b.item.kind === 'user'}
     <UserItem item={b.item} {host} {agentId} />
   {:else if b.item.kind === 'assistant'}

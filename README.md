@@ -301,7 +301,9 @@ limit, rules) and *Open Project* (the project's page, its row shown in the *Proj
   work goes on, are folded into one line with their number, the time and the latest state; a tap opens
   it, and the browser's search and links find what is inside. Errors, questions, dialogs, entries of *Needs
   you* and the answer to what you asked for always stay open, and so does everything Coocoo is not sure
-  about. Switch it off under *Hosts & Settings → Appearance* (per device).
+  about. Any other report or message of an agent is a line of its own with its sender, not a bubble like
+  yours; errors and questions among them stand open. Switch the folding off under *Hosts & Settings →
+  Appearance* (per device).
 - **Questions of its agents.** When an agent it handed work to asks you something (a question,
   a choice, a form, a secret), the coordinator gets the question itself. It answers when its
   rules, the task or your conversation settle it; both chats show the answer as given by the

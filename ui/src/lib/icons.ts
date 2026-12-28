@@ -21,6 +21,7 @@ export { default as CircleCheck } from '@lucide/svelte/icons/circle-check';
 export { default as CircleDashed } from '@lucide/svelte/icons/circle-dashed';
 export { default as ClipboardPaste } from '@lucide/svelte/icons/clipboard-paste';
 export { default as CirclePause } from '@lucide/svelte/icons/circle-pause';
+export { default as CircleQuestionMark } from '@lucide/svelte/icons/circle-question-mark';
 export { default as Cloud } from '@lucide/svelte/icons/cloud';
 export { default as Code } from '@lucide/svelte/icons/code';
 export { default as Copy } from '@lucide/svelte/icons/copy';

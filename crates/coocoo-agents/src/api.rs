@@ -8,7 +8,7 @@ use coocoo_proto::error::{ok, params};
 use coocoo_proto::insights::{Actor, current_origin, slash_name};
 use coocoo_proto::util::{new_id, now_ms};
 use coocoo_proto::{
-    AgentRole, AgentStatus, AgentSummary, ApiError, ApiResult, ImageInput, ItemKind, ModelInfo, Project, ProviderUsage, RequestRelay, SlashCommand,
+    AgentRole, AgentStatus, AgentSummary, ApiError, ApiResult, FromAgent, ImageInput, ItemKind, ModelInfo, Project, ProviderUsage, RequestRelay, SlashCommand,
     TimelineItem, WorktreeRef, events,
 };
 use omp_rpc::{
@@ -182,6 +182,9 @@ struct PromptParams {
     /// [`PendingPrompt::reports`]; not a request parameter.
     #[serde(skip)]
     reports: u32,
+    /// [`PendingPrompt::from`]; not a request parameter.
+    #[serde(skip)]
+    from: Vec<FromAgent>,
 }
 
 #[derive(Deserialize)]
@@ -679,6 +682,7 @@ impl Agents {
         }
         // Held until its turn began: an Improver on its way to another host starts nothing.
         let _here = self.improver_may_run(&agent.id, p.trigger.is_some()).await?;
+        p.from.extend(self.sent_by_agent(&p.message));
         // Only here, where the caller is known, can a message say that it is the Fleet
         // Coordinator's or an order of the Improver; other agents' keep the header their own daemon
         // gave them.
@@ -770,7 +774,7 @@ impl Agents {
         // Told that the restart is over, an agent goes on with its task before it gets what waits.
         let first = p.trigger == Some(RESTART);
         let topic = p.topic.or((p.notice && p.report.is_none()).then_some(Topic::Notice)).or_else(|| p.report.as_ref().filter(|_| !watched).and_then(|_| self.answers_work(&agent)));
-        let prompt = PendingPrompt { watch: p.report.clone(), goes_on, topic, reports: p.reports, ..PendingPrompt::new(p.message, images, delivery) };
+        let prompt = PendingPrompt { watch: p.report.clone(), goes_on, topic, reports: p.reports, from: p.from, ..PendingPrompt::new(p.message, images, delivery) };
         if let Err(err) = self.deliver(&agent, prompt, first).await {
             self.unwatch(p.report.as_deref(), &agent);
             return Err(err);
@@ -814,9 +818,9 @@ impl Agents {
 
     /// Bring agent `id` its reports ([`crate::report`]), which are about `topic`: a new turn, or
     /// a follow-up of the running one. `finished`: [`PendingPrompt::reports`].
-    pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String, topic: Topic, finished: u32) -> ApiResult<Value> {
+    pub(crate) async fn prompt_report(self: &Arc<Self>, id: &str, message: String, topic: Topic, finished: u32, from: Vec<FromAgent>) -> ApiResult<Value> {
         self.record_own_prompt(id, &message);
-        self.prompt(PromptParams { id: id.to_owned(), message, trigger: Some("report"), topic: Some(topic), reports: finished, ..Default::default() }).await
+        self.prompt(PromptParams { id: id.to_owned(), message, trigger: Some("report"), topic: Some(topic), reports: finished, from, ..Default::default() }).await
     }
 
     /// Bring the Improver `id` what the user wrote in its feed.

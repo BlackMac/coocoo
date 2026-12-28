@@ -193,7 +193,7 @@ pub(crate) struct Mapper {
 
 fn new_item(sink: &mut dyn Sink, kind: ItemKind, text: Option<String>, partial: bool) -> TimelineItem {
     let seq = sink.seq();
-    TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind, text, tool: None, partial, images: Vec::new(), quiet: None }
+    TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind, text, tool: None, partial, images: Vec::new(), from: Vec::new(), quiet: None }
 }
 
 /// Attach decoded images to `item` as `<seq>-<index>.<ext>` and have them stored.

@@ -732,6 +732,16 @@ and does not fail `projects.add`.
   turn, for messages of `coocoo_send`, in chats from before this and from daemons up to 0.26. It arrives as a further upsert of the answer.
   Reports, turns and delivery do not depend on it. A client leaves the stretch open when it finds an error or a
   message of the user in it, e.g. a slash command sent meanwhile.
+- **Who wrote it.** A `user` item with reports, or with a message of `coocoo_send`, has
+  `TimelineItem.from`: a `FromAgent` for each report or for the message (`kind`: `message`, `finished`,
+  `aborted`, `error`, `waiting` or `closed`; `agentId`, `hostId`, `title`, `lead?`: `fleet` or `improver` for a
+  message of the Fleet Coordinator or the Improver, `more?`: another report follows, `text?`: Markdown, cut
+  after 100 000 bytes). Clients show it instead of `text`, which stays what the model got: header, quotation
+  marks and notes of Coocoo included. Of a dialog it has the question alone. The daemon takes it from the
+  report, or from the caller of `agents.prompt`, whose header must name that agent and its host; it is no
+  parameter, so text that looks like a header, typed or sent on a schedule, has none. It is also absent
+  when omp changed the message so much that Coocoo is not sure which one the agent read, for the first
+  prompt of an agent, in chats from before this, and from daemons up to 0.28.
 - **Reports from linked hosts.** A link goes one way, so the working agent's host keeps what is due
   and the owner's host fetches it. The owner's tool passes `report: "<id>"` with `agents.prompt`,
   `agents.create` or `boards.cardStart` (on its own host, too); the receiving daemon takes the owner from the request's

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use coocoo_proto::util::{new_id, now_ms, read_json, truncate, write_json_atomic};
-use coocoo_proto::{ApiError, ApiResult, ItemKind};
+use coocoo_proto::{ApiError, ApiResult, FromAgent, ItemKind};
 use omp_rpc::{Client, ImageContent, PromptStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -67,6 +67,9 @@ pub(crate) struct Outgoing {
     /// [`PendingPrompt::reports`].
     #[serde(default, skip_serializing_if = "crate::report::is_zero")]
     pub reports: u32,
+    /// [`PendingPrompt::from`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<FromAgent>,
     /// It counts in `State::outstanding`.
     #[serde(skip)]
     pub reserved: bool,
@@ -113,6 +116,8 @@ pub(crate) struct Seen {
     pub goes_on: bool,
     pub topic: Option<Topic>,
     pub reports: u32,
+    /// Empty unless it is `sure`.
+    pub from: Vec<FromAgent>,
 }
 
 /// A message the user takes back.
@@ -134,8 +139,8 @@ impl Outbox {
     /// Add a message that already counts as outstanding; `first`: in front of all others.
     pub fn push(&mut self, prompt: PendingPrompt, first: bool) -> String {
         let id = new_id();
-        let PendingPrompt { message, images, delivery, watch, goes_on, topic, reports } = prompt;
-        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, topic, reports, reserved: true, parked: false, flight: None };
+        let PendingPrompt { message, images, delivery, watch, goes_on, topic, reports, from } = prompt;
+        let entry = Outgoing { id: id.clone(), message, images, delivery, tries: 0, sent: None, stopped: false, watch, goes_on, topic, reports, from, reserved: true, parked: false, flight: None };
         self.0.insert(if first { 0 } else { self.0.len() }, entry);
         id
     }
@@ -158,6 +163,7 @@ impl Outbox {
             goes_on: false,
             topic: None,
             reports: 0,
+            from: Vec::new(),
             reserved: false,
             parked: true,
             flight: None,
@@ -275,13 +281,13 @@ impl Outbox {
     pub fn seen(&mut self, text: &str) -> Option<Seen> {
         let flying = |e: &Outgoing| e.flight.is_some() && e.sent.as_ref().is_some_and(|sent| same(&sent.text, text));
         if let Some(at) = self.0.iter().position(flying) {
-            let Outgoing { watch, goes_on, topic, reports, .. } = self.0.remove(at);
-            return Some(Seen { sure: true, watch, goes_on, topic, reports });
+            let Outgoing { watch, goes_on, topic, reports, from, .. } = self.0.remove(at);
+            return Some(Seen { sure: true, watch, goes_on, topic, reports, from });
         }
         let like = |e: &&mut Outgoing| e.flight.as_ref().is_some_and(|f| !f.doubtful) && e.sent.as_ref().is_some_and(|sent| alike(&sent.text, text));
         let entry = self.0.iter_mut().find(like)?;
         entry.flight.as_mut()?.doubtful = true;
-        Some(Seen { sure: false, watch: entry.watch.clone(), goes_on: entry.goes_on, topic: entry.topic.clone(), reports: 0 })
+        Some(Seen { sure: false, watch: entry.watch.clone(), goes_on: entry.goes_on, topic: entry.topic.clone(), reports: 0, from: Vec::new() })
     }
 
     /// The prompt of command `request` is over: the id of its message if the agent has not read

@@ -84,6 +84,21 @@ fn question(request: &UiRequest) -> String {
     }
 }
 
+/// What `request` asks, for somebody who reads about it elsewhere (Markdown).
+pub(crate) fn shown(request: &UiRequest) -> String {
+    let text = |key: &str| request.payload.get(key).and_then(Value::as_str);
+    let asked = match request.method.as_str() {
+        "ask" => {
+            let questions = request.payload.get("questions").and_then(Value::as_array);
+            questions.into_iter().flatten().filter_map(|q| q.get("question").and_then(Value::as_str)).collect::<Vec<_>>().join("\n\n")
+        }
+        "form" => crate::board::strip_html(text("html").unwrap_or_default()),
+        "secret" => format!("It needs the secret {}.", text("name").unwrap_or_default()),
+        _ => [text("title"), text("message")].into_iter().flatten().collect::<Vec<_>>().join("\n\n"),
+    };
+    truncate(&asked, FORM_BYTES)
+}
+
 /// The message that brings an answer. Its first line is known to the usage log as Coocoo's own
 /// (`prompts.rs` in `coocoo-insights`).
 fn answer_message(request: &UiRequest, answer: &str) -> String {

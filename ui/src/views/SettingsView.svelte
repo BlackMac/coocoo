@@ -433,7 +433,7 @@
           </div>
         </div>
         <div class="row">
-          <label class="lbl" for="fold-reports">Fold agents' reports in chats when they need nothing from you</label>
+          <label class="lbl" for="fold-reports">Fold agents' reports and messages in chats when they need nothing from you</label>
           <label class="switch"><input id="fold-reports" type="checkbox" bind:checked={ui.foldReports} /></label>
         </div>
       </div>

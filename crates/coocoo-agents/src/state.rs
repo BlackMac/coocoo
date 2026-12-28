@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::time::{Duration, Instant};
 
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, ApiError, ApiResult, Quiet, SessionCut, SlashCommand, TodoPhase, TodoSummary, ToolWait, UiRequest};
+use coocoo_proto::{AgentDetail, AgentStatus, AgentSummary, ApiError, ApiResult, FromAgent, Quiet, SessionCut, SlashCommand, TodoPhase, TodoSummary, ToolWait, UiRequest};
 use omp_rpc::{Client, ImageContent, PromptStatus};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -76,11 +76,13 @@ pub(crate) struct PendingPrompt {
     pub topic: Option<Topic>,
     /// How many reports it brings when all are of finished work, else 0.
     pub reports: u32,
+    /// `TimelineItem.from` of its item.
+    pub from: Vec<FromAgent>,
 }
 
 impl PendingPrompt {
     pub fn new(message: String, images: Option<Vec<ImageContent>>, delivery: Delivery) -> Self {
-        Self { message, images, delivery, watch: None, goes_on: false, topic: None, reports: 0 }
+        Self { message, images, delivery, watch: None, goes_on: false, topic: None, reports: 0, from: Vec::new() }
     }
 }
 

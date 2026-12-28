@@ -136,7 +136,7 @@ pub(crate) fn secret_request(agent: &Agent, id: &str) -> UiRequest {
 fn assistant(agent: &Agent, text: &str) {
     let mut tl = agent.timeline.lock();
     let seq = tl.alloc();
-    let item = TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind: ItemKind::Assistant, text: Some(text.into()), tool: None, partial: false, images: Vec::new(), quiet: None };
+    let item = TimelineItem { seq, id: seq.to_string(), ts: now_ms(), kind: ItemKind::Assistant, text: Some(text.into()), tool: None, partial: false, images: Vec::new(), from: Vec::new(), quiet: None };
     tl.upsert(&item).unwrap();
 }
 
@@ -191,6 +191,8 @@ async fn the_report_and_the_tools_carry_what_is_asked() {
     ] {
         assert!(message.contains(part), "{part}: {message}");
     }
+    // People get the question alone.
+    assert_eq!(due[0].shown.as_deref(), Some("Which database?"));
     // A second dialog is reported too; one closed before the report went out is not.
     let second = select(&w, "q2", json!({}));
     agents.request_opened(&w, &second);

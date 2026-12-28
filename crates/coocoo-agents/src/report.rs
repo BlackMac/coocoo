@@ -52,8 +52,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use coocoo_proto::util::{new_id, now_ms};
-use coocoo_proto::{AgentRole, AgentStatus, ItemKind, Quiet, UiRequest};
+use coocoo_proto::util::{new_id, now_ms, truncate};
+use coocoo_proto::{AgentRole, AgentStatus, FromAgent, FromAgentKind, ItemKind, Quiet, UiRequest};
 use omp_rpc::PromptStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -72,6 +72,9 @@ const ELSEWHERE: &str = "(Coocoo: this was the last answer about your message by
 const UNCLEAR: &str = "(Coocoo: it is still at it. Its latest answer may be about something else, so the text is left out here: coocoo_output shows it.)";
 /// The end of an order without an answer that is known to be about it.
 const OVER: &str = "(Coocoo: nothing handed out for your message is at work there any more, so no further report comes. Its latest answer may be about something else, so the text is left out here: coocoo_output shows it. If you miss something, ask it.)";
+
+/// What a client gets of an agent's text at most, in bytes; the message itself is not cut.
+pub(crate) const SHOWN_BYTES: usize = 100_000;
 
 /// An agent the owner handed work to and is owed a report by.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -191,6 +194,10 @@ pub(crate) struct Report {
     /// [`Outcome::Closed`] how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What people see of `text`, where that has more for the agent (notes of Coocoo, how to answer
+    /// a dialog).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -342,6 +349,7 @@ impl Ended {
         }
         if !notes.is_empty() {
             let answer = report.text.take().filter(|text| !text.trim().is_empty());
+            report.shown = Some(answer.clone().unwrap_or_default());
             report.text = Some(answer.into_iter().chain(notes).collect::<Vec<_>>().join("\n\n"));
         }
         told.report = Some(report);
@@ -553,6 +561,7 @@ impl Report {
             title,
             outcome,
             text: None,
+            shown: None,
             error: None,
             quiet: false,
             at: now_ms(),
@@ -563,6 +572,28 @@ impl Report {
             sorted: true,
             foreign: false,
             orders: None,
+        }
+    }
+
+    /// The report as clients show it; `host` is this host's id.
+    fn for_people(&self, host: &str) -> FromAgent {
+        let kind = match self.outcome {
+            Outcome::Finished => FromAgentKind::Finished,
+            Outcome::Aborted => FromAgentKind::Aborted,
+            Outcome::Error => FromAgentKind::Error,
+            Outcome::Waiting => FromAgentKind::Waiting,
+            Outcome::Closed => FromAgentKind::Closed,
+        };
+        let said = self.shown.as_deref().or(self.text.as_deref());
+        let text = [self.error.as_deref(), said].into_iter().flatten().map(str::trim).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+        FromAgent {
+            kind,
+            agent_id: self.agent_id.clone(),
+            host_id: self.host.as_deref().unwrap_or(host).to_owned(),
+            title: self.title.clone(),
+            lead: None,
+            more: self.more,
+            text: truncate(&text, SHOWN_BYTES),
         }
     }
 
@@ -918,8 +949,10 @@ impl Agents {
         let for_owner = |orders: &[Order], foreign: bool| {
             let unread = |o: &Order| o.watch.as_ref().is_some_and(|w| !now.read.contains(w) && agent.state.lock().tracks(w));
             let fits: Vec<Fit> = orders.iter().map(|o| if unread(o) { Fit::Unclear } else { now.fit(o.watch.as_deref()) }).collect();
-            let text = fits.contains(&Fit::Yes).then(|| waiting_text(lead.as_deref(), request, !foreign));
-            fits.iter().any(|fit| *fit != Fit::No).then(|| Report { text, foreign, ..now.report.clone() })
+            let known = fits.contains(&Fit::Yes);
+            let text = known.then(|| waiting_text(lead.as_deref(), request, !foreign));
+            let shown = known.then(|| crate::kept::shown(request));
+            fits.iter().any(|fit| *fit != Fit::No).then(|| Report { text, shown, foreign, ..now.report.clone() })
         };
         let foreign = !self.fleet_may_act(&agent.summary());
         for orders in watches {
@@ -1011,8 +1044,9 @@ impl Agents {
         let owner = owner.clone();
         let orders = together(reports.iter().map(|r| &r.orders));
         let finished = if reports.iter().all(|r| r.outcome == Outcome::Finished) { reports.len() as u32 } else { 0 };
+        let from = reports.iter().map(|r| r.for_people(self.host_id())).collect();
         self.handle().spawn(async move {
-            if let Err(err) = me.prompt_report(&owner.id, message, Topic::Reports(orders.clone()), finished).await {
+            if let Err(err) = me.prompt_report(&owner.id, message, Topic::Reports(orders.clone()), finished, from).await {
                 tracing::warn!(agent = %owner.id, %err, "cannot deliver reports");
                 {
                     let mut st = owner.state.lock();

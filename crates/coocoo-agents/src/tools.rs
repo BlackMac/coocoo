@@ -8,9 +8,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use coocoo_proto::insights::TOOL_AGENT;
-use coocoo_proto::util::{now_ms, preview};
-use coocoo_proto::{AgentSummary, ApiError, DoneAction, Emitter, ImproverMode, ItemKind, Orchestrator, TaskSummary, UiRequest, Worktree, events};
+use coocoo_proto::insights::{Actor, TOOL_AGENT, current_origin, current_peer};
+use coocoo_proto::util::{now_ms, preview, truncate};
+use coocoo_proto::{
+    AgentSummary, ApiError, DoneAction, Emitter, FromAgent, FromAgentKind, ImproverMode, ItemKind, LeadAgent, Orchestrator, TaskSummary, UiRequest, Worktree, events,
+};
 use omp_rpc::{HostTool, HostToolContext, HostToolError, HostToolOutput, ToolLoadMode};
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
@@ -60,6 +62,28 @@ pub(crate) const REPORTED_NOTE: &str = "\n\n(Coocoo passes your final answer of 
 /// Ends a message of `coocoo_send` with `notice`. Written by the sender's host, so an older one
 /// that receives it needs to know nothing about notices.
 const NOTICE_NOTE: &str = "\n\n(This is only for your information: the sender expects no answer, and Coocoo passes none back for it. If somebody must know something because of it, send a message with coocoo_send.)";
+
+/// Ends the header of a `coocoo_send` message, after the sender's title.
+fn header_end(agent_id: &str, host_id: &str) -> String {
+    format!(" (agentId {agent_id}, host {host_id}) via coocoo_send]\n\n")
+}
+
+impl Agents {
+    /// `message` as clients show it if the agent that makes this call sent it with `coocoo_send`: its
+    /// header then names that agent and its host. Text that only looks like it comes from elsewhere.
+    pub(crate) fn sent_by_agent(&self, message: &str) -> Option<FromAgent> {
+        let agent_id = current_origin().filter(|o| o.actor == Actor::Agent)?.agent_id?;
+        let host_id = current_peer().unwrap_or_else(|| self.host_id().to_owned());
+        let (title, text) = message.strip_prefix("[Message from agent “")?.split_once(&format!("”{}", header_end(&agent_id, &host_id)))?;
+        let lead = if self.fleet_caller().is_ok() {
+            Some(LeadAgent::Fleet)
+        } else {
+            self.improver_caller().is_ok().then_some(LeadAgent::Improver)
+        };
+        let text = truncate(text.strip_suffix(NOTICE_NOTE).unwrap_or(text).trim(), crate::report::SHOWN_BYTES);
+        Some(FromAgent { kind: FromAgentKind::Message, title: title.to_owned(), agent_id, host_id, lead, more: false, text })
+    }
+}
 
 struct ToolEnv {
     agents: Weak<Agents>,
@@ -557,9 +581,8 @@ impl ToolEnv {
             None => "agent".to_owned(),
         };
         let message = format!(
-            "[Message from {from} (agentId {}, host {}) via coocoo_send]\n\n{message}{}",
-            self.agent_id,
-            self.orchestrator.local_host_id(),
+            "[Message from {from}{}{message}{}",
+            header_end(&self.agent_id, &self.orchestrator.local_host_id()),
             if notice { NOTICE_NOTE } else { "" }
         );
         let mut prompt = json!({ "id": id, "message": message, "mode": mode });
