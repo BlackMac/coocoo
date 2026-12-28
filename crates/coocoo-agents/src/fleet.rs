@@ -666,6 +666,8 @@ impl Agents {
         self.store_role(Lead::Fleet, Some(role))?;
         agent.state.lock().summary.fleet = true;
         self.changed(&agent);
+        // The user gave it work of its own.
+        self.begin_rounds(&agent.id);
         let mut notice = "This is the Fleet Coordinator now: it leads the coordinators of all projects on this and the linked hosts.".to_owned();
         if c.time == DEFAULT_TIME {
             let set = SetParams { project_id: project_id.to_owned(), time: Some(ROUND_TIME.to_owned()), ..SetParams::default() };
@@ -1023,7 +1025,7 @@ impl Agents {
             "time": c.time,
             "timezone": c.timezone,
             "maxAgents": c.max_agents,
-            "nextRound": c.next_round_at.map(time),
+            "nextRound": c.next_round_at.map_or_else(|| c.enabled.then(|| "after the first message to it".to_owned()), |at| Some(time(at))),
             "lastRound": c.last_round.as_ref().map(|r| json!({ "at": time(r.at), "outcome": r.outcome, "message": r.message })),
         });
         if let Ok(agent) = self.get(&c.agent_id) {

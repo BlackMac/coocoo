@@ -597,7 +597,13 @@ async fn new_projects_get_a_coordinator() {
     assert_eq!(found[0]["status"], json!("hibernated"), "no process before its first message");
     let list = client.call(None, "coordinators.list", json!({ "projectId": pid })).await.unwrap();
     assert_eq!(list[0]["enabled"], json!(true), "{list}");
-    assert!(list[0]["lookedAt"].is_i64(), "the first round waits for news: {list}");
+    assert!(list[0]["lookedAt"].is_i64() && list[0].get("nextRoundAt").is_none(), "no round before its first message: {list}");
+    // Other settings change nothing about that; switched off and on by the user it makes its rounds.
+    let set = client.call(None, "coordinators.set", json!({ "projectId": pid, "time": "09:00" })).await.unwrap();
+    assert!(set["time"] == json!("09:00") && set.get("nextRoundAt").is_none(), "{set}");
+    client.call(None, "coordinators.set", json!({ "projectId": pid, "enabled": false })).await.unwrap();
+    let on = client.call(None, "coordinators.set", json!({ "projectId": pid, "enabled": true })).await.unwrap();
+    assert!(on["nextRoundAt"].is_i64(), "{on}");
 
     // The same directory again: the same project, no second coordinator.
     let again = client.call(None, "projects.add", json!({ "path": repo })).await.unwrap();
@@ -696,6 +702,10 @@ async fn removed_projects_get_no_rounds() {
         std::fs::create_dir_all(&dir).unwrap();
         ids.push(client.call(None, "projects.add", json!({ "path": dir })).await.unwrap()["id"].clone());
     }
+    // An unused one of the earlier version waits for its first message from now on.
+    let unused = home.0.join("unused");
+    std::fs::create_dir_all(&unused).unwrap();
+    let unused = client.call(None, "projects.add", json!({ "path": unused })).await.unwrap()["id"].clone();
     client.call(None, "projects.remove", json!({ "id": ids[0] })).await.unwrap();
     let err = client.call(None, "coordinators.run", json!({ "projectId": ids[0] })).await.unwrap_err();
     assert_eq!(err["code"], json!("not_found"));
@@ -707,6 +717,14 @@ async fn removed_projects_get_no_rounds() {
     let mut stored: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     for c in stored.as_array_mut().unwrap() {
         c["nextRoundAt"] = json!(1);
+        c.as_object_mut().unwrap().remove("waitsKnown");
+        if c["projectId"] != unused {
+            // These worked before.
+            let meta = home.paths().data_dir.join("agents").join(c["agentId"].as_str().unwrap()).join("meta.json");
+            let mut agent: Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+            agent["summary"]["sessionFile"] = json!("/s/a.jsonl");
+            std::fs::write(&meta, agent.to_string()).unwrap();
+        }
     }
     std::fs::write(&file, stored.to_string()).unwrap();
     let daemon = start(&home, "127.0.0.1:0").await;
@@ -727,12 +745,14 @@ async fn removed_projects_get_no_rounds() {
     assert_eq!(gone["enabled"], json!(true), "{gone}");
     assert_eq!(kept["lastRound"]["outcome"], json!("skipped"), "{kept}");
     assert!(kept["nextRoundAt"].as_i64().unwrap() > 1, "{kept}");
+    let list = client.call(None, "coordinators.list", json!({ "projectId": unused })).await.unwrap();
+    assert!(list[0].get("nextRoundAt").is_none() && list[0].get("lastRound").is_none(), "{list}");
 
     client.call(None, "agents.delete", json!({ "id": gone["agentId"] })).await.unwrap();
     let readded = client.call(None, "projects.add", json!({ "path": home.0.join("gone") })).await.unwrap();
     let new = client.call(None, "coordinators.list", json!({ "projectId": readded["id"] })).await.unwrap();
     assert_eq!(new[0]["enabled"], json!(true), "{new}");
-    assert!(new[0]["nextRoundAt"].is_i64(), "{new}");
+    assert!(new[0].get("nextRoundAt").is_none(), "{new}");
 
     daemon.shutdown().await;
 }

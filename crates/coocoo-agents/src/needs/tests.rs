@@ -60,6 +60,7 @@ fn host(root: &Path) -> (Arc<Agents>, Arc<Orch>) {
         max_agents: 3,
         last_round: None,
         next_round_at: None,
+        waits_known: true,
         looked_at: None,
         session_day: None,
         project_path: String::new(),

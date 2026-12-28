@@ -1458,9 +1458,14 @@ pub struct Coordinator {
     /// What the latest round did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round: Option<ScheduleRun>,
-    /// When the next round is due; `None` while switched off.
+    /// When the next round is due; `None` while switched off, and for one set up with its project
+    /// until its first message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_round_at: Option<i64>,
+    /// `next_round_at` heeds the wait for the first message; missing in records of versions
+    /// that made rounds without one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_known: bool,
     /// When the latest round that reached the agent started: a later round is skipped while
     /// nothing has happened in the project since.
     #[serde(default, skip_serializing_if = "Option::is_none")]

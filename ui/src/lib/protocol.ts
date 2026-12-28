@@ -747,7 +747,7 @@ export interface Coordinator {
   maxAgents: number;
   /** Outcome of the last round. */
   lastRound?: ScheduleRun;
-  /** Unix ms; absent while disabled. */
+  /** Unix ms; absent while disabled, and for one set up with its project until its first message. */
   nextRoundAt?: number;
   createdAt: number;
   updatedAt: number;

@@ -30,6 +30,7 @@ pub(crate) fn fleet(root: &std::path::Path) -> Arc<Agents> {
         max_agents: 3,
         last_round: None,
         next_round_at: None,
+        waits_known: true,
         looked_at: None,
         session_day: None,
         project_path: String::new(),

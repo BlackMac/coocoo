@@ -46,6 +46,7 @@
   const rounds = $derived.by(() => {
     if (!c) return '';
     const r = c.lastRound;
+    if (!c.nextRoundAt && r?.outcome !== 'started') return 'first round after your first message';
     const last = !r
       ? 'no round yet'
       : r.outcome === 'started'

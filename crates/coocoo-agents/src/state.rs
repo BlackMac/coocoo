@@ -509,6 +509,11 @@ impl State {
         !self.busy() && !self.summary.paused.as_ref().is_some_and(|p| p.turn) && self.requests.is_empty() && self.subagents.is_empty() && self.life != Life::Starting
     }
 
+    /// It never had a session, and no message waits for one.
+    pub fn unused(&self) -> bool {
+        self.summary.session_file.is_none() && self.past_sessions.is_empty() && self.outbox.is_empty() && !self.busy()
+    }
+
     /// Where a message sent to the agent may have ended up: its session, and the one before.
     pub fn session_files(&self) -> Vec<PathBuf> {
         self.summary.session_file.iter().chain(self.past_sessions.last().map(|s| &s.file)).map(PathBuf::from).collect()

@@ -5,6 +5,8 @@
 //! - **Daily round**: at the set time the coordinator gets [`ROUND_PROMPT`] in a fresh omp
 //!   session ([`crate::fresh`]), driven by the scheduler ([`crate::schedule`]). A round is
 //!   skipped while the coordinator is busy or nothing happened in the project since the last one.
+//!   A coordinator set up with its project has no next round before its first message
+//!   ([`Agents::begin_rounds`]).
 //!   Its first prompt on a new day starts a fresh session too.
 //! - **Its tools** (`coocoo_agent_archive`, `coocoo_agent_delete`, `coocoo_models`, the limit in
 //!   `coocoo_spawn`) work on its own project on this host only. What would lose work or touch an
@@ -313,8 +315,8 @@ impl Agents {
     }
 
     /// A project was just added to this host: it gets a coordinator, switched on, whose agent
-    /// starts no process before its first message and whose first round waits until something
-    /// happens in the project, so setting it up costs no model call. Left out: a project with a
+    /// starts no process and makes no round before its first message, so it costs no model call
+    /// until somebody wants something of it. Left out: a project with a
     /// persona (its assistant manages agents already), and a directory whose coordinator was
     /// switched off before the project was removed. One that was on is replaced: it belongs to
     /// the removed project, so its agent becomes an ordinary one. A failure is logged; the
@@ -417,6 +419,9 @@ impl Agents {
             None => None,
         };
         let now = now_ms();
+        let was_on = existing.as_ref().is_some_and(|c| c.enabled);
+        // The Improver works without being asked.
+        let waits = auto && existing.is_none() && !self.is_improver_dir(&project.path);
         self.edit_coordinators(|list| {
             let at = list.iter().position(|c| c.project_id == p.project_id);
             let mut c = match at {
@@ -432,6 +437,7 @@ impl Agents {
                     max_agents: DEFAULT_MAX_AGENTS,
                     last_round: None,
                     next_round_at: None,
+                    waits_known: true,
                     looked_at: None,
                     session_day: None,
                     created_at: now,
@@ -458,7 +464,9 @@ impl Agents {
                 c.max_agents = max;
             }
             c.enabled = enabled;
-            c.next_round_at = next_round(&c, now);
+            // One that waits for its first message still does with other settings.
+            let waits = waits || (was_on && c.next_round_at.is_none());
+            c.next_round_at = if waits { None } else { next_round(&c, now) };
             c.updated_at = now;
             match at {
                 Some(at) => list[at] = c.clone(),
@@ -546,6 +554,33 @@ impl Agents {
     }
 
     // ─── daily round ──────────────────────────────────────────────────────────────────────
+
+    /// The coordinator `agent_id` got a message, whoever sent it: from now on it makes its rounds.
+    pub(crate) fn begin_rounds(&self, agent_id: &str) {
+        let result = self.edit_coordinators(|list| match list.iter_mut().find(|c| c.enabled && c.agent_id == agent_id && c.next_round_at.is_none()) {
+            Some(c) => {
+                c.next_round_at = next_round(c, now_ms());
+                Ok(((), vec![c.project_id.clone()]))
+            }
+            None => Ok(((), Vec::new())),
+        });
+        if let Err(err) = result {
+            tracing::warn!(agent = %agent_id, %err, "could not save the coordinator's first round");
+        }
+    }
+
+    /// At the start: coordinators an earlier version set up with their project and that nobody
+    /// has written to since wait for that too. (`looked_at` is missing where the user set it up.)
+    /// Saved with the next change of the list; until then the answer stays the same.
+    pub(crate) fn hold_unused_rounds(&self) {
+        for c in self.coordinators.lock().iter_mut().filter(|c| !c.waits_known) {
+            c.waits_known = true;
+            let worked = c.looked_at.is_none() || c.last_round.as_ref().is_some_and(|r| r.outcome == RunOutcome::Started);
+            if !worked && !self.is_improver(&c.agent_id) && self.get(&c.agent_id).is_ok_and(|agent| agent.state.lock().unused()) {
+                c.next_round_at = None;
+            }
+        }
+    }
 
     /// When the next round of any coordinator is due.
     pub(crate) fn next_round_due(&self) -> Option<i64> {
@@ -1176,6 +1211,34 @@ mod tests {
     }
 
     #[test]
+    fn only_unused_coordinators_of_earlier_versions_wait_for_a_message() {
+        let held = |edit: &dyn Fn(&mut Coordinator, &mut State)| {
+            let (agents, root) = fleet(3);
+            {
+                let agent = agents.get("c").unwrap();
+                let (mut list, mut st) = (agents.coordinators.lock(), agent.state.lock());
+                (list[0].next_round_at, list[0].looked_at) = (Some(5), Some(1));
+                edit(&mut list[0], &mut st);
+            }
+            agents.hold_unused_rounds();
+            let next = agents.coordinator_of("c").unwrap().next_round_at;
+            agents.begin_rounds("c");
+            // Once: written to, it keeps its rounds, whatever became of the message.
+            agents.hold_unused_rounds();
+            assert!(agents.coordinator_of("c").unwrap().next_round_at.is_some());
+            let _ = std::fs::remove_dir_all(root);
+            next.is_none()
+        };
+        assert!(held(&|_, _| {}));
+        assert!(!held(&|c, _| c.looked_at = None), "set up by the user");
+        assert!(!held(&|_, st| st.summary.session_file = Some("/s/a.jsonl".into())), "it has a session");
+        assert!(!held(&|_, st| {
+            st.summary.session_file = Some("/s/a.jsonl".into());
+            st.leave_session(1);
+        }), "it left its session");
+    }
+
+    #[test]
     fn a_coordinators_first_prompt_of_a_day_is_a_new_day() {
         let (agents, root) = fleet(3);
         add(&agents, "other", "p", Life::Hibernated, |_| {});
@@ -1221,6 +1284,7 @@ mod tests {
             more_times: Vec::new(),
             last_round: None,
             next_round_at: None,
+            waits_known: false,
             looked_at: None,
             session_day: None,
             created_at: 0,

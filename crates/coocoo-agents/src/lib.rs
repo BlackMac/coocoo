@@ -278,6 +278,7 @@ impl Agents {
             let mut st = agent.state.lock();
             (st.summary.fleet, st.summary.improver) = (fleet, improver);
         }
+        agents.hold_unused_rounds();
         agents.forum_after_start();
         agents
     }

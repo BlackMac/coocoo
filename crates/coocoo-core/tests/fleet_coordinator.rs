@@ -499,6 +499,39 @@ impl Fleet {
     }
 }
 
+/// The rounds of a new project's coordinator begin with the first message, also after a restart
+/// before it, and with *Run round now*.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_coordinator_makes_no_round_before_its_first_message() {
+    let home = Home::new("first-round");
+    let daemon = home.start("127.0.0.1:0").await;
+    let mut ui = Client::connect(&daemon).await;
+    let (p, c) = ui.project(None, &home, "p").await;
+    let (q, _) = ui.project(None, &home, "q").await;
+    // Work in the project alone does not start them.
+    let worker = ui.ok(None, "agents.create", json!({ "projectId": p, "prompt": "RUN []" })).await["id"].as_str().unwrap().to_owned();
+    ui.idle(None, &worker).await;
+    daemon.shutdown().await;
+    drop((ui, daemon));
+
+    let daemon = home.start("127.0.0.1:0").await;
+    let mut ui = Client::connect(&daemon).await;
+    let list = ui.ok(None, "coordinators.list", json!({ "projectId": p })).await;
+    assert!(list[0].get("nextRoundAt").is_none() && list[0].get("lastRound").is_none(), "{list}");
+    ui.result(None, &c, json!([])).await;
+    let next = ui.ok(None, "coordinators.list", json!({ "projectId": p })).await[0]["nextRoundAt"].clone();
+    assert!(next.is_i64());
+    let ran = ui.ok(None, "coordinators.run", json!({ "projectId": q })).await;
+    assert!(ran["lastRound"]["outcome"] == json!("started") && ran["nextRoundAt"].is_i64(), "{ran}");
+    daemon.shutdown().await;
+    drop((ui, daemon));
+
+    let daemon = home.start("127.0.0.1:0").await;
+    let mut ui = Client::connect(&daemon).await;
+    assert_eq!(ui.ok(None, "coordinators.list", json!({ "projectId": p })).await[0]["nextRoundAt"], next);
+    daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn it_configures_a_coordinator_on_another_host() {
     let mut f = Fleet::new("configure").await;

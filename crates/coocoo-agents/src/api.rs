@@ -766,6 +766,7 @@ impl Agents {
             if let Some(day) = new_day.filter(|_| fresh || !had_session) {
                 self.coordinator_session_day(&agent.id, day);
             }
+            self.begin_rounds(&agent.id);
         }
         // The turn is reserved, so its end comes after this.
         let watched = self.watch(p.report.as_deref(), &agent);

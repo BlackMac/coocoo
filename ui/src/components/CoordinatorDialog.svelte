@@ -37,6 +37,8 @@
   let rulesError = $state('');
 
   const zone = existing?.timezone ?? browserZone;
+  /** Set up with its project: no round before its first message. */
+  const unused = wasOn && !existing?.nextRoundAt;
 
   /** Shows the cached list at once and replaces it when the fresh one arrives. */
   function refreshModels() {
@@ -129,7 +131,7 @@
       <label class="field">
         <span>Daily round</span>
         <input class="input" type="time" bind:value={time} required />
-        <span class="hint">{zone} · skipped when nothing changed since the last round</span>
+        <span class="hint">{zone} · {unused ? 'the first one comes after your first message' : 'skipped when nothing changed since the last round'}</span>
       </label>
       <label class="field">
         <span>Agents at once</span>

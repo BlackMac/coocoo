@@ -694,7 +694,7 @@ seen, so it is never suggested. While GitHub cannot be asked and nothing is chos
 
 ### coordinators — `coocoo-agents` (one coordinating agent per project)
 Stored per host in `<data_dir>/coordinators.json`. A project's `Coordinator` (`projectId`,
-`projectPath` (its directory; empty in records written before it was kept), `agentId`, `enabled`, `time` (`HH:MM`), `moreTimes?` (further rounds a day, only the Improver's), `timezone`, `maxAgents`, `lastRound?`, `nextRoundAt?`,
+`projectPath` (its directory; empty in records written before it was kept), `agentId`, `enabled`, `time` (`HH:MM`), `moreTimes?` (further rounds a day, only the Improver's), `timezone`, `maxAgents`, `lastRound?`, `nextRoundAt?`, `waitsKnown?`,
 `lookedAt?`, `sessionDay?`, `createdAt`, `updatedAt`) names one agent in the project directory
 whose `AgentSummary.role` is `coordinator`: it hands out work to the project's other agents,
 tidies up finished ones and makes a round once a day. Switched off, the record stays (with its
@@ -707,8 +707,13 @@ coordinator set up as by `coordinators.set` with the defaults, before the call r
 `persona` and a directory (`projectPath`) whose latest coordinator was switched off, which stays
 off (the new project has none). One that was on when its project was removed is replaced: its
 record goes and its agent loses the role. The new agent is
-created `hibernated` (no process before its first message) and its `lookedAt` is the time it was
-set up, so its first round is skipped while nothing happens in the project. A failure is logged
+created `hibernated` (no process before its first message) and the record has no `nextRoundAt`: the
+daily rounds begin with the first message the agent gets, whoever sends it (`coordinators.run` and
+`fleet.set` count as one), also when its settings change before that. Its `lookedAt` is the time it was
+set up, so the first round is skipped while nothing happened in the project since. One that is switched off and on again, or
+set up with `coordinators.set`, has a `nextRoundAt` at once. At its start the daemon drops the
+`nextRoundAt` of coordinators an earlier version set up this way that never had a session, once per
+record (`waitsKnown`). A failure is logged
 and does not fail `projects.add`.
 
 | Method | Params | Result |

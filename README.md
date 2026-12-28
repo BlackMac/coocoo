@@ -268,8 +268,9 @@ note out (`agents.prompt` with `context: "fresh"` and `handoff: "none"`) and bri
 
 One agent with a special role in the project directory (one per project and host). A project
 added to a host gets one switched on, whichever way it was added (the dialog, a clone, the CLI, a
-linked host): its agent starts no process before your first message, and its first daily round
-waits until something happens in the project, so it costs nothing until it has work. Not set up
+linked host): its agent starts no process before your first message, and its daily rounds begin
+only after that message, so it costs nothing until you write to it (a message of another agent,
+*Run round now* or making it the Fleet Coordinator starts them too). Not set up
 on its own: for a project with a persona (its assistant manages agents already), for a project
 added again whose coordinator you had switched off (one that was on is replaced by a fresh one;
 the old chat stays as an ordinary agent), and for projects added before this existed; for those,
