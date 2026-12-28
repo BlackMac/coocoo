@@ -3,6 +3,7 @@
 ## Models
 
 - Feature work on Coocoo (daemon and/or Svelte UI): `anthropic/claude-opus-5-6`, thinking `medium`.
+- Website and other visual design work (3D, landing pages): `anthropic/claude-opus-5-6`, thinking `high` (2026-12-28).
 
 ## Reviews
 
