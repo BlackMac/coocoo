@@ -21,16 +21,16 @@ return [
 
     // Used when GitHub is unreachable and nothing is cached yet. Update on each release.
     'fallback_release' => [
-        'tag' => 'v0.28.0',
-        'name' => 'Coocoo v0.28.0',
-        'published_at' => '2026-12-27T14:20:42Z',
-        'html_url' => 'https://github.com/BlackMac/coocoo/releases/tag/v0.28.0',
+        'tag' => 'v0.29.0',
+        'name' => 'Coocoo v0.29.0',
+        'published_at' => '2026-12-28T14:32:36Z',
+        'html_url' => 'https://github.com/BlackMac/coocoo/releases/tag/v0.29.0',
         'body_html' => '',
         'assets' => [
-            ['name' => 'Coocoo_0.28.0_universal.dmg', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.28.0/Coocoo_0.28.0_universal.dmg', 'size' => 22201738],
-            ['name' => 'Coocoo_0.28.0_x64-setup.exe', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.28.0/Coocoo_0.28.0_x64-setup.exe', 'size' => 9194637],
-            ['name' => 'Coocoo_0.28.0_amd64.AppImage', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.28.0/Coocoo_0.28.0_amd64.AppImage', 'size' => 89934328],
-            ['name' => 'Coocoo_0.28.0_amd64.deb', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.28.0/Coocoo_0.28.0_amd64.deb', 'size' => 12122952],
+            ['name' => 'Coocoo_0.29.0_universal.dmg', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.29.0/Coocoo_0.29.0_universal.dmg', 'size' => 23251596],
+            ['name' => 'Coocoo_0.29.0_x64-setup.exe', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.29.0/Coocoo_0.29.0_x64-setup.exe', 'size' => 9615179],
+            ['name' => 'Coocoo_0.29.0_amd64.AppImage', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.29.0/Coocoo_0.29.0_amd64.AppImage', 'size' => 90442232],
+            ['name' => 'Coocoo_0.29.0_amd64.deb', 'url' => 'https://github.com/BlackMac/coocoo/releases/download/v0.29.0/Coocoo_0.29.0_amd64.deb', 'size' => 12681580],
         ],
     ],
 
