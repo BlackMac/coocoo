@@ -759,7 +759,8 @@ async fn a_reminder_comes_once_also_when_it_was_missed() {
     // Only what is urgent comes at once there; a time of day counts as that.
     phone.on(&a, Some("key"), PushPrefs::default());
     let title = |due: i64| {
-        let local = |ms| Timestamp::from_millisecond(ms).unwrap().to_zoned(TimeZone::system());
+        // The phone's zone, not this host's.
+        let local = |ms| Timestamp::from_millisecond(ms).unwrap().to_zoned(TimeZone::get("Europe/Berlin").unwrap());
         due_text(&local(due), &local(now_ms()))
     };
     let far = b.daemon.app.agents.reminded_since(0).remove(0);
