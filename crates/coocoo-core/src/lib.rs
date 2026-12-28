@@ -16,6 +16,7 @@ mod ece_backend;
 mod openai;
 mod push;
 mod peer;
+pub mod runtime;
 mod server;
 mod ssh;
 mod ui;
@@ -113,11 +114,8 @@ impl Daemon {
         app.start_peers();
         app.push.start(&app);
         {
-            // Warm the `omp --version` cache so the first `system.hello` does not wait for it.
             let app = app.clone();
-            tokio::spawn(async move {
-                app.omp_version().await;
-            });
+            tokio::spawn(async move { app.probe_omp_version().await });
         }
 
         let router = server::router(app.clone());

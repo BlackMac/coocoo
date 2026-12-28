@@ -62,8 +62,8 @@ pub(crate) async fn diff_stat(cwd: &Path, base: Option<&str>) -> ApiResult<DiffS
     let top = git::toplevel(cwd).await?;
     let (rev, _) = resolve_base(&top, base).await?;
     let args = ["diff", "--no-color", "--no-ext-diff", "-M", "--numstat", "-z", rev.as_str(), "--"];
-    let (numstat, untracked) = tokio::join!(git::run_ok(&top, &args), untracked_paths(&top));
-    let numstat = numstat?;
+    let (numstat, untracked) = tokio::join!(git::read(&top, &args), untracked_paths(&top));
+    let numstat = git::succeeded(numstat?, &args)?;
     let untracked = untracked?;
 
     let mut stat = DiffStat::default();

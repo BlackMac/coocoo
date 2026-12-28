@@ -1,10 +1,15 @@
 //! Async `git` CLI runner and output parsers.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::LazyLock;
 
+use coocoo_proto::orchestrator::BoxFuture;
 use coocoo_proto::{ApiError, ApiResult, CommitInfo, GitInfo, GitOperation, GithubInfo, Worktree};
+use parking_lot::Mutex;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 /// The well-known empty tree object: diff base for repositories without commits.
@@ -73,23 +78,76 @@ pub(crate) fn spawn_error(err: std::io::Error) -> ApiError {
     }
 }
 
+/// Start `cmd` on a thread that may block: until the child has its program, which takes long on an
+/// overloaded machine, the thread that starts it stands still, and with it all requests it serves.
+async fn spawn(mut cmd: Command) -> ApiResult<tokio::process::Child> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    tokio::task::spawn_blocking(move || cmd.spawn()).await.map_err(ApiError::internal)?.map_err(spawn_error)
+}
+
+/// Boxed: every method that uses git holds this state, and calls nest deeply.
+fn output(cmd: Command, nice: bool) -> BoxFuture<'static, ApiResult<std::process::Output>> {
+    Box::pin(async move {
+        let child = spawn(cmd).await?;
+        #[cfg(unix)]
+        if let Some(pid) = child.id().filter(|_| nice) {
+            // SAFETY: a plain syscall; the child is not reaped yet, so the pid is still its own.
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, READ_NICE) };
+        }
+        child.wait_with_output().await.map_err(spawn_error)
+    })
+}
+
 /// Run git and capture its output; a non-zero exit is not an error here.
 pub(crate) async fn run(cwd: &Path, args: &[&str]) -> ApiResult<GitOutput> {
-    let out = command(cwd).args(args).output().await.map_err(spawn_error)?;
+    let mut cmd = command(cwd);
+    cmd.args(args);
+    let out = output(cmd, false).await?;
+    Ok(GitOutput { ok: out.status.success(), stdout: out.stdout, stderr: out.stderr })
+}
+
+/// Processes of [`read`] at the same time.
+static READS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 6))));
+
+/// One that hangs (a disk that is gone) must not keep its place for ever.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How much [`read`] steps back behind everything else (nice).
+#[cfg(unix)]
+const READ_NICE: libc::c_int = 5;
+
+/// [`run`] for what Coocoo looks up by itself to keep its summaries current: a few at a time and
+/// behind other work, as nobody waits for it and a repository with many worktrees takes dozens.
+/// A git that was killed or hangs is an error, not an answer.
+pub(crate) async fn read(cwd: &Path, args: &[&str]) -> ApiResult<GitOutput> {
+    let _slot = READS.acquire().await.map_err(ApiError::internal)?;
+    let mut cmd = command(cwd);
+    cmd.args(args);
+    let Ok(out) = tokio::time::timeout(READ_TIMEOUT, output(cmd, true)).await else {
+        return Err(ApiError::internal(format!("git {} took longer than {} s", args.first().copied().unwrap_or(""), READ_TIMEOUT.as_secs())));
+    };
+    let out = out?;
+    if out.status.code().is_none() {
+        return Err(ApiError::internal(format!("git {} was killed", args.first().copied().unwrap_or(""))));
+    }
     Ok(GitOutput { ok: out.status.success(), stdout: out.stdout, stderr: out.stderr })
 }
 
 /// Run git; a non-zero exit becomes a `conflict` error carrying git's message.
 pub(crate) async fn run_ok(cwd: &Path, args: &[&str]) -> ApiResult<GitOutput> {
-    let out = run(cwd, args).await?;
+    succeeded(run(cwd, args).await?, args)
+}
+
+/// The output of `git args…`, or a `conflict` error with git's message when it failed.
+pub(crate) fn succeeded(out: GitOutput, args: &[&str]) -> ApiResult<GitOutput> {
     if out.ok {
-        Ok(out)
-    } else {
-        let why = out.error_text();
-        // A hook can refuse without a word.
-        let why = if why.is_empty() { "it printed no reason (a hook may have refused)" } else { &why };
-        Err(ApiError::conflict(format!("git {} failed: {why}", args.first().copied().unwrap_or(""))))
+        return Ok(out);
     }
+    let why = out.error_text();
+    // A hook can refuse without a word.
+    let why = if why.is_empty() { "it printed no reason (a hook may have refused)" } else { &why };
+    Err(ApiError::conflict(format!("git {} failed: {why}", args.first().copied().unwrap_or(""))))
 }
 
 /// Network operations (fetch, push) give up after this.
@@ -115,9 +173,9 @@ pub(crate) async fn run_network_within(cwd: &Path, args: &[&str], limit: std::ti
     if !custom_ssh {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
-    match tokio::time::timeout(limit, cmd.output()).await {
+    match tokio::time::timeout(limit, output(cmd, false)).await {
         Ok(out) => {
-            let out = out.map_err(spawn_error)?;
+            let out = out?;
             Ok(GitOutput { ok: out.status.success(), stdout: out.stdout, stderr: out.stderr })
         }
         Err(_) => Ok(GitOutput {
@@ -301,13 +359,40 @@ struct Details {
     fetched_at: Option<i64>,
 }
 
-/// Status (unless already `known`), counts against `base` and the operation in progress of the
-/// worktree at `path`.
-async fn worktree_details(path: PathBuf, known: Option<Status>, base: Option<String>) -> Details {
+/// How a commit stands to one of the base branch: `(ahead, behind)`, and whether everything it
+/// changed is in there.
+type Standing = ((u32, u32), bool);
+
+/// [`Standing`] by the two commits (base, HEAD), which settle it for good: a refresh asks git only
+/// about branches that moved.
+static STANDINGS: LazyLock<Mutex<HashMap<(String, String), Standing>>> = LazyLock::new(Mutex::default);
+const STANDINGS_MAX: usize = 2000;
+
+async fn standing(path: &Path, base: String, head: String) -> Option<Standing> {
+    let key = (base, head);
+    if let Some(known) = STANDINGS.lock().get(&key) {
+        return Some(*known);
+    }
+    let (base, head) = (&key.0, &key.1);
+    let range = format!("{base}...{head}");
+    let out = read(path, &["rev-list", "--left-right", "--count", &range, "--"]).await.ok().filter(|o| o.ok)?;
+    let counts = parse_left_right(&out.stdout_line())?;
+    let in_base = counts.0 > 0 && changes_in(path, base, head).await.ok()?;
+    let mut known = STANDINGS.lock();
+    if known.len() >= STANDINGS_MAX {
+        known.clear();
+    }
+    known.insert(key, (counts, in_base));
+    Some((counts, in_base))
+}
+
+/// Status (unless already `known`), [`Standing`] (`commits`: the base branch's and HEAD) and the
+/// operation in progress of the worktree at `path`.
+async fn worktree_details(path: PathBuf, known: Option<Status>, commits: Option<(String, String)>) -> Details {
     let status = async {
         match known {
             Some(status) => Some(status),
-            None => run(&path, &["status", "--porcelain=v2", "--branch", "-z"])
+            None => read(&path, &["status", "--porcelain=v2", "--branch", "-z"])
                 .await
                 .ok()
                 .filter(|o| o.ok)
@@ -315,12 +400,8 @@ async fn worktree_details(path: PathBuf, known: Option<Status>, base: Option<Str
         }
     };
     let counts = async {
-        let base = base?;
-        let range = format!("refs/heads/{base}...HEAD");
-        let out = run(&path, &["rev-list", "--left-right", "--count", &range, "--"]).await.ok().filter(|o| o.ok)?;
-        let counts = parse_left_right(&out.stdout_line())?;
-        let in_base = counts.0 > 0 && changes_in(&path, &base).await;
-        Some((counts, in_base))
+        let (base, head) = commits?;
+        standing(&path, base, head).await
     };
     let (status, base) = tokio::join!(status, counts);
     let git_dir = worktree_git_dir(&path).await;
@@ -333,26 +414,22 @@ async fn worktree_details(path: PathBuf, known: Option<Status>, base: Option<Str
     }
 }
 
-/// Whether everything HEAD changed is in branch `base` already, e.g. after a squash or rebase
-/// merge: HEAD has the same tree, or merging HEAD into `base` would leave its tree unchanged.
-/// `false` when unknown (git < 2.38 has no `merge-tree --write-tree`, conflicts).
-async fn changes_in(path: &Path, base: &str) -> bool {
-    let base_tree = format!("refs/heads/{base}^{{tree}}");
-    let Some(trees) = run(path, &["rev-parse", "HEAD^{tree}", &base_tree]).await.ok().filter(|o| o.ok) else {
-        return false;
-    };
+/// Whether everything the commit `head` changed is in `base` already, e.g. after a squash or rebase
+/// merge: both have the same tree, or merging `head` into `base` would leave its tree unchanged.
+/// `false` when git cannot tell (git < 2.38 has no `merge-tree --write-tree`, conflicts).
+async fn changes_in(path: &Path, base: &str, head: &str) -> ApiResult<bool> {
+    let trees = read(path, &["rev-parse", &format!("{head}^{{tree}}"), &format!("{base}^{{tree}}")]).await?;
+    if !trees.ok {
+        return Ok(false);
+    }
     let trees = String::from_utf8_lossy(&trees.stdout).into_owned();
     let mut trees = trees.lines();
-    let (Some(head), Some(base_tree)) = (trees.next(), trees.next()) else { return false };
-    if head == base_tree {
-        return true;
+    let (Some(head_tree), Some(base_tree)) = (trees.next(), trees.next()) else { return Ok(false) };
+    if head_tree == base_tree {
+        return Ok(true);
     }
-    let base_ref = format!("refs/heads/{base}");
-    run(path, &["merge-tree", "--write-tree", "--no-messages", &base_ref, "HEAD"])
-        .await
-        .ok()
-        .filter(|o| o.ok)
-        .is_some_and(|o| o.stdout_line() == base_tree)
+    let merged = read(path, &["merge-tree", "--write-tree", "--no-messages", base, head]).await?;
+    Ok(merged.ok && merged.stdout_line() == base_tree)
 }
 
 /// Parse `rev-list --left-right --count base...HEAD` (`<behind>\t<ahead>`) into `(ahead, behind)`.
@@ -424,7 +501,7 @@ pub(crate) fn parse_remotes(raw: &str) -> Remotes {
 }
 
 pub(crate) async fn remotes(path: &Path) -> Remotes {
-    match run(path, &["config", "--get-regexp", r"^remote\..*\.url$"]).await {
+    match read(path, &["config", "--get-regexp", r"^remote\..*\.url$"]).await {
         Ok(out) if out.ok => parse_remotes(&String::from_utf8_lossy(&out.stdout)),
         _ => Remotes::default(),
     }
@@ -432,29 +509,33 @@ pub(crate) async fn remotes(path: &Path) -> Remotes {
 
 // ─── project summary ─────────────────────────────────────────────────────────────────────────
 
-/// Compute the project's git summary; `None` when `path` is not inside a git working tree.
-pub(crate) async fn info(path: &Path) -> Option<GitInfo> {
+/// Compute the project's git summary; `None` when `path` is not inside a git working tree. An
+/// error: git could not run now, which says nothing about the project.
+pub(crate) async fn info(path: &Path) -> ApiResult<Option<GitInfo>> {
     let (status, last, list, remotes) = tokio::join!(
-        run(path, &["status", "--porcelain=v2", "--branch", "-z"]),
-        run(path, &["log", "-1", "-z", LOG_FORMAT, "HEAD", "--"]),
-        run(path, &["worktree", "list", "--porcelain"]),
+        read(path, &["status", "--porcelain=v2", "--branch", "-z"]),
+        read(path, &["log", "-1", "-z", LOG_FORMAT, "HEAD", "--"]),
+        read(path, &["worktree", "list", "--porcelain"]),
         remotes(path),
     );
-    let status = status.ok().filter(|o| o.ok)?;
+    let status = status?;
+    if !status.ok {
+        return Ok(None);
+    }
     let status = parse_status(&status.stdout);
-    let last = last.ok().filter(|o| o.ok).and_then(|o| parse_log(&o.stdout).into_iter().next());
+    let last = Some(last?).filter(|o| o.ok).and_then(|o| parse_log(&o.stdout).into_iter().next());
     let abbrev = last.as_ref().map_or(7, |l| l.short.len());
-    let mut worktrees = list
-        .ok()
+    let mut worktrees = Some(list?)
         .filter(|o| o.ok)
         .map(|o| parse_worktrees(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
 
     let here = path.to_string_lossy();
     // Linked worktrees are compared with the main worktree's branch, the target of `git.merge`.
-    let main_branch = worktrees.iter().find(|w| w.is_main).and_then(|w| w.branch.clone());
+    let main = worktrees.iter().find(|w| w.is_main).and_then(|w| Some((w.branch.clone()?, w.head.clone()?)));
     let mut details = JoinSet::new();
     for (i, wt) in worktrees.iter_mut().enumerate() {
+        let commit = wt.head.clone();
         if let Some(head) = &mut wt.head {
             head.truncate(abbrev);
         }
@@ -463,11 +544,11 @@ pub(crate) async fn info(path: &Path) -> Option<GitInfo> {
             continue;
         }
         let known = (wt.path == here).then(|| status.clone());
-        let base = match (&main_branch, &wt.branch) {
-            (Some(base), Some(own)) if !wt.is_main && base != own => Some(base.clone()),
+        let commits = match (&main, &wt.branch, commit) {
+            (Some((base, commit)), Some(own), Some(head)) if !wt.is_main && base != own => Some((commit.clone(), head)),
             _ => None,
         };
-        details.spawn(async move { (i, worktree_details(wt_path, known, base).await) });
+        details.spawn(async move { (i, worktree_details(wt_path, known, commits).await) });
     }
     let mut fetched = None;
     while let Some(Ok((i, d))) = details.join_next().await {
@@ -493,7 +574,7 @@ pub(crate) async fn info(path: &Path) -> Option<GitInfo> {
         (Some(remote), Some(repo)) => Some(GithubInfo { repo, remote: remote.clone(), ..GithubInfo::default() }),
         _ => None,
     };
-    Some(GitInfo {
+    Ok(Some(GitInfo {
         branch: status.branch,
         head: last.as_ref().map(|l| l.short.clone()),
         upstream: status.upstream,
@@ -505,12 +586,12 @@ pub(crate) async fn info(path: &Path) -> Option<GitInfo> {
         fetched_at: fetched,
         remote: remotes.default,
         github,
-    })
+    }))
 }
 
 /// Absolute `(git_dir, common_dir)` of the repository containing `path`.
 pub(crate) async fn git_dirs(path: &Path) -> Option<(PathBuf, PathBuf)> {
-    let out = run(path, &["rev-parse", "--absolute-git-dir", "--git-common-dir"]).await.ok().filter(|o| o.ok)?;
+    let out = read(path, &["rev-parse", "--absolute-git-dir", "--git-common-dir"]).await.ok().filter(|o| o.ok)?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = text.lines();
     let git_dir = PathBuf::from(lines.next()?);

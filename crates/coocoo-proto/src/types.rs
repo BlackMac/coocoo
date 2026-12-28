@@ -67,6 +67,23 @@ pub struct HostStats {
     pub mem_total: u64,
     pub load: [f64; 3],
     pub procs: Vec<ProcStat>,
+    /// What uses the CPUs most, by name of the program, the most first; at most five.
+    #[serde(default)]
+    pub top: Vec<TopProgram>,
+}
+
+/// All processes of one name that belong together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopProgram {
+    pub name: String,
+    /// Number of processes.
+    pub count: u32,
+    /// Percent of one core.
+    pub cpu: f32,
+    /// The [`ProcStat::key`] they run under, if Coocoo started them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// `stats.history`: how loaded a host was, one entry per hour in which its daemon ran. An hour

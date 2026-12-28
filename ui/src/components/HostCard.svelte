@@ -39,7 +39,7 @@
     <span class="name ellipsis">{h.name}</span>
     <HostDot online={h.online} />
     <span class="agents num" title="Active / total agents">
-      <strong>{active}</strong><span class="faint">/{agents.length}</span>
+      {#if fleet.hostLoaded(h.id)}<strong>{active}</strong><span class="faint">/{agents.length}</span>{:else}<span class="faint">—</span>{/if}
     </span>
   </div>
   {#if !h.online}

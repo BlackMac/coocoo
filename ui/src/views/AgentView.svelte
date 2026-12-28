@@ -148,7 +148,9 @@
   }
 </script>
 
-{#if !a}
+{#if !a && fleet.host(host)?.online && !fleet.hostLoaded(host)}
+  <div class="empty"><span class="spinner"></span><span>Waiting for {fleet.host(host)?.name}…</span></div>
+{:else if !a}
   <div class="empty"><strong>Agent not found</strong><span>It may have been deleted, or its host is offline.</span></div>
 {:else}
   <div class="agent" class:resizing={dragging} class:panel-open={ui.panel.open} style:--panel-w="{ui.panel.width}px" data-mobile={ui.mobilePane}>

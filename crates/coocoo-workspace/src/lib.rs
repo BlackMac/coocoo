@@ -47,7 +47,7 @@ pub struct Workspace {
     state: Mutex<projects::State>,
     watches: watch::Watches,
     /// Serializes git refreshes per project so an older result never overwrites a newer one.
-    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    refresh_locks: Mutex<HashMap<String, Arc<projects::RefreshLock>>>,
     /// `gh` state, repository settings and pull requests; merged into every git refresh.
     github: Arc<github::Cache>,
     started: AtomicBool,

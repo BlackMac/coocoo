@@ -4,8 +4,10 @@
 //! shares the daemon's cgroup, one memory-hungry build gets the daemon and every other agent
 //! killed with it. If the unit delegates its cgroup (`Delegate=yes`), [`init`] moves the daemon
 //! into `<unit>/daemon`, which oomd skips (`user.oomd_omit`), and each heavy workload runs in its
-//! own leaf ([`leaf`]), so oomd kills only the workload that eats the memory. Short-lived helpers
-//! (`git`, `gh`, board commands) stay with the daemon. Without delegation (no systemd, macOS, the
+//! own leaf ([`leaf`]), so oomd kills only the workload that eats the memory. Busy CPUs are shared
+//! between the leaves, the daemon first: it answers although agents overload the machine, and one
+//! workload with a hundred threads does not crowd out the others. Short-lived helpers (`git`, `gh`,
+//! board commands) stay with the daemon. Without delegation (no systemd, macOS, the
 //! desktop app) nothing changes.
 
 use std::ffi::CString;
@@ -14,7 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// The daemon's own leaf.
+#[cfg(target_os = "linux")]
 const DAEMON: &str = "daemon";
+
+/// The daemon's share of busy CPUs beside a workload's 100: it needs little, but at once. Nothing is
+/// slowed down for good by it, as a lower priority (nice) would do to everything an agent starts.
+#[cfg(target_os = "linux")]
+const DAEMON_CPU_WEIGHT: &str = "1000";
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
@@ -89,7 +97,7 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
-    use super::DAEMON;
+    use super::{DAEMON, DAEMON_CPU_WEIGHT};
 
     const CGROUP_FS: &str = "/sys/fs/cgroup";
 
@@ -113,10 +121,16 @@ mod linux {
         std::fs::write(daemon.join("cgroup.procs"), std::process::id().to_string())?;
         // oomd ranks leaves by their memory accounting, so they need the controllers.
         let available = std::fs::read_to_string(root.join("cgroup.controllers"))?;
-        let enable: Vec<String> =
-            ["memory", "pids"].into_iter().filter(|c| available.split_whitespace().any(|a| a == *c)).map(|c| format!("+{c}")).collect();
+        let has = |c: &str| available.split_whitespace().any(|a| a == c);
+        let enable: Vec<String> = ["memory", "pids"].into_iter().filter(|c| has(c)).map(|c| format!("+{c}")).collect();
         if !enable.is_empty() {
             std::fs::write(root.join("cgroup.subtree_control"), enable.join(" "))?;
+        }
+        if has("cpu")
+            && let Err(err) = std::fs::write(root.join("cgroup.subtree_control"), "+cpu")
+                .and_then(|()| std::fs::write(daemon.join("cpu.weight"), DAEMON_CPU_WEIGHT))
+        {
+            tracing::warn!(%err, "the daemon has no precedence over its agents when the CPUs are busy");
         }
         // Leaves of an earlier run of this daemon whose processes are gone.
         for entry in std::fs::read_dir(&root)?.flatten() {

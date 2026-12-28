@@ -77,6 +77,18 @@ export interface HostStats {
   memTotal: number;
   load: [number, number, number];
   procs: ProcStat[];
+  /** What uses the CPUs most, the most first; missing from an older daemon. */
+  top?: TopProgram[];
+}
+
+/** All processes of one name that belong together. */
+export interface TopProgram {
+  name: string;
+  count: number;
+  /** Percent of one core. */
+  cpu: number;
+  /** The `ProcStat.key` they run under, if Coocoo started them. */
+  key?: string;
 }
 
 /**
@@ -1852,6 +1864,7 @@ export interface NetworkInfo {
 
 export interface Methods {
   'system.hello': [{ client?: { id: string; device: Device } } | undefined, { protocol: number; host: HostInfo; hosts: HostInfo[] }];
+  'system.ping': [Empty | undefined, Ok];
   'system.subscribe': [{ scope: 'all' | 'local' }, Ok];
   'system.network': [{ allowNetwork?: boolean; force?: boolean } | undefined, NetworkInfo];
   'hosts.list': [Empty | undefined, HostInfo[]];

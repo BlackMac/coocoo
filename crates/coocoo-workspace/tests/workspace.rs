@@ -959,3 +959,48 @@ async fn stats_sample_and_watch() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// Refreshes asked for at once are one, and it sees what was there when they were asked for. A git
+/// that dies says nothing about the project: what was known stays.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn refreshes_are_shared_and_survive_a_dying_git() {
+    let e = env();
+    let repo = e.root.join("repo");
+    init_repo(&repo, true);
+    let project: Project = call(&e.ws, "projects.add", json!({ "path": repo })).await;
+    // Runs whenever git looks at the files.
+    let (hook, log) = (e.root.join("hook"), e.root.join("log"));
+    let write_hook = |then: &str| {
+        std::fs::write(&hook, format!("#!/bin/sh\necho x >> '{}'\n{then}\n", log.display())).unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    };
+    let looks = || std::fs::read_to_string(&log).map_or(0, |t| t.lines().count());
+    write_hook("sleep 0.3\nexit 1");
+    git(&repo, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    let refresh = || e.ws.dispatch("projects.refresh", json!({ "id": project.id }));
+    refresh().await.unwrap();
+    let one = looks();
+    assert!(one > 0);
+
+    let under_way = tokio::spawn({
+        let (ws, id) = (e.ws.clone(), project.id.clone());
+        async move { ws.dispatch("projects.refresh", json!({ "id": id })).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    std::fs::write(repo.join("new.txt"), "x\n").unwrap();
+    let mut asked = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let (ws, id) = (e.ws.clone(), project.id.clone());
+        asked.spawn(async move { ws.dispatch("projects.refresh", json!({ "id": id })).await });
+    }
+    while let Some(done) = asked.join_next().await {
+        assert_eq!(done.unwrap().unwrap()["git"]["changed"], json!(1));
+    }
+    under_way.await.unwrap().unwrap();
+    assert!(looks() <= one * 6, "{} looks for 21 refreshes, one takes {one}", looks() - one);
+
+    write_hook("kill -9 $PPID");
+    let after = refresh().await.unwrap();
+    assert_eq!((&after["git"]["branch"], &after["git"]["changed"]), (&json!("main"), &json!(1)), "{after}");
+}

@@ -18,6 +18,8 @@
 - **Release**: after green checks, a commit `Version X.Y.Z` (`Cargo.toml`, `Cargo.lock`, `ui/package.json`,
   `ui/package-lock.json`) on `master`, tag `vX.Y.Z`, push both; `desktop-release.yml` builds and publishes
   (check all files and `latest.json`). No test CI: for macOS push a temporary branch with a throwaway workflow.
+  On those runners processes are held at priority 20 (start them with `launchctl bootstrap gui/…`) and App Nap is off
+  (`defaults delete NSGlobalDomain NSAppSleepDisabled`): both hide how macOS treats Coocoo beside busy agents.
 - **Rollout on homebase** (this host): put the binary from the release's `coocoo-linux-x86_64.tar.gz` at
   `~/.local/bin/coocoo` (`mv`, old one as `coocoo.prev`), then `systemctl --user restart coocoo`, only when no
   other agent is starting, running or waiting: a restart interrupts all of them, you included.

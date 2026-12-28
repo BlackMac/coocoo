@@ -363,6 +363,44 @@ async fn board_done_needs_the_commit() {
     daemon.shutdown().await;
 }
 
+/// Many requests that wait for a slow git keep nothing else on their connection from being answered,
+/// also not on the one link to another host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_git_holds_nobody_up() {
+    let (home_a, home_b) = (TempHome::new("slowgit-a"), TempHome::new("slowgit-b"));
+    let (a, b) = (start(&home_a, "127.0.0.1:0").await, start(&home_b, "127.0.0.1:0").await);
+    let repo = home_b.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let mut client = Client::connect(&a).await;
+    client.call(None, "hosts.add", json!({ "kind": "direct", "url": b.ws_url(), "token": b.token })).await.unwrap();
+    client.call(Some(&b.host_id), "projects.add", json!({ "path": repo })).await.unwrap();
+    // From now on every look at the files takes this long.
+    let slow = home_b.0.join("slow");
+    std::fs::write(&slow, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&slow, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    git(&repo, &["config", "core.fsmonitor", slow.to_str().unwrap()]);
+    for host in [&b.host_id, &a.host_id] {
+        for id in 1000..1100 {
+            let req = json!({ "id": id, "host": host, "method": "git.diff", "params": { "cwd": repo } });
+            client.ws.send(Message::Text(req.to_string().into())).await.unwrap();
+        }
+        client.ws.send(Message::Text(json!({ "id": 1, "host": host, "method": "agents.list" }).to_string().into())).await.unwrap();
+        let first = tokio::time::timeout(STEP, async {
+            loop {
+                let frame = client.next_frame().await;
+                if frame.get("event").is_none() {
+                    return frame;
+                }
+            }
+        });
+        assert_eq!(first.await.expect("no answer")["id"], json!(1));
+        client = Client::connect(&a).await;
+    }
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 /// An omp stand-in for `--mode rpc-ui`: accepts every command and fails every prompt the way a
 /// provider limit does (a `prompt_result` with status `error`).
 const FAILING_OMP: &str = r#"#!/usr/bin/env python3

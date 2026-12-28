@@ -81,6 +81,8 @@ export function agentGit(a: AgentSummary, project: Project | undefined, agents: 
   const ahead = (counted ? wt.baseAhead : wt.ahead) ?? 0;
   const behind = (counted ? wt.baseBehind : wt.behind) ?? 0;
   const dirty = wt.changed ?? 0;
+  /** Known to be: without an answer of git it is not. */
+  const clean = wt.changed === 0;
   const conflicts = wt.conflicts ?? 0;
   const shared = agents.filter(
     (x) => x.hostId === a.hostId && x.projectId === a.projectId && x.status !== 'stopped' && worktreeOf(project, x.cwd)?.path === wt.path,
@@ -89,7 +91,7 @@ export function agentGit(a: AgentSummary, project: Project | undefined, agents: 
   const pr = kind === 'worktree' ? wt.pullRequest : undefined;
   const inBase = counted && (ahead === 0 || !!wt.changesInBase);
   const prMerged = pr?.state === 'merged' && !!pr.headSha && !!wt.head && pr.headSha.startsWith(wt.head);
-  const merged = kind === 'worktree' && (inBase || prMerged) && dirty === 0 && !wt.operation;
+  const merged = kind === 'worktree' && (inBase || prMerged) && clean && !wt.operation;
   const upstreamGone = !!wt.upstream && !!wt.upstreamGone;
   return {
     project,
@@ -105,7 +107,7 @@ export function agentGit(a: AgentSummary, project: Project | undefined, agents: 
     operation: wt.operation,
     inBase,
     merged,
-    cleanable: merged || (pr?.state === 'merged' && dirty === 0 && !wt.operation),
+    cleanable: merged || (pr?.state === 'merged' && clean && !wt.operation),
     upstreamGone,
     shared,
     fetchedAt: git.fetchedAt,

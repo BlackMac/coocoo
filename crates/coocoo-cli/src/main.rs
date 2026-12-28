@@ -85,10 +85,8 @@ fn serve(paths: Paths, listen: Option<SocketAddr>) -> anyhow::Result<ExitCode> {
         Err(err) => tracing::warn!(%err, "cannot set up workload cgroups; everything stays in the daemon's cgroup"),
     }
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = coocoo_core::runtime::builder()
         .worker_threads(workers)
-        .thread_name("coocoo")
-        .enable_all()
         .build()
         .context("starting async runtime")?;
     runtime.block_on(async {

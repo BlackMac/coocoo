@@ -952,6 +952,7 @@ dependencies = [
  "futures-util",
  "jiff",
  "libc",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",
@@ -993,6 +994,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

@@ -35,7 +35,8 @@
   const schedules = $derived(fleet.schedules[key(host, id)]);
   const secrets = $derived(fleet.secrets[key(host, id)]);
 
-  let commits = $state<CommitInfo[]>([]);
+  /** `null`: they could not be loaded. */
+  let commits = $state<CommitInfo[] | null>();
   let refreshing = $state(false);
   let newUrl = $state('');
   let showArchived = $state(false);
@@ -59,7 +60,7 @@
     fleet
       .call('git.log', { cwd: path, limit: 8 }, host)
       .then((c) => (commits = c))
-      .catch(() => (commits = []));
+      .catch(() => (commits ??= null));
   });
 
   async function refresh() {
@@ -108,7 +109,9 @@
 </script>
 
 <div class="scroll">
-  {#if !p}
+  {#if !p && fleet.host(host)?.online && !fleet.hostLoaded(host)}
+    <div class="empty"><span class="spinner"></span><span>Waiting for {fleet.host(host)?.name}…</span></div>
+  {:else if !p}
     <div class="empty"><strong>Project not found</strong><span>It may have been removed, or its host is offline.</span></div>
   {:else}
     <div class="page">
@@ -237,7 +240,7 @@
                   {#if w.isMain}<span class="chip">main</span>{/if}
                   {#if w.changed}<span class="accent num">{w.changed} changed</span>{/if}
                   {#if w.operation || w.conflicts}<span class="warn-red">⚠ {w.operation ? OPERATION_LABEL[w.operation] : `${w.conflicts} conflicts`}</span>{/if}
-                  {#if (w.baseAhead === 0 || w.changesInBase) && !w.changed && !w.operation}
+                  {#if (w.baseAhead === 0 || w.changesInBase) && w.changed === 0 && !w.operation}
                     <span class="merged" title={w.baseAhead ? `All changes of this branch are in ${p.git.branch}` : `Everything on this branch is in ${p.git.branch}`}>✓ merged</span>
                   {:else if w.baseAhead != null}
                     <span class="num faint" title="Against {p.git.branch}">↑{w.baseAhead}</span>
@@ -256,7 +259,7 @@
           <section>
             <h2 class="section-title">Recent commits</h2>
             <div class="card table">
-              {#each commits as c (c.sha)}
+              {#each commits ?? [] as c (c.sha)}
                 <div class="tr">
                   <span class="mono faint sha">{c.sha.slice(0, 7)}</span>
                   <span class="ellipsis grow">{c.summary}</span>
@@ -264,7 +267,7 @@
                   <span class="faint num when">{ago(c.ts, now.value)}</span>
                 </div>
               {:else}
-                <div class="tr faint">No commits</div>
+                <div class="tr faint">{commits ? 'No commits' : commits === null ? 'Could not load the commits' : 'Loading…'}</div>
               {/each}
             </div>
           </section>

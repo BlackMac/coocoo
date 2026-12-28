@@ -1,7 +1,7 @@
 //! Shared daemon state and request routing.
 
 use std::sync::Arc;
-use std::sync::Weak;
+use std::sync::{OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use tokio::sync::{OnceCell, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 use crate::config::{Config, PeerConfig, PeerKind};
 use crate::peer::PeerLink;
@@ -53,7 +53,7 @@ pub(crate) struct App {
     pub shutdown: watch::Sender<bool>,
     /// Pre-encoded `system.resync` event for lagging connections.
     pub resync: Arc<str>,
-    omp_version: OnceCell<Option<String>>,
+    omp_version: OnceLock<Option<String>>,
     next_conn: AtomicU64,
     /// Sink for calls without a connection (orchestrator); everything sent to it is dropped.
     detached: ConnSink,
@@ -170,7 +170,7 @@ impl App {
             linked_from: Mutex::default(),
             shutdown: watch::Sender::new(false),
             resync,
-            omp_version: OnceCell::new(),
+            omp_version: OnceLock::new(),
             next_conn: AtomicU64::new(1),
             detached: ConnSink::new(0, detached_tx),
             input_logged: Mutex::new(std::collections::HashMap::new()),
@@ -510,8 +510,8 @@ impl App {
                 }
                 ok(json!({
                     "protocol": PROTOCOL_VERSION,
-                    "host": self.local_info().await,
-                    "hosts": self.hosts_list().await,
+                    "host": self.local_info(),
+                    "hosts": self.hosts_list(),
                 }))
             }
             "system.subscribe" => {
@@ -548,6 +548,7 @@ impl App {
                 }
                 ok(json!({}))
             }
+            "system.ping" => ok(json!({})),
             "system.network" => self.network_method(caller, p).await,
             _ => Err(ApiError::unknown_method(method)),
         }
@@ -555,7 +556,7 @@ impl App {
 
     async fn hosts(self: &Arc<Self>, method: &str, p: Value) -> ApiResult<Value> {
         match method {
-            "hosts.list" => ok(self.hosts_list().await),
+            "hosts.list" => ok(self.hosts_list()),
             "hosts.add" => ok(self.add_host(params(p)?).await?),
             "hosts.remove" => {
                 #[derive(Deserialize)]
@@ -595,7 +596,7 @@ impl App {
                 if id == self.host_id {
                     self.config.lock().name = name;
                     self.save_config();
-                    let info = self.local_info().await;
+                    let info = self.local_info();
                     self.emitter.emit(events::HOST_UPDATED, &info);
                     ok(info)
                 } else {
@@ -678,8 +679,7 @@ impl App {
     }
 
     /// `HostInfo` of this daemon.
-    pub async fn local_info(&self) -> HostInfo {
-        let omp_version = self.omp_version().await;
+    pub fn local_info(&self) -> HostInfo {
         HostInfo {
             id: self.host_id.clone(),
             name: self.config.lock().name.clone(),
@@ -690,25 +690,24 @@ impl App {
             version: Some(VERSION.to_owned()),
             address: None,
             error: None,
-            omp_version,
+            omp_version: self.omp_version.get().cloned().flatten(),
         }
     }
 
-    async fn hosts_list(&self) -> Vec<HostInfo> {
-        let mut hosts = vec![self.local_info().await];
+    fn hosts_list(&self) -> Vec<HostInfo> {
+        let mut hosts = vec![self.local_info()];
         hosts.extend(self.peers.read().iter().map(|p| p.info()));
         hosts
     }
 
-    /// `omp --version`, probed once.
-    pub async fn omp_version(&self) -> Option<String> {
-        self.omp_version
-            .get_or_init(|| {
-                let configured = self.config.lock().agents.omp_path.clone();
-                detect_omp_version(configured)
-            })
-            .await
-            .clone()
+    /// Ask `omp --version` once, at the start. No request waits for it: omp can take seconds on a
+    /// busy machine. Clients that were faster learn it from `host.updated`.
+    pub async fn probe_omp_version(&self) {
+        let configured = self.config.lock().agents.omp_path.clone();
+        let version = detect_omp_version(configured).await;
+        if self.omp_version.set(version).is_ok() {
+            self.emitter.emit(events::HOST_UPDATED, &self.local_info());
+        }
     }
 }
 

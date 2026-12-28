@@ -63,7 +63,7 @@
           const known = fleet.needsItems.some((i) => i.host === h.id);
           return [`${h.name} is offline, its entries ${known ? 'may be out of date' : 'are missing here'}`];
         }
-        return fleet.ready && !fleet.needsSupported(h.id) && fleet.hostLoaded(h.id) ? [`${h.name} runs an older Coocoo: only its questions and stopped agents are listed`] : [];
+        return fleet.ready && !fleet.needsSupported(h.id) && fleet.needsAsks[h.id] !== undefined ? [`${h.name} runs an older Coocoo: only its questions and stopped agents are listed`] : [];
       }),
   );
   const done = $derived(fleet.needsDone);

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use coocoo_proto::error::{ok, params};
 use coocoo_proto::util::now_ms;
-use coocoo_proto::{ApiError, ApiResult, ConnSink, HostStats, ProcStat, events};
+use coocoo_proto::{ApiError, ApiResult, ConnSink, HostStats, ProcStat, TopProgram, events};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sysinfo::{MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -145,6 +145,8 @@ fn build(sys: &System, host_id: String, roots: Vec<(String, u32)>) -> HostStats 
     }
     // Agents and browsers are children of the daemon; each tree is reported under its own key only.
     let root_pids: HashSet<Pid> = roots.iter().map(|(_, pid)| Pid::from_u32(*pid)).collect();
+    // Whose process each one is.
+    let mut owner: HashMap<Pid, String> = HashMap::new();
     let procs = roots
         .into_iter()
         .filter_map(|(key, pid)| {
@@ -157,6 +159,7 @@ fn build(sys: &System, host_id: String, roots: Vec<(String, u32)>) -> HostStats 
                 if !seen.insert(pid) || (pid != root && root_pids.contains(&pid)) {
                     continue;
                 }
+                owner.insert(pid, key.clone());
                 if let Some(p) = sys.process(pid) {
                     rss += proportional_memory(pid.as_u32()).unwrap_or_else(|| p.memory());
                     cpu += p.cpu_usage();
@@ -168,6 +171,9 @@ fn build(sys: &System, host_id: String, roots: Vec<(String, u32)>) -> HostStats 
             Some(ProcStat { key, pid, rss, cpu })
         })
         .collect();
+    let top = top_programs(sys.processes().iter().filter(|(_, p)| p.thread_kind().is_none()).map(|(pid, p)| {
+        (p.name().to_string_lossy().into_owned(), owner.get(pid).cloned(), p.cpu_usage())
+    }));
     let load = System::load_average();
     HostStats {
         host_id,
@@ -178,7 +184,29 @@ fn build(sys: &System, host_id: String, roots: Vec<(String, u32)>) -> HostStats 
         mem_total: sys.total_memory(),
         load: [load.one, load.five, load.fifteen],
         procs,
+        top,
     }
+}
+
+/// The programs that use the CPUs most, of processes as `(name, whose it is, CPU)`.
+fn top_programs(processes: impl Iterator<Item = (String, Option<String>, f32)>) -> Vec<TopProgram> {
+    const SHOWN: usize = 5;
+    /// Percent of one core; what uses less loads nothing.
+    const WORTH_NAMING: f32 = 10.0;
+    let mut programs: HashMap<(String, Option<String>), (u32, f32)> = HashMap::new();
+    for (name, key, cpu) in processes {
+        let program = programs.entry((name, key)).or_default();
+        program.0 += 1;
+        program.1 += cpu;
+    }
+    let mut top: Vec<TopProgram> = programs
+        .into_iter()
+        .filter(|(_, (_, cpu))| *cpu >= WORTH_NAMING)
+        .map(|((name, key), (count, cpu))| TopProgram { name, count, cpu, key })
+        .collect();
+    top.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    top.truncate(SHOWN);
+    top
 }
 
 /// Proportional set size in bytes (Linux): shared pages are split between the processes mapping
@@ -194,4 +222,19 @@ fn proportional_memory(pid: u32) -> Option<u64> {
 #[cfg(not(target_os = "linux"))]
 fn proportional_memory(_pid: u32) -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_are_added_up_by_name_and_owner() {
+        let p = |name: &str, key: Option<&str>, cpu: f32| (name.to_owned(), key.map(str::to_owned), cpu);
+        let quiet = (0..50).map(|_| p("idle", None, 0.1));
+        let busy = [p("ffmpeg", Some("a1"), 900.0), p("git", None, 60.0), p("ffmpeg", Some("a1"), 800.0), p("ffmpeg", None, 50.0), p("git", None, 55.0)];
+        let top = top_programs(quiet.chain(busy));
+        let seen: Vec<_> = top.iter().map(|t| (t.name.as_str(), t.key.as_deref(), t.count, t.cpu)).collect();
+        assert_eq!(seen, [("ffmpeg", Some("a1"), 2, 1700.0), ("git", None, 2, 115.0), ("ffmpeg", None, 1, 50.0)]);
+    }
 }

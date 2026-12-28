@@ -6,6 +6,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod awake;
 mod backend;
 #[cfg(unix)]
 mod login_path;
@@ -49,6 +51,9 @@ fn main() {
     unsafe {
         login_path::import();
     }
+    // Kept until the process ends.
+    let runtime = coocoo_core::runtime::builder().build().expect("starting the async runtime");
+    tauri::async_runtime::set(runtime.handle().clone());
     let app = tauri::Builder::default()
         // Must be first: a second launch hands over to the running instance and exits.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_main_window(app)))
@@ -98,6 +103,10 @@ fn init_tracing() {
 
 fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let backend = tauri::async_runtime::block_on(Backend::connect(Paths::from_env()))?;
+    #[cfg(target_os = "macos")]
+    if backend.daemon.is_some() {
+        awake::stay();
+    }
     let focused = Arc::new(AtomicBool::new(false));
      app.manage(Shell { daemon: backend.daemon.clone(), quitting: AtomicBool::new(false), focused: focused.clone() });
     let update_manager = Arc::new(update::UpdateManager::new(app.handle().clone()));

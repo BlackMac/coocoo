@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use coocoo_proto::error::{ok, params};
@@ -59,6 +59,19 @@ pub(crate) fn create(emitter: Emitter, paths: &Paths) -> Arc<Workspace> {
         ws.ensure_started();
     }
     ws
+}
+
+/// Serializes the refreshes of a project, and counts those that began.
+#[derive(Default)]
+pub(crate) struct RefreshLock {
+    running: tokio::sync::Mutex<()>,
+    begun: AtomicU64,
+}
+
+impl RefreshLock {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.running.lock().await
+    }
 }
 
 #[derive(Deserialize)]
@@ -478,26 +491,38 @@ impl Workspace {
         Ok(())
     }
 
-    fn refresh_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn refresh_lock(&self, id: &str) -> Arc<RefreshLock> {
         self.refresh_locks.lock().entry(id.to_owned()).or_default().clone()
     }
 
     /// Recompute a project's git info, icon, actions and persona, re-sync its watches and emit
-    /// when it changed.
+    /// when it changed. Those who ask while one is under way share the next one.
     pub(crate) async fn refresh(&self, id: &str, emit: Emit) -> ApiResult<Project> {
         let lock = self.refresh_lock(id);
+        let asked = lock.begun.load(Ordering::Acquire);
         let _guard = lock.lock().await;
-        let path = PathBuf::from(self.get(id)?.path);
-        let (mut info, found_icon, (actions, persona)) = tokio::join!(git::info(&path), icon::find(&path), load_config(&path));
-        if let Some(info) = &mut info {
-            self.github.decorate(info);
+        if emit == Emit::IfChanged && lock.begun.load(Ordering::Acquire) > asked {
+            // Began after this call, and is over.
+            return self.get(id);
         }
-        let targets = match &info {
-            Some(_) => match git::git_dirs(&path).await {
-                Some((git_dir, common)) => watch::targets(&git_dir, &common),
-                None => Vec::new(),
-            },
-            None => Vec::new(),
+        lock.begun.fetch_add(1, Ordering::AcqRel);
+        let path = PathBuf::from(self.get(id)?.path);
+        let (info, found_icon, (actions, persona)) = tokio::join!(Box::pin(git::info(&path)), icon::find(&path), load_config(&path));
+        let mut info = match info {
+            Ok(info) => Some(info),
+            // What was known stays, watches too.
+            Err(err) => {
+                tracing::warn!(project = id, %err, "cannot look at the repository now");
+                None
+            }
+        };
+        let targets = match &mut info {
+            Some(Some(info)) => {
+                self.github.decorate(info);
+                git::git_dirs(&path).await.map(|(git_dir, common)| watch::targets(&git_dir, &common))
+            }
+            Some(None) => Some(Vec::new()),
+            None => None,
         };
 
         let (project, changed) = {
@@ -508,12 +533,15 @@ impl Workspace {
                 .find(|p| p.id == id)
                 .ok_or_else(|| ApiError::not_found(format!("project {id}")))?;
             let config_changed = apply_config(project, actions, persona);
+            let info = info.unwrap_or_else(|| project.git.clone());
             let changed = config_changed || !same_json(&project.git, &info) || project.icon != found_icon;
             project.git = info;
             project.icon = found_icon;
             (project.clone(), changed)
         };
-        self.sync_watches(id, Kind::Git, targets);
+        if let Some(targets) = targets {
+            self.sync_watches(id, Kind::Git, targets);
+        }
         self.sync_watches(id, Kind::Config, watch::config_targets(&path));
 
         if changed || emit == Emit::Always {
@@ -698,7 +726,7 @@ impl Workspace {
         let project = self.git_project(project_id)?;
         let wanted = expand(wt_path);
         let wanted = std::fs::canonicalize(&wanted).unwrap_or(wanted);
-        let info = git::info(Path::new(&project.path)).await.ok_or_else(|| ApiError::conflict("not a git repository"))?;
+        let info = git::info(Path::new(&project.path)).await?.ok_or_else(|| ApiError::conflict("not a git repository"))?;
         let wt = info.worktrees.iter().find(|w| Path::new(&w.path) == wanted).ok_or_else(|| no_worktree(&project, &wanted))?;
         if wt.is_main {
             return Err(ApiError::invalid("the project checkout has no base to reset to"));

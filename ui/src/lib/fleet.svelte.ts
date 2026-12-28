@@ -1,7 +1,8 @@
 // Fleet store: every host, project, agent, pending request and browser profile the home daemon
 // can see, kept current from events. Entities from peers are keyed `${hostId}:${id}`.
 
-import { Client, type ConnState } from './client';
+import { Client, RpcError, type ConnState } from './client';
+import { Pulse, slowNotice } from './pulse';
 import { notify, notifyFinished, notifySilently } from './notify.svelte';
 import { QuotaNews } from './quotaNews';
 import type {
@@ -51,6 +52,10 @@ const TIMELINE_PAGE = 120;
 const TIMELINE_CACHE = 8;
 /** How long a delivered prompt may stay unconfirmed once its agent is idle again. */
 const OUTBOX_GRACE = 2000;
+/** How long the first view waits for linked hosts before it shows what there is. */
+const LINKED_MS = 1000;
+/** A host that did not answer everything is asked again after this. */
+const RELOAD_MS = 5000;
 
 export type PromptMode = 'auto' | 'steer' | 'followUp';
 
@@ -191,6 +196,18 @@ export class Fleet {
 
   hosts = $state<Record<string, HostInfo>>({});
   stats = $state<Record<string, HostStats>>({});
+  /** Hosts that are slow to answer now, and what they are busy with once they said so. */
+  slow = $state<Record<string, { stats?: HostStats }>>({});
+  #pulse = new Pulse({
+    ping: (host) => this.#ask('system.ping', undefined, host),
+    why: (host) => this.#ask('stats.get', undefined, host),
+    slow: (host, stats) => (this.slow[host] = { stats: stats ?? this.slow[host]?.stats }),
+    fine: (host) => {
+      delete this.slow[host];
+      for (const tl of this.#timelines.values()) if (tl.host === host && tl.error && !tl.loading) void tl.load();
+    },
+  });
+  #reloads = new Map<string, number>();
   projects = $state<Record<string, Project>>({});
   agents = $state<Record<string, AgentSummary>>({});
   requests = $state<Record<string, UiRequest[]>>({});
@@ -353,9 +370,23 @@ export class Fleet {
   }
 
   call<M extends Method>(method: M, params?: ParamsOf<M>, host?: string, timeout?: number): Promise<ResultOf<M>> {
+    const answer = this.#ask(method, params, host, timeout);
+    this.#pulse.watch(host || this.homeId, answer);
+    return answer;
+  }
+
+  #ask<M extends Method>(method: M, params?: ParamsOf<M>, host?: string, timeout?: number): Promise<ResultOf<M>> {
     if (!this.client) return Promise.reject(new Error('not connected'));
     return this.client.call(method, params, { host: host && host !== this.homeId ? host : undefined, timeout });
   }
+
+  /** What to say about hosts that are slow to answer; a linked one seems so too while this one is. */
+  slowNotices = $derived.by(() => {
+    const hosts = this.slow[this.homeId] ? [this.homeId] : Object.keys(this.slow).filter((h) => this.hosts[h]?.online);
+    return hosts.map((h) =>
+      slowNotice(this.hosts[h]?.name ?? 'Coocoo', this.slow[h].stats, (k) => (k === 'daemon' ? 'Coocoo' : k.startsWith('browser:') ? 'browser' : this.agents[key(h, k)] && this.nameOf(this.agents[key(h, k)]))),
+    );
+  });
 
   /** Fire-and-forget call (high-rate input forwarding); failures are ignored. */
   send<M extends Method>(method: M, params: ParamsOf<M>, host?: string): void {
@@ -967,7 +998,10 @@ export class Fleet {
       this.hosts = hosts;
       for (const id of Object.keys(this.stats)) if (!hosts[id]) delete this.stats[id];
       await this.call('system.subscribe', { scope: 'all' }).catch(() => {});
-      await Promise.all(hello.hosts.filter((h) => h.online).map((h) => this.#loadHost(h.id)));
+      // A linked host that is slow does not keep the others from the screen.
+      const linked = hello.hosts.filter((h) => h.online && h.id !== this.homeId).map((h) => this.#loadHost(h.id));
+      await this.#loadHost(this.homeId);
+      await Promise.race([Promise.all(linked), new Promise((done) => setTimeout(done, LINKED_MS))]);
       this.#pruneHosts();
       for (const tl of this.#timelines.values()) if (tl.loaded || tl.error) void tl.load();
       for (const k of Object.keys(this.details)) {
@@ -978,53 +1012,67 @@ export class Fleet {
       this.#syncStatsWatch();
     } catch (err) {
       console.error('hello failed', err);
+      // Too busy to answer; a connection that broke says hello again by itself.
+      if (this.conn === 'open') setTimeout(() => this.conn === 'open' && void this.#hello(), RELOAD_MS);
     }
   }
 
   async #loadHost(host: string) {
     if (this.models[host]) this.refreshModels(host).catch(() => {});
-    const [projects, agents, profiles, terminals, coordinators, fleetState, improver, needs] = await Promise.all([
-      this.call('projects.list', undefined, host).catch(() => null),
-      this.call('agents.list', undefined, host).catch(() => null),
-      this.call('browser.profiles', undefined, host).catch(() => null),
-      this.call('terminal.list', undefined, host).catch(() => null),
-      // Daemons before coordinators answer with an error: their projects show none.
-      this.call('coordinators.list', {}, host).catch(() => null),
-      this.call('fleet.get', undefined, host).catch(() => null),
-      this.call('improver.get', undefined, host).catch(() => null),
-      this.call('needs.list', { closedSince: dayStart(Date.now()) }, host).catch(() => null),
+    let missed = false;
+    // Each answer is shown as it comes. `null`: the host's daemon is too old to know. No answer: what
+    // is known stays, and the host is asked again.
+    const load = <M extends Method>(method: M, params: ParamsOf<M> | undefined, show: (result: ResultOf<M> | null) => unknown) =>
+      this.call(method, params, host).then(show, (err) => {
+        if (err instanceof RpcError && (err.code === 'timeout' || err.code === 'unavailable')) missed = true;
+        else return show(null);
+      });
+    await Promise.all([
+      load('projects.list', undefined, (projects) => projects && this.#replace(this.projects, host, projects, (p) => p.id)),
+      load('agents.list', undefined, (agents) => agents && this.#showAgents(host, agents)),
+      load('browser.profiles', undefined, (profiles) => profiles && this.#replace(this.profiles, host, profiles, (p) => p.id)),
+      load('terminal.list', undefined, (terminals) => terminals && this.#replace(this.terminals, host, terminals, (t) => t.id)),
+      load('coordinators.list', {}, (coordinators) => {
+        this.#coordinatorHosts[host] = !!coordinators;
+        this.#replace(this.coordinators, host, coordinators ?? [], (c) => c.projectId);
+      }),
+      load('fleet.get', undefined, (state) => {
+        if (state) this.fleets[host] = state;
+        else delete this.fleets[host];
+      }),
+      load('improver.get', undefined, (state) => {
+        if (state) this.improvers[host] = state;
+        else delete this.improvers[host];
+      }),
+      load('needs.list', { closedSince: dayStart(Date.now()) }, (needs) => {
+        if (needs) this.needsLater[host] = needs.later;
+        else delete this.needsLater[host];
+        this.needsAsks[host] = !!needs?.asks;
+        this.#replace(this.needs, host, needs?.needs ?? [], (n) => n.id);
+      }),
     ]);
     this.call('feed.list', { limit: 1 }, host)
       .then((f) => (this.feedNew[host] = f.unseen))
       .catch(() => delete this.feedNew[host]);
-    if (needs) this.needsLater[host] = needs.later;
-    else delete this.needsLater[host];
-    this.needsAsks[host] = !!needs?.asks;
-    this.#replace(this.needs, host, needs?.needs ?? [], (n) => n.id);
-    this.#loaded[host] = !!agents;
-    if (fleetState) this.fleets[host] = fleetState;
-    else delete this.fleets[host];
-    if (improver) this.improvers[host] = improver;
-    else delete this.improvers[host];
-    this.#coordinatorHosts[host] = !!coordinators;
-    this.#replace(this.coordinators, host, coordinators ?? [], (c) => c.projectId);
-    if (projects) this.#replace(this.projects, host, projects, (p) => p.id);
-    if (agents) {
-      this.#replace(this.agents, host, agents, (a) => a.id);
-      for (const k of Object.keys(this.requests)) if (k.startsWith(`${host}:`) && !this.agents[k]) delete this.requests[k];
-      const waiting = agents.filter((a) => a.pendingRequests > 0);
-      await Promise.all(waiting.map((a) => this.loadDetail(host, a.id)));
-      for (const a of agents) if (a.pendingRequests === 0) delete this.requests[key(host, a.id)];
-      // Confirmations may have been missed while disconnected.
-      for (const k of Object.keys(this.outbox)) if (k.startsWith(`${host}:`)) this.#sweepSoon(k);
-      // So may pictures and subagents of the lists the side panel shows.
-      this.#reloadLists(host);
-    }
-    if (profiles) this.#replace(this.profiles, host, profiles, (p) => p.id);
-    if (terminals) this.#replace(this.terminals, host, terminals, (t) => t.id);
     this.call('stats.get', undefined, host)
       .then((s) => (this.stats[host] = s))
       .catch(() => {});
+    clearTimeout(this.#reloads.get(host));
+    this.#reloads.delete(host);
+    if (missed) this.#reloads.set(host, setTimeout(() => this.conn === 'open' && this.hosts[host]?.online && void this.#loadHost(host), RELOAD_MS));
+  }
+
+  async #showAgents(host: string, agents: AgentSummary[]) {
+    this.#replace(this.agents, host, agents, (a) => a.id);
+    this.#loaded[host] = true;
+    for (const k of Object.keys(this.requests)) if (k.startsWith(`${host}:`) && !this.agents[k]) delete this.requests[k];
+    const waiting = agents.filter((a) => a.pendingRequests > 0);
+    await Promise.all(waiting.map((a) => this.loadDetail(host, a.id)));
+    for (const a of agents) if (a.pendingRequests === 0) delete this.requests[key(host, a.id)];
+    // Confirmations may have been missed while disconnected.
+    for (const k of Object.keys(this.outbox)) if (k.startsWith(`${host}:`)) this.#sweepSoon(k);
+    // So may pictures and subagents of the lists the side panel shows.
+    this.#reloadLists(host);
   }
 
   #replace<T>(store: Record<string, T>, host: string, list: T[], id: (v: T) => string) {

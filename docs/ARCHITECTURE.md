@@ -115,6 +115,22 @@ driven by the official Rust client (vendored in `crates/omp-rpc`):
   inside the unit, so stopping the unit still stops everything. `git`, `gh` and board commands
   stay with the daemon. Without delegation (no systemd, macOS, the desktop app) all processes
   share the daemon's cgroup as before.
+- **Overloaded machine:** agents may load every CPU many times over; the daemon needs little time,
+  but at once. It is raised, agents are not lowered: a lower priority is inherited by everything an
+  agent starts, services too, and cannot be taken back without rights.
+  - macOS: the daemon's threads run at quality of service "user initiated" (`coocoo_core::runtime`),
+    which child processes do not inherit. The desktop app opts out of App Nap while it holds the
+    daemon (`src-tauri/src/awake.rs`): with its window hidden, macOS gave the whole process the
+    lowest priority, and beside busy agents every wake-up of a thread then took over a second.
+  - Linux with a delegated cgroup: the daemon's leaf has ten times the CPU weight of a workload's,
+    and the workloads share evenly among each other.
+  - git: what Coocoo looks up by itself (`git::read`) runs with a few processes at a time and at a
+    lower priority; refreshes of a project asked for meanwhile become one; how a branch stands to its
+    base is asked once per pair of commits. Processes are started on threads that may block, never on
+    those that answer requests.
+  - The UI shows each host's answers as they come and keeps asking a host that gave none. When a
+    request takes long it asks for a sign of life (`system.ping`); if that is late too, a bar names
+    the host, its load and the busiest programs.
 
 ## Resource discipline
 

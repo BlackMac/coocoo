@@ -20,7 +20,10 @@ use crate::network::ConnAddr;
 /// Outbound queue per connection (responses, bus events, screencast frames).
 const QUEUE: usize = 512;
 /// Concurrent in-flight requests per connection; further requests wait (backpressure).
-const MAX_IN_FLIGHT: usize = 64;
+const MAX_IN_FLIGHT: usize = 256;
+/// Of these, how many may wait for git at the same time. The rest of them waits in line, but not the
+/// requests that came after them: opening a chat never waits for git.
+const MAX_GIT: usize = 16;
 /// Frames written per flush when the queue has a backlog.
 const WRITE_BATCH: usize = 64;
 const PING_EVERY: Duration = Duration::from_secs(30);
@@ -120,6 +123,7 @@ async fn read_loop(
     last_seen: &AtomicI64,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let git = Arc::new(Semaphore::new(MAX_GIT));
     // The last `agents.prompt` per agent; it is over when its sender is dropped.
     let mut prompts: HashMap<(Option<String>, String), oneshot::Receiver<()>> = HashMap::new();
     while let Some(Ok(msg)) = ws.next().await {
@@ -151,7 +155,12 @@ async fn read_loop(
                     let agent = req.params["id"].as_str().unwrap_or_default().to_owned();
                     (prompts.insert((req.host.clone(), agent), over), done)
                 });
+                let git = asks_git(&req.method).then(|| git.clone());
                 tokio::spawn(async move {
+                    let _turn = match git {
+                        Some(git) => git.acquire_owned().await.ok(),
+                        None => None,
+                    };
                     let _done = match turn {
                         Some((before, done)) => {
                             if let Some(before) = before {
@@ -170,6 +179,11 @@ async fn read_loop(
             Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
         }
     }
+}
+
+/// Whether the answer to `method` has to wait for git.
+fn asks_git(method: &str) -> bool {
+    method.starts_with("git.") || method == "projects.refresh"
 }
 
 async fn forward_bus(mut bus: broadcast::Receiver<Arc<BusEvent>>, sink: &ConnSink, state: &ConnState, resync: &Arc<str>) {

@@ -40,6 +40,10 @@ tauri-plugin-updater = "2.14.0"
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Same version tauri links.
+objc2-foundation = { version = "0.3", features = ["NSProcessInfo", "NSString"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same version wry links; used only to set the WebKit cache model.
 webkit2gtk = "2.0"

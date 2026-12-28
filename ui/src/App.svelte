@@ -80,6 +80,17 @@
     } else ui.dialog = { kind: 'newAgent', hostId: fleet.hostFilter ?? undefined };
   }
 
+  // An overloaded machine accepts the connection and then says nothing for long.
+  let waiting = $state(false);
+  $effect(() => {
+    if (fleet.ready || !token) return;
+    const timer = setTimeout(() => (waiting = true), 3000);
+    return () => {
+      clearTimeout(timer);
+      waiting = false;
+    };
+  });
+
   let pendingG = 0;
 
   function onkeydown(e: KeyboardEvent) {
@@ -156,9 +167,15 @@
       {#if fleet.conn === 'reconnecting'}
         <div class="banner"><span class="spinner"></span> Connection lost — reconnecting…</div>
       {/if}
+      {#each fleet.conn === 'open' ? fleet.slowNotices : [] as notice (notice)}
+        <div class="banner" role="status">{notice}</div>
+      {/each}
       <div class="view">
         {#if !fleet.ready}
-          <div class="loading"><span class="spinner"></span></div>
+          <div class="loading">
+            <span class="spinner"></span>
+            {#if waiting}<span class="faint" role="status">Coocoo has not answered yet. The computer it runs on may be overloaded; this page goes on trying.</span>{/if}
+          </div>
         {:else if route.name === 'overview'}
           <Overview />
         {:else if route.name === 'stats'}
@@ -234,7 +251,11 @@
   .loading {
     flex: 1;
     display: grid;
-    place-items: center;
+    place-content: center;
+    justify-items: center;
+    gap: 12px;
+    padding: 0 24px;
+    text-align: center;
   }
   .loading.full {
     height: 100%;
@@ -244,7 +265,8 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    height: 28px;
+    min-height: 28px;
+    padding: 4px 12px;
     border-bottom: 1px solid var(--border);
     background: var(--amber-soft);
     color: var(--amber);

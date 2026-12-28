@@ -330,7 +330,7 @@
         </div>
       {/if}
       {#if !g.projects.length && !g.loose.length}
-        <div class="none">{g.online ? 'No projects yet' : 'Offline'}</div>
+        <div class="none">{!g.online ? 'Offline' : fleet.hostLoaded(g.hostId) ? 'No projects yet' : 'Loading…'}</div>
       {/if}
     {/each}
   </div>
