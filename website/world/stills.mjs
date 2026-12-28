@@ -20,12 +20,13 @@ for (const [name, width, height, scale] of [['wide', 1600, 1000, 1], ['tall', 42
   for (const [n, at] of AT.entries()) {
     await page.evaluate((p) => {
       const s = document.querySelectorAll('[data-scene]')[Math.floor(p)], r = s.getBoundingClientRect();
-      scrollTo({ top: r.top + scrollY + (p % 1) * r.height - innerHeight / 2, behavior: 'instant' });
+      scrollTo({ top: p < 1 ? 0 : r.top + scrollY + (r.height - innerHeight) / 2, behavior: 'instant' }); // held, half way
     }, at);
     await page.waitForTimeout(200);
     await page.evaluate((p) => {
       for (const e of document.querySelectorAll('nav, main, .labels, .pause')) e.style.visibility = 'hidden';
       for (const e of document.querySelectorAll('.away, .sheet, .scene')) e.style.visibility = 'hidden';
+      window.coocooWorld.still(true);
       window.coocooWorld.draw(p, 7);
     }, at);
     const png = join(tmp, `${name}-${n}.png`);

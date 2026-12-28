@@ -1,7 +1,7 @@
 // Where the camera stands and what light falls on the world at every point of the story.
 //
-// `p` is the position in the story: scene n is at rest from n.25 to n.75, and on its way to the next one
-// around n+1. Scenes: 0 sentence, 1 line, 2 release, 3 team, 4 forum, 5 fleet, 6 night, 7 decision,
+// `p` is the position in the story: scene n is held from n.25 to n.75, and on its way to the next one
+// around n+1. Also while it is held, scrolling turns the picture and moves it up with the words. Scenes: 0 sentence, 1 line, 2 release, 3 team, 4 forum, 5 fleet, 6 night, 7 decision,
 // 8 improver, 9 start.
 
 import { clamp, lerp, lookAt, mix3, mul, perspective, rgb, smooth } from './math.js';
@@ -11,7 +11,7 @@ const DEG = Math.PI / 180;
 // at, target, yaw, pitch, size of what must be in the picture; `tall`: the same for upright screens.
 const CAMERA = [
   { at: 0, t: [0.4, 3.4, 0], yaw: -22, pitch: 4, fit: [12.4, 9], tall: { fit: [9.6, 9.6] } },
-  { at: 0.7, t: [0.4, 3.6, 0], yaw: -9, pitch: 7, fit: [12.4, 9], tall: { fit: [9.6, 9.6] } },
+  { at: 0.66, t: [0.4, 3.6, 0], yaw: -9, pitch: 7, fit: [12.4, 9], tall: { fit: [9.6, 9.6] } },
   { at: 1.25, t: [0, 2.9, 15], yaw: 40, pitch: 13, fit: [25, 11], tall: { yaw: 57, pitch: 20, fit: [18, 15], t: [0, 2.4, 15] } },
   { at: 1.75, t: [2, 3.2, 15], yaw: 30, pitch: 10, fit: [25, 11], tall: { yaw: 48, pitch: 16, fit: [18, 15], t: [1, 2.6, 15] } },
   { at: 2.3, t: [0, 8.6, 13], yaw: 12, pitch: -7, fit: [18, 13], tall: { fit: [14, 15] } },
@@ -28,7 +28,7 @@ const CAMERA = [
   { at: 7.75, t: [4.6, 3.6, 0], yaw: 4, pitch: 15, fit: [29, 14], tall: { t: [0.4, 3, 0], fit: [22, 12.5], pitch: 21 } },
   { at: 8.25, t: [-1, 3.8, 15], yaw: -36, pitch: 12, fit: [31, 12], tall: { fit: [21, 17], yaw: -52, pitch: 15, t: [-1, 3.4, 15] } },
   { at: 8.75, t: [1.6, 3.6, 15], yaw: -28, pitch: 10, fit: [31, 12], tall: { fit: [21, 17], yaw: -42, pitch: 13, t: [2, 3.2, 15] } },
-  { at: 9.2, t: [0.2, 3.5, 0], yaw: -10, pitch: 4, fit: [13, 9], tall: { fit: [9.8, 9.8] } },
+  { at: 9.25, t: [0.2, 3.5, 0], yaw: -10, pitch: 4, fit: [13, 9], tall: { fit: [9.8, 9.8] } },
   { at: 10, t: [0.2, 3.5, 0], yaw: -3, pitch: 2, fit: [12, 8.6], tall: { fit: [9.4, 9.4] } },
 ];
 
@@ -71,7 +71,8 @@ const LIGHT = [
 const at = (list, p, pos) => {
   let i = 0;
   while (i < list.length - 2 && pos(list[i + 1]) <= p) i++;
-  return [list[i], list[i + 1], smooth(pos(list[i]), pos(list[i + 1]), p)];
+  const a = pos(list[i]), b = pos(list[i + 1]);
+  return [list[i], list[i + 1], smooth(a, b, p), clamp((p - a) / (b - a))];
 };
 
 export class View {
@@ -86,6 +87,7 @@ export class View {
     this.back = rgb('#fbfbfe');
     this.w = this.h = 1;
     this.sway = [0, 0];
+    this.shift = []; // per scene how far it is off its place on the screen, in CSS pixels
     this.nudge = 0; // light that comes back after the visitor's answer
   }
 
@@ -99,10 +101,15 @@ export class View {
 
   frame(p, time) {
     const { w, h, tall, boxes } = this;
-    let [a, b, k] = at(CAMERA, p, (c) => c.at);
+    let [a, b, soft, even] = at(CAMERA, p, (c) => c.at);
+    // Never quite at rest between two places: scrolling always turns the picture.
+    const k = lerp(even, soft, 0.4);
     if (tall) { a = { ...a, ...a.tall }; b = { ...b, ...b.tall }; }
     const fov = 28 * DEG, ty = Math.tan(fov / 2), aspect = w / h, tx = ty * aspect;
-    const boxOf = (c) => boxes[Math.min(boxes.length - 1, Math.floor(c.at))];
+    const boxOf = (c) => {
+      const i = Math.min(boxes.length - 1, Math.floor(c.at)), [l, t, r, u] = boxes[i], y = this.shift[i] || 0;
+      return [l, t + y, r, u + y];
+    };
     const boxA = boxOf(a), boxB = boxOf(b), box = (this.box = boxA.map((v, i) => lerp(v, boxB[i], k)));
     const far = (c, r) => Math.max(c.fit[0] / 2 / (tx * (r[2] - r[0]) / w), c.fit[1] / 2 / (ty * (r[3] - r[1]) / h));
     const dist = Math.exp(lerp(Math.log(far(a, boxA)), Math.log(far(b, boxB)), k));

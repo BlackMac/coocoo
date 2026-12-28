@@ -21,6 +21,16 @@
     bar();
   }
 
+  /* The way on: with the world, not past it. */
+  $('[data-cue]')?.addEventListener('click', (e) => {
+    if (!root.classList.contains('ready')) return;
+    e.preventDefault();
+    const to = $(e.currentTarget.getAttribute('href'));
+    to.scrollIntoView({ behavior: 'smooth' });
+    to.tabIndex = -1;
+    to.focus({ preventScroll: true });
+  });
+
   /* The question: one tap, like in the app. */
   const need = $('[data-need]');
   if (need) {

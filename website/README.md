@@ -24,6 +24,12 @@ picture follows what Coocoo does: the ring of the logo is a coordinator, a bird 
 table is its own branch, the board is the Forum, a big device is a host, amber is the visitor's word or
 a question for the visitor. The page is one day: dawn, grey factory, noon, dusk, night, morning.
 
+- **Scrolling always shows.** Every step of 100 px (a small swipe, one notch of a wheel) must visibly move
+  something in its direction, at every place of the page. The first screen scrolls like any page. The others are held
+  for 60svh, and meanwhile `main.js` moves the words and the picture up (`DRIFT`), the camera turns, and belt and
+  birds are driven on. Without 3D the page scrolls as usual. After changes to heights, camera or timing run
+  `node world/scroll-check.mjs http://127.0.0.1:8080/ <Chromium binary>`, once more with `1440 900`: it lists the
+  steps that change next to nothing, and should find none.
 - **Three files.** `boot.js` runs before the first paint and sets `html.live` when WebGL2 is there and
   neither reduced motion nor data saver is on. `world.js` draws. `site.js` is everything else (the question to
   answer, tabs, copy buttons), also without 3D.
@@ -36,7 +42,8 @@ a question for the visitor. The page is one day: dawn, grey factory, noon, dusk,
   `node world/stills.mjs http://127.0.0.1:8080/ <Chromium binary>` (needs `playwright-core` where Node
   finds it, and ImageMagick).
 - **For tests:** `?3d` uses 3D also with a software renderer and never gives up; `?3d&capture` draws only on
-  request, `coocooWorld.draw(5.5, 4)` shows scene 5 at half its way after 4 seconds of flight.
+  request, `coocooWorld.draw(5.5, 4)` shows scene 5 at half its way after 4 seconds of flight,
+  `coocooWorld.frame()` the current scroll position, always at the same moment.
   `coocooStats()` returns draw calls, triangles and the time spent in JavaScript.
 
 ## Run locally

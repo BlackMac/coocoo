@@ -95,6 +95,8 @@ export class World {
   update(p, time, dt, view) {
     this.p = p;
     this.time = time;
+    // Scrolling drives the belt and the birds on (and back), on top of the time.
+    const flow = time + p * 8;
     this.view = view;
     this.lamp = 1 - view.day;
     this.nLights = 0;
@@ -106,11 +108,11 @@ export class World {
     this.wake = this.answer ? time - this.answer.time : -1;
 
     this.stepSpark(p, time, dt, view);
-    if (p > 0.7 && p < 2.6) this.line(p, time);
+    if (p > 0.7 && p < 2.6) this.line(p, flow);
     this.project(p, time);
-    if (open > 0.001 || p > 4.6 && p < 7.4) this.fleet(p, time, open);
+    if (open > 0.001 || p > 4.6 && p < 7.4) this.fleet(p, flow, open);
     if (p > 7.8 && p < 9.1) this.route(p, time, dt);
-    this.fly(p, time, dt);
+    this.fly(p, flow, dt);
 
     for (let i = 0; i < LIGHTS; i++) {
       const l = this.lights[i], on = i < this.nLights;
@@ -207,12 +209,12 @@ export class World {
 
   /** The first project: its coordinator, tables, board and what is being made. */
   project(p, time) {
-    const rise = smooth(2.8, 3.15, p) * (1 - smooth(7.88, 8.1, p)), y = rise * 0.5, lamp = this.lamp;
+    const wide = smooth(2.78, 3.18, p) * (1 - smooth(7.88, 8.1, p)), rise = smooth(2.72, 3.12, p) * (1 - smooth(7.88, 8.1, p)), y = rise * 0.5, lamp = this.lamp;
     // While the line stands there is no coordinator, and the Improver's path has the stage for itself.
     const ring = 1 - smooth(0.72, 0.95, p) * (1 - smooth(2.6, 2.95, p)) - smooth(7.88, 8.1, p) * (1 - smooth(8.92, 9.12, p));
     if (ring > 0.01) this.ring(0, RING.r * ring + y, 0, euler((1 - ring) * 2.4), ring, { glow: lamp * 0.35 });
     if (rise <= 0) return;
-    this.discs.add(0, -0.4 + rise * 0.4, 0, ID, PROJECT.r * lerp(0.4, 1, rise), 0.5, PROJECT.r * lerp(0.4, 1, rise), 0, C.white);
+    this.discs.add(0, -0.4 + rise * 0.4, 0, ID, PROJECT.r * lerp(0.1, 1, wide), 0.5, PROJECT.r * lerp(0.1, 1, wide), 0, C.white);
 
     const out = (i) => smooth(2.95 + i * 0.03, 3.2 + i * 0.03, p) * (rise < 1 && p > 4 ? rise : 1);
     TABLES.forEach(([x, z], i) => {
@@ -605,7 +607,7 @@ export class World {
   }
 
   fly(p, time, dt) {
-    const steps = [[0.8, 1.12, 'hero', 'line'], [1.76, 2.1, 'line', 'burst'], [2.74, 3.1, 'burst', 'team'], [4.76, 5.1, 'team', 'fleet'], [6.8, 7.06, 'fleet', 'sleep'], [7.84, 8.2, 'sleep', 'route'], [8.9, 9.12, 'route', 'final']];
+    const steps = [[0.8, 1.12, 'hero', 'line'], [1.76, 2.1, 'line', 'burst'], [2.76, 3.24, 'burst', 'team'], [4.76, 5.1, 'team', 'fleet'], [6.8, 7.06, 'fleet', 'sleep'], [7.84, 8.2, 'sleep', 'route'], [8.9, 9.12, 'route', 'final']];
     let from = 'final', to = 'final', k = 0;
     for (const [a, b, f, t] of steps) {
       if (p < b) { from = f; to = p > a ? t : f; k = clamp((p - a) / (b - a)); break; }

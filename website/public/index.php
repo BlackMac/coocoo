@@ -75,12 +75,12 @@ function still(int $n, string $alt): void
       <h1>Say what you want done. Then get on with your&nbsp;day.</h1>
       <p class="strip" data-strip><span class="typed">My photo app needs a paid plan.</span><i data-spark aria-hidden="true"></i></p>
       <p class="say">A team of AI agents takes on your software projects, on your own computers. They share out the work, keep at it overnight, and come to you for the decisions.</p>
-      <div class="cta" data-low>
+      <div class="cta">
         <?php download_button($download, $release) ?>
-        <a class="btn" href="#line">See what happens</a>
       </div>
       <p class="meta">Free and open source. You bring your own AI subscription.</p>
     </div>
+    <a class="cue" href="#line" data-cue><span>See what happens</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </div>
 </header>
 

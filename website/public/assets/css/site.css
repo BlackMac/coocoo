@@ -70,15 +70,20 @@ nav.top .links a:hover{text-decoration:underline;text-underline-offset:4px;text-
 .pin{position:relative;display:flex;align-items:center;overflow:hidden;aspect-ratio:16/10;min-height:640px;width:100%;padding:var(--bar) var(--side) 24px}
 .still{position:absolute;inset:0;z-index:-1}
 .still img{width:100%;height:100%;object-fit:cover}
-.live .scene{height:220vh;height:220svh}
-.live .hero{height:170vh;height:170svh}
+/* Held for 60svh, then 70svh of way to the next scene, which starts while this one still leaves. world/main.js
+   moves the held scene on with the scrolling. A jump lands where the words are in full view. */
+.live .scene{height:160vh;height:160svh;scroll-margin-top:calc(-20vh - var(--bar));scroll-margin-top:calc(-20svh - var(--bar))}
+.live .scene+.scene{margin-top:-30vh;margin-top:-30svh}
+.live .hero{height:130vh;height:130svh}
 .live .last{height:140vh;height:140svh}
 .live .pin{position:sticky;top:0;aspect-ratio:auto;min-height:0;height:100vh;height:100svh;overflow:visible}
+.live .hero .pin{position:relative}
 .ready .still{display:none}
 .away{visibility:hidden}
 .copy{width:min(39%,740px)}
 h1{font-size:clamp(46px,5.6vw,104px);line-height:.96;letter-spacing:-.045em;font-weight:660}
 h2{font-size:clamp(38px,4.3vw,78px);line-height:1;letter-spacing:-.04em}
+.copy :is(h1,h2){padding-bottom:.2em;margin-bottom:-.2em} /* so that a mask leaves the tails of the letters */
 .say{margin-top:24px;font-size:clamp(19px,1.5vw,25px);line-height:1.4;font-weight:480;max-width:27em}
 .tech{margin-top:26px;padding-top:16px;border-top:2px solid currentColor;font-size:16px;line-height:1.5;color:var(--text-2);max-width:36em}
 .dark .copy{color:#fff;--text-2:#c3cbee}
@@ -86,6 +91,13 @@ h2{font-size:clamp(38px,4.3vw,78px);line-height:1;letter-spacing:-.04em}
 .scene:not(.dark) .tech{border-color:rgba(18,26,58,.28)}
 .cta{display:flex;flex-wrap:wrap;gap:12px;margin-top:30px}
 .meta{margin-top:16px;font-size:16px;color:var(--text-2)}
+
+/* the way on */
+.cue{position:absolute;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;align-items:center;gap:8px;min-height:44px;padding:0 14px 0 18px;border-radius:99px;background:rgba(255,255,255,.82);font-size:16px;font-weight:600;white-space:nowrap;text-decoration:none}
+.cue:hover{background:#fff}
+.cue svg{width:20px;height:20px;fill:none;stroke:var(--blue);stroke-width:3;stroke-linecap:round;stroke-linejoin:round;animation:cue 1.8s ease-in-out infinite}
+.paused .cue svg{animation:none}
+@keyframes cue{0%,100%{transform:translateY(-2px)}50%{transform:translateY(4px)}}
 
 /* the sentence */
 .strip{white-space:nowrap;display:flex;align-items:center;width:fit-content;max-width:100%;margin-top:30px;padding:13px 18px 14px;border-radius:6px;background:#fff;font-size:clamp(19px,1.6vw,26px);font-weight:560;letter-spacing:-.01em;line-height:1.25;box-shadow:0 1px 0 #dfe4f5,0 14px 30px -14px rgba(36,52,130,.45);transform:rotate(-1deg)}
@@ -201,7 +213,7 @@ html:not(.js) .panel::before{content:attr(data-title);display:block;margin-botto
 .foot .r a{padding:8px 0;text-decoration:none}
 .foot .r a:hover{text-decoration:underline}
 
-.pause{display:none;position:fixed;right:max(14px,env(safe-area-inset-right));bottom:max(14px,env(safe-area-inset-bottom));z-index:4;align-items:center;gap:8px;min-height:44px;min-width:44px;padding:0 14px 0 12px;border-radius:8px;font-size:14px;font-weight:600;color:var(--ink);background:rgba(255,255,255,.78)}
+.pause{display:none;position:fixed;right:max(14px,env(safe-area-inset-right));bottom:max(14px,env(safe-area-inset-bottom));z-index:51;align-items:center;gap:8px;min-height:44px;min-width:44px;padding:0 14px 0 12px;border-radius:8px;font-size:14px;font-weight:600;color:var(--ink);background:rgba(255,255,255,.78)}
 .ready .pause{display:inline-flex}
 .ready[data-sheet] .pause{visibility:hidden}
 .pause svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
@@ -265,7 +277,8 @@ html:not(.js) .panel::before{content:attr(data-title);display:block;margin-botto
   h1{font-size:33px}h2{font-size:29px}
   .say{font-size:15.5px;margin-top:10px}.tech{font-size:13.5px;line-height:1.4;margin-top:12px;padding-top:10px}
   .strip{margin-top:12px;font-size:15px;padding:7px 11px}.cta{margin-top:12px}.btn{min-height:44px;font-size:16px;padding:0 18px}
-  .hero .cta .btn:not(.primary),.meta,.os,.post,#night .tech{display:none}
+  .meta,.os,.post,#night .tech{display:none}
+  .cue{min-height:36px;font-size:14px;bottom:8px}
   .hours{font-size:16px;margin-top:12px}.hours li{padding:7px 0}
   .phone{scale:.55;transform-origin:100% 0;right:var(--side)}
   .pause span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
@@ -281,11 +294,10 @@ html:not(.js) .panel::before{content:attr(data-title);display:block;margin-botto
   .strip{margin-top:18px;padding:10px 14px 11px;font-size:clamp(14px,4.7vw,28px)}
   .cta{margin-top:18px}
   .hero .say{font-size:clamp(16.5px,4.4vw,25px)}
-  .hero .cta,.hero .meta{position:absolute;left:var(--side);right:var(--side)}
-  .hero .meta{bottom:max(14px,env(safe-area-inset-bottom));margin:0;font-size:clamp(12.5px,3.45vw,17px);line-height:1.35;text-align:center;text-wrap:balance}
-  .hero .cta{bottom:calc(max(14px,env(safe-area-inset-bottom)) + 48px);display:grid}
-  .hero .cta .btn:not(.primary){display:none}
-  .hero .btn.primary{min-height:56px}
+  .hero .meta{margin-top:10px;font-size:clamp(12.5px,3.45vw,17px);line-height:1.35;text-align:center;text-wrap:balance}
+  .hero .cta{display:grid;margin-top:16px}
+  .hero .btn.primary{min-height:52px}
+  .cue{bottom:max(14px,env(safe-area-inset-bottom))}
   .hours{margin-top:14px;font-size:clamp(17px,4.6vw,25px)}
   .hours li{padding:8px 0}
   /* The small print of a scene follows below the picture. */
@@ -308,6 +320,13 @@ html:not(.js) .panel::before{content:attr(data-title);display:block;margin-botto
 @media (max-aspect-ratio:1/1) and (max-height:760px){
   h1{font-size:min(11.2vw,44px)}
   .strip{margin-top:12px}.say{margin-top:11px}
+  /* No room for its words: only the arrow, below the picture's opening. */
+  .cue{padding:0 12px;bottom:max(10px,env(safe-area-inset-bottom))}
+  .cue span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+}
+@media (max-aspect-ratio:1/1) and (max-height:600px){
+  .hero .meta{text-align:left;padding-right:60px}
+  .cue{left:auto;right:var(--side);transform:none}
 }
 @media (max-width:640px){
   .facts{grid-template-columns:1fr;gap:32px}
