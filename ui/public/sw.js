@@ -42,7 +42,7 @@ self.addEventListener('notificationclick', (event) => {
       const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
       const open = windows.find((w) => w.frameType !== 'nested');
       if (open) {
-        // The page applies the hash itself (notify.ts), without loading again.
+        // The page applies the hash itself (notify.svelte.ts), without loading again.
         const focused = await open.focus().then(() => true, () => false);
         if (focused) return open.postMessage({ coocoo: 'navigate', hash });
       }
@@ -91,7 +91,7 @@ navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && e.dat
 self.addEventListener('pushsubscriptionchange', (event) => {
   event.waitUntil(
     (async () => {
-      // The page re-subscribes on load (notify.ts); here we only make sure the old one is
+      // The page re-subscribes on load (notify.svelte.ts); here we only make sure the old one is
       // dropped. Without a live page there is no token to register the new one, so this is
       // best effort: the next app start heals it.
     })(),

@@ -2,7 +2,7 @@
   import { fleet } from '../lib/fleet.svelte';
   import { copyText } from '../lib/clipboard';
   import { bytes } from '../lib/format';
-  import { notificationsEnabled, notificationsSupported, pushAvailable, pushPrefs, pushRequiresInstall, sendTestPush, setNotifications, setPushPrefs } from '../lib/notify';
+  import { notificationsEnabled, notificationsSupported, push, pushAvailable, pushPrefs, pushRequiresInstall, registerPush, sendTestPush, setNotifications, setPushPrefs } from '../lib/notify.svelte';
   import { clientId } from '../lib/track';
   import type { HostInfo, InsightsSettings, NetworkInfo, PushDeviceInfo, PushPrefs } from '../lib/protocol';
   import { ui, type ThemePref } from '../lib/ui.svelte';
@@ -30,7 +30,7 @@
   let shellPrefs = $state<PushPrefs>();
 
   $effect(() => {
-    if (fleet.native || (notify && pushAvailable() && !pushRequiresInstall())) {
+    if (fleet.native || (notify && push.state !== 'registering' && pushAvailable() && !pushRequiresInstall())) {
       fleet
         .call('push.devices', undefined)
         .then((d) => {
@@ -90,8 +90,14 @@
     copyText(t).then(() => ui.toast('success', `${what} copied`), (err) => ui.error('Copy failed', err));
   }
 
+  let switching = $state(false);
   async function toggleNotify(on: boolean) {
-    notify = await setNotifications(on);
+    switching = true;
+    try {
+      notify = await setNotifications(on);
+    } finally {
+      switching = false;
+    }
     if (on && !notify) ui.toast('error', 'Notifications are blocked', 'Allow them for this site in the browser settings.');
   }
 
@@ -481,7 +487,7 @@
         <div class="card pad" style="display:flex;flex-direction:column;gap:12px">
           <div class="row">
             <span class="lbl"><Bell size={14} /> Notify when an agent needs input or finishes</span>
-            <label class="switch"><input type="checkbox" checked={notify} onchange={(e) => toggleNotify(e.currentTarget.checked)} /></label>
+            <label class="switch"><input type="checkbox" checked={notify} disabled={switching || push.state === 'registering'} onchange={(e) => toggleNotify(e.currentTarget.checked)} /></label>
           </div>
           {#if notify}
             {#if pushRequiresInstall()}
@@ -494,9 +500,14 @@
                 </ol>
               </div>
             {:else if pushAvailable()}
-              <div class="ok-line"><span class="ok-dot"></span>This device receives push notifications — also while Coocoo is closed.</div>
-              {#if pushed.some((d) => d.clientId === myClientId)}
+              {#if push.state === 'registered'}
+                <div class="ok-line"><span class="ok-dot"></span>This device receives push notifications — also while Coocoo is closed.</div>
                 <div><button class="btn sm" disabled={testing} onclick={testPush}>{testing ? 'Sending…' : 'Send test message'}</button></div>
+              {:else if push.state === 'failed'}
+                <div class="hint-card" role="alert"><b>This device could not be registered for push notifications.</b> {push.error}</div>
+                <div><button class="btn sm" onclick={registerPush}>Try again</button></div>
+              {:else}
+                <div class="faint" role="status">Registering this device…</div>
               {/if}
               <div class="row">
                 <span class="lbl">Agent names in the notification</span>
@@ -514,7 +525,8 @@
               {#if pushed.length > 0}
                 <div class="devices">
                   <div class="sub-title">Registered devices</div>
-                  {#each pushed as d (d.clientId)}
+                  <!-- No key: a device whose subscription was renewed is there twice until the old one is dropped. -->
+                  {#each pushed as d}
                     <div class="row">
                       <span class="lbl">{deviceLabel(d)}{d.clientId === myClientId ? ' (this device)' : ''}</span>
                       <span class="faint">{new Date(d.lastSeen).toLocaleDateString()}</span>

@@ -27,7 +27,7 @@
   import SettingsView from './views/SettingsView.svelte';
    import { track } from './lib/track';
   import { introduce } from './lib/intro.svelte';
-  import { resumeNotifications } from './lib/notify';
+  import { resumeNotifications } from './lib/notify.svelte';
   import { ownExample } from './improver/own-example.svelte';
   import { desktopUpdate } from './lib/desktop-update.svelte';
   // Heavy and rarely opened: loaded on first visit.

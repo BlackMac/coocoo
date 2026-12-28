@@ -2,7 +2,7 @@
 // can see, kept current from events. Entities from peers are keyed `${hostId}:${id}`.
 
 import { Client, type ConnState } from './client';
-import { notify, notifyFinished, notifySilently } from './notify';
+import { notify, notifyFinished, notifySilently } from './notify.svelte';
 import { QuotaNews } from './quotaNews';
 import type {
   AgentDetail,

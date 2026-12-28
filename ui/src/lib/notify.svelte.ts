@@ -73,6 +73,9 @@ export async function setPushPrefs(prefs: Partial<PushPrefs>): Promise<void> {
   if (notificationsEnabled()) await poll();
 }
 
+/** This device's way to Web Push; no `state` while notifications are off or push is not available. */
+export const push = $state<{ state?: 'registering' | 'registered' | 'failed'; error?: string }>({});
+
 let swRegistration: ServiceWorkerRegistration | null = null;
 let pushSubscription: PushSubscription | null = null;
 let presenceTimer: number | undefined;
@@ -82,6 +85,7 @@ let hold = false;
 /** Hosts something was held back of that the daemon has not heard of yet. */
 const held = new Set<string>();
 
+/** Whether they are on now. The registration goes on in the background: `push` tells how it went. */
 export async function setNotifications(on: boolean): Promise<boolean> {
   try {
     localStorage.setItem(PREF_KEY, on ? 'on' : 'off');
@@ -98,7 +102,7 @@ export async function setNotifications(on: boolean): Promise<boolean> {
     const answer = await Notification.requestPermission();
     if (answer !== 'granted') return false;
   }
-  await begin();
+  void begin();
   return true;
 }
 
@@ -108,7 +112,7 @@ export function resumeNotifications(): void {
 }
 
 async function begin(): Promise<void> {
-  if (pushAvailable()) await enablePush().catch(() => (pushSubscription = null));
+  if (pushAvailable()) await registerPush();
   stopPolling();
   pollTimer = window.setInterval(poll, 60_000);
   await poll();
@@ -154,8 +158,30 @@ function deviceKey(): string {
   return id;
 }
 
+/** Also the way to try again. The outcome is in `push`. */
+export async function registerPush(): Promise<void> {
+  push.state = 'registering';
+  push.error = undefined;
+  try {
+    await enablePush();
+    push.state = 'registered';
+  } catch (err) {
+    pushSubscription = null;
+    push.state = 'failed';
+    push.error = err instanceof Error ? err.message : String(err);
+  }
+}
+
+/** `ready` never settles when the worker cannot be installed. */
+const WORKER_START = 15_000;
+
 async function enablePush(): Promise<void> {
-  swRegistration = await navigator.serviceWorker.register('/sw.js');
+  await navigator.serviceWorker.register('/sw.js');
+  // On the first visit the worker starts only after `register`, and WebKit refuses to subscribe without an active one.
+  swRegistration = await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise<never>((_, reject) => setTimeout(reject, WORKER_START, new Error('the service worker did not start'))),
+  ]);
   const state = await fleet.call('push.state', undefined);
   const key = urlB64ToUint8Array(state.vapidPublicKey);
   const existing = await swRegistration.pushManager.getSubscription();
@@ -184,6 +210,7 @@ async function disablePush(): Promise<void> {
     await sub.unsubscribe().catch(() => {});
   }
   pushSubscription = null;
+  push.state = undefined;
 }
 
 /** One message to this device, on the way all others take. */
