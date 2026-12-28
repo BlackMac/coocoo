@@ -11,9 +11,10 @@ public/
                    bootstrap.php, layout.php, github.php (GitHub API + file cache), ua.php (OS → installer)
   cache/           JSON cache written by PHP; denied to the web, never uploaded or deleted by the deploy
   assets/          css/site.css, js (boot, site, world), fonts (Host Grotesk, Inter, JetBrains Mono; OFL),
-                   img (still pictures of the scenes)
+                   img (still pictures of the scenes, screenshots of the app)
 router.php         local php -S router that mirrors .htaccess
 world/             source of the 3D world: engine, geometry, camera and light (story.js), contents (world.js)
+shots/             takes the screenshots of the app, with invented projects (data.mjs)
 ```
 
 ## The homepage and its 3D world
@@ -24,9 +25,16 @@ picture follows what Coocoo does: the ring of the logo is a coordinator, a bird 
 table is its own branch, the board is the Forum, a big device is a host, amber is the visitor's word or
 a question for the visitor. The page is one day: dawn, grey factory, noon, dusk, night, morning.
 
+- **Early and short.** Who it is for, what it needs and what it is not stand on the first screen, real screens of the
+  app right below it. Between two scenes there is only as much way as the old words need to go and the new ones to come.
+- **Invented and real.** Invented projects are marked as such. The section “One real morning” is a real run; its times,
+  lines and cost come from Coocoo's own records of the agent that built the Feed.
+- **Screenshots of the app** (`assets/img/app-*.webp`) come from the built interface and a faked daemon:
+  `(cd ui && npm ci && npm run build)`, then `node website/shots/shots.mjs <Chromium binary>`. Take them again when a
+  release changes what they show.
 - **Scrolling always shows.** Every step of 100 px (a small swipe, one notch of a wheel) must visibly move
   something in its direction, at every place of the page. The first screen scrolls like any page. The others are held
-  for 60svh, and meanwhile `main.js` moves the words and the picture up (`DRIFT`), the camera turns, and belt and
+  for 50svh, and meanwhile `main.js` moves the words and the picture up (`DRIFT`), the camera turns, and belt and
   birds are driven on. Without 3D the page scrolls as usual. After changes to heights, camera or timing run
   `node world/scroll-check.mjs http://127.0.0.1:8080/ <Chromium binary>`, once more with `1440 900`: it lists the
   steps that change next to nothing, and should find none.
@@ -41,6 +49,9 @@ a question for the visitor. The page is one day: dawn, grey factory, noon, dusk,
   `public/assets/js/world.js`. When a scene looks different, render its stills again:
   `node world/stills.mjs http://127.0.0.1:8080/ <Chromium binary>` (needs `playwright-core` where Node
   finds it, and ImageMagick).
+- **Screenshots while the page still scrolls lie:** a browser's own screenshot can show the fixed bar and picture too
+  low by the way that is left, with a stripe above. Let the scrolling come to rest first; what is really on the screen
+  shows a grab of the X display.
 - **For tests:** `?3d` uses 3D also with a software renderer and never gives up; `?3d&capture` draws only on
   request, `coocooWorld.draw(5.5, 4)` shows scene 5 at half its way after 4 seconds of flight,
   `coocooWorld.frame()` the current scroll position, always at the same moment.

@@ -16,7 +16,7 @@ const capture = query.has('capture');
 // While a scene is held, its words and its picture still go up by this share of the screen. Nothing on the
 // page may stand still under a scrolling finger: check with scroll-check.mjs after changes here.
 const DRIFT = { wide: 0.24, tall: 0.21 };
-const START = 0.42; // of the story, at the top of the page
+const START = 0.42, LEAVE = 0.72; // of the story, at the top of the page and when the first screen is gone
 
 const LEVELS = [
   { ratio: 2, shadow: 2048, taps: 9 },
@@ -61,7 +61,8 @@ function start() {
       const r = s.el.getBoundingClientRect();
       s.top = r.top + y;
       s.height = r.height;
-      s.hold = i ? Math.max(1, r.height - seen) : 0;
+      s.hold = i && getComputedStyle(s.pin).position === 'sticky' ? Math.max(1, r.height - seen) : 0;
+      s.first = !i || !s.el.previousElementSibling?.matches('.scene'); // comes up from under a sheet
     }
     // The way from one scene to the next is shared; where a sheet lies between them, each has its own.
     for (const [i, s] of scenes.entries()) {
@@ -73,11 +74,11 @@ function start() {
     // The picture gets the room its scene's words leave: beside them, or between them and the small print.
     const boxes = scenes.map(({ el, pin: held, copy }, i) => {
       const pin = held.getBoundingClientRect(), c = copy.getBoundingClientRect();
-      scenes[i].parts = [...copy.children].map((e) => { const r = e.getBoundingClientRect(); return { e, top: r.top - pin.top, h: r.height, cut: null }; });
+      scenes[i].parts = [...copy.children, ...el.querySelectorAll('.cue')].map((e) => { const r = e.getBoundingClientRect(); return { e, top: r.top - pin.top, h: r.height, cut: null }; });
       if (!tall) return [Math.min(c.right - pin.left + w * 0.055, w * 0.56), seen * 0.13, w * 0.98, seen * 0.94];
       const low = [...el.querySelectorAll('[data-low]')].map((e) => e.getBoundingClientRect()).find((r) => r.height);
       const top = c.bottom - pin.top, bottom = low ? low.top - pin.top : seen * 0.97;
-      if (!i) return [w * 0.03, Math.min(top, seen * 0.92), w * 0.97, Math.max(seen * 1.1, top + seen * 0.24)]; // reaches over the edge: there is more
+      if (!scenes[i].hold) return [w * 0.03, top, w * 0.97, Math.max(pin.height * 0.97, top + seen * 0.3)]; // reaches over the edge: there is more
       return [w * 0.03, Math.min(top + 14, seen * 0.62), w * 0.97, Math.max(bottom - 10, Math.min(top + 14, seen * 0.62) + seen * 0.2)];
     });
     view.layout(w, h, tall, boxes);
@@ -99,8 +100,9 @@ function start() {
     for (const [i, s] of scenes.entries()) {
       const held = s.top + s.hold;
       if (i && y < s.from) break;
-      if (!i) v = lerp(START, 1, clamp(y / s.to, 0, 0.9999));
-      else if (y < s.top) v = i + (0.25 * (y - s.from)) / (s.top - s.from);
+      if (!i) v = lerp(START, LEAVE, clamp(y / s.to));
+      else if (y < s.top) v = i + lerp(s.first ? 0.2 : 0, 0.25, (y - s.from) / (s.top - s.from));
+      else if (!s.hold) v = i + 0.25 + 0.5 * clamp((y - s.top) / s.height);
       else if (y < held) v = i + 0.25 + (0.5 * (y - s.top)) / s.hold;
       else v = i + clamp(0.75 + (0.25 * (y - held)) / (s.to - held), 0, 0.9999);
     }
@@ -108,7 +110,7 @@ function start() {
     const drift = seen * (view.tall ? DRIFT.tall : DRIFT.wide);
     for (const [i, s] of scenes.entries()) {
       const x = y - s.top, near = Math.abs(x) < s.height + seen;
-      const moved = i && !flat ? drift * (0.5 - clamp(x / s.hold)) : 0;
+      const moved = s.hold && !flat ? drift * (0.5 - clamp(x / s.hold)) : 0;
       // Where the scene is, seen from its place on the screen: the picture goes with it.
       s.offset = flat ? 0 : clamp(moved - Math.min(0, x) - Math.max(0, x - s.hold), -seen, seen);
       if (near && moved !== s.moved) { s.moved = moved; s.pin.style.transform = moved ? `translate3d(0, ${moved.toFixed(1)}px, 0)` : ''; }
@@ -142,10 +144,11 @@ function start() {
   };
 
   const shownAt = (i) => {
-    // Beside the picture there is room for words on their way in and out; above it they would cross it.
+    // Beside the picture there is room for words on their way in and out; above it they would cross it. The way
+    // between two scenes (site.css) is as long as the old words need to go and the new ones to come.
     const s = scenes[i], x = (scrollY - s.top) / seen, hold = s.hold / seen, tall = view.tall;
-    const comes = i ? smooth(tall ? -0.18 : -0.4, -0.02, x) : 1;
-    const goes = i === scenes.length - 1 ? 0 : i ? smooth(hold, hold + (tall ? 0.17 : 0.36), x) : smooth(0.35, 0.62, x);
+    const comes = s.first ? 1 : smooth(tall ? -0.16 : -0.3, -0.02, x);
+    const goes = i === scenes.length - 1 || !i ? 0 : smooth(hold, hold + (tall ? 0.17 : 0.26), x);
     return comes * (1 - goes);
   };
   /** How much of the current scene's words can be seen: the birds leave them their room. */
@@ -175,8 +178,8 @@ function start() {
       const [name, n] = l.name.split(':');
       const [x, y, z] = SPOTS[name](Number(n));
       const [sx, sy] = view.project(x, y, z);
-      const half = l.el.offsetWidth / 2 + 8, top = view.boxes[l.at][1] + view.shift[l.at] + 22;
-      l.el.style.transform = `translate(${clamp(sx, half, Math.max(half, w - half)).toFixed(1)}px, ${Math.max(sy, view.tall ? top : 90).toFixed(1)}px) translate(-50%, -100%)`;
+      const half = l.el.offsetWidth / 2 + 8, left = half + (view.tall ? 0 : view.boxes[l.at][0]), top = view.boxes[l.at][1] + view.shift[l.at] + 22;
+      l.el.style.transform = `translate(${clamp(sx, left, Math.max(left, w - half)).toFixed(1)}px, ${Math.max(sy, view.tall ? top : 90).toFixed(1)}px) translate(-50%, -100%)`;
     }
     const dark = p > 5.92 && p < 7.96;
     if (dark !== night) { night = dark; root.dataset.sky = dark ? 'night' : 'day'; }
@@ -237,7 +240,8 @@ function start() {
     if (document.hidden || lost) return;
     const ms = Math.min(1000, now - last), dt = Math.min(0.05, ms / 1000);
     last = now;
-    if (covered) return;
+    if (covered) { p = -1; return; } // the story goes on elsewhere behind the sheet
+    if (engine.gl.isContextLost()) return stop();
     const near = 1 - Math.exp(-dt * 14), before = p;
     p = p < 0 || Math.abs(goal - p) > 1.6 ? goal : p + (goal - p) * near;
     const still = Math.abs(goal - before) < 0.0004;
@@ -289,13 +293,10 @@ function start() {
   }
   canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); stop(); });
   document.addEventListener('coocoo:answer', (e) => { world.answer = e.detail ? { value: e.detail, time } : null; wake(); });
-  const launch = () => { if (world.launched < 0) world.launched = time; };
-  if (strip) strip.closest('[data-strip]').addEventListener('animationend', (e) => { if (e.animationName === 'type') launch(); });
-  setTimeout(launch, 4200);
   pause?.addEventListener('click', () => {
     paused = !paused;
     root.classList.toggle('paused', paused);
-    pause.setAttribute('aria-pressed', String(paused));
+    pause.querySelector('span').textContent = paused ? 'Play motion' : 'Pause motion';
     last = performance.now();
     wake();
   });
@@ -309,7 +310,10 @@ function start() {
     // The birds are in the air when the curtain rises.
     p = goal;
     for (let i = 0; i < 24; i++) step(0.05);
-    if (!capture) return wake();
+    if (!capture) {
+      setTimeout(() => { world.launched = time; }, 1000); // with the dot on the example, see .strip in site.css
+      return wake();
+    }
     world.launched = 0;
     window.coocooWorld = {
       /** Draws the story at `at`, after `seconds` of flight. */

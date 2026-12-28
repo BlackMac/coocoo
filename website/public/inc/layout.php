@@ -74,7 +74,7 @@ function page_head(array $page): void
 <nav class="top" aria-label="Main">
   <a class="brand" href="/"><svg aria-hidden="true"><use href="#logo"/></svg>Coocoo</a>
   <div class="links">
-    <a href="/#gain">What you gain</a><a href="/#after">For experts</a><a href="/#start">Get started</a><a href="/changelog">Changelog</a>
+    <a href="/#gain">What you gain</a><a href="/#after">For experts</a><a href="/#facts">Good to know</a><a href="/#start">Get started</a><a href="/changelog">Changelog</a>
     <a href="<?= e(repo_url()) ?>">GitHub<?php if ($showStars): ?> <span class="star">★ <?= e(fmt_count((int) $stars)) ?></span><?php endif ?></a>
   </div>
   <a class="btn small" href="/#download">Download</a>

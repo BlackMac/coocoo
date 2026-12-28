@@ -5,13 +5,44 @@
   const $ = (s, r = d) => r.querySelector(s);
   const $$ = (s, r = d) => Array.from(r.querySelectorAll(s));
 
+  /** Copies also where the clipboard API is missing (a page without HTTPS). */
+  const copy = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      const t = d.createElement('textarea');
+      t.value = text;
+      t.className = 'offscreen';
+      d.body.append(t);
+      t.select();
+      const ok = d.execCommand('copy');
+      t.remove();
+      return ok;
+    }
+  };
+
   // iPadOS reports a Mac user agent.
+  const LINK = $('link[rel=canonical]')?.href;
   if (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1) {
     $$('[data-download]').forEach((a) => {
-      a.href = '#start';
-      $('[data-download-label]', a).textContent = 'Get it on your computer';
+      a.href = `mailto:?subject=Coocoo&body=${encodeURIComponent(LINK)}`;
+      a.toggleAttribute('data-share', true);
+      $('[data-label-text]', a).textContent = 'Send yourself the link';
     });
   }
+
+  /* On a phone: the link for the computer. Without a share sheet or clipboard the button writes a mail. */
+  $$('[data-share]').forEach((a) => a.addEventListener('click', async (e) => {
+    e.preventDefault();
+    const label = $('[data-label-text]', a), before = label.textContent;
+    if (navigator.share) {
+      navigator.share({ title: 'Coocoo', url: LINK }).catch(() => {}); // closed again without sending
+    } else if (await copy(LINK)) {
+      label.textContent = 'Link copied';
+      setTimeout(() => { label.textContent = before; }, 2400);
+    } else location.href = a.href;
+  }));
 
   /* The bar takes the colour of the sheet it is over. */
   const sheets = $$('.sheet');
@@ -88,12 +119,7 @@
   });
   $$('[data-copy]').forEach((btn) => btn.addEventListener('click', async () => {
     const text = $$('[data-cmd]', btn.parentElement).map((c) => c.textContent).join('\n');
-    try {
-      await navigator.clipboard.writeText(text);
-      btn.textContent = 'Copied';
-    } catch {
-      btn.textContent = 'Select the text to copy it';
-    }
+    btn.textContent = (await copy(text)) ? 'Copied' : 'Select the text to copy it';
     setTimeout(() => { btn.textContent = 'Copy'; }, 1600);
   }));
 })();

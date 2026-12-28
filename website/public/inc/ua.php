@@ -51,9 +51,10 @@ const INSTALLER_LABELS = [
 const PLATFORM_INSTALLER = ['mac' => 'dmg', 'windows' => 'exe', 'linux' => 'appimage'];
 
 /**
- * The primary download for a platform: label, href, format and whether it is an installer.
+ * The primary button for a platform: an installer, or on phones and unknown systems a way to send oneself the
+ * link (site.js shares or copies it; the mail address without a recipient works without JavaScript).
  *
- * @return array{label:string,href:string,format:string,installer:bool}
+ * @return array{label:string,href:string,installer:bool}
  */
 function primary_download(string $platform, array $release): array
 {
@@ -63,28 +64,12 @@ function primary_download(string $platform, array $release): array
         return [
             'label' => 'Download for ' . INSTALLER_LABELS[$kind][0],
             'href' => $installers[$kind]['url'],
-            'format' => INSTALLER_LABELS[$kind][1],
             'installer' => true,
         ];
     }
-    if ($platform === 'ios' || $platform === 'android') {
-        return ['label' => 'Get it on your computer', 'href' => '#start', 'format' => '', 'installer' => false];
-    }
-    return ['label' => 'Download ' . $release['tag'], 'href' => $release['html_url'], 'format' => '', 'installer' => false];
-}
-
-/**
- * Attributes that let the client script re-label the button (e.g. iPadOS reports a Mac UA).
- */
-function download_data_attrs(array $release): string
-{
-    $attrs = ['data-release' => $release['html_url'], 'data-tag' => $release['tag']];
-    foreach (release_installers($release) as $kind => $asset) {
-        $attrs['data-' . $kind] = $asset['url'];
-    }
-    $out = '';
-    foreach ($attrs as $k => $v) {
-        $out .= ' ' . $k . '="' . e($v) . '"';
-    }
-    return $out;
+    return [
+        'label' => 'Send yourself the link',
+        'href' => 'mailto:?subject=Coocoo&body=' . rawurlencode(site('site_url') . '/'),
+        'installer' => false,
+    ];
 }

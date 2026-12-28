@@ -499,8 +499,8 @@ macOS signing needs these repository secrets; the macOS jobs fail without them:
 
 - Verified end to end on Linux: daemon, web UI, real omp agents, the browser live view with
   human takeover, design mode, two-host fleet with cross-host orchestration, and the desktop app
-  under Xvfb. macOS and Windows builds exist only through the release workflow and have not been
-  tested by hand.
+  under Xvfb. The macOS app is in daily use. The Windows build exists only through the release
+  workflow and has not been tested by hand.
 - SSH peers (tunnel, token fetch, install over SSH) have been run against a real `sshd` only in a
   local Alpine container (install by download, wget, static Linux build), not yet a remote machine.
 - Direct peer links are plain `ws://` with a bearer token. Use them on a LAN or VPN (Tailscale,
