@@ -341,11 +341,14 @@ impl Agents {
         let draining = self.draining.load(Ordering::Acquire);
         let agents: Vec<Arc<Agent>> = self.agents.read().values().cloned().collect();
         let mut teardown = Vec::new();
+        let mut at_rest = Vec::new();
         for agent in agents {
             let (proc, requests) = {
                 let mut st = agent.state.lock();
                 let resting = !matches!(st.life, Life::Live | Life::Starting);
                 if resting && !st.continues {
+                    drop(st);
+                    at_rest.push(agent);
                     continue;
                 }
                 st.goes_on_after_restart();
@@ -366,6 +369,8 @@ impl Agents {
                 write_meta(&agent);
             }));
         }
+        // What changed just now is not written yet, as when a paused agent went to sleep.
+        teardown.push(tokio::task::spawn_blocking(move || at_rest.iter().for_each(|agent| write_unsaved_meta(agent))));
         for task in teardown {
             let _ = task.await;
         }
@@ -392,6 +397,7 @@ impl Agents {
     /// The agent's summary changed: emit `agent.updated`, persist `meta.json` and report its
     /// identity to the agent ledger, coalesced.
     fn changed(&self, agent: &Arc<Agent>) {
+        agent.meta_unsaved.store(true, Ordering::Release);
         if agent.flush_scheduled.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -622,7 +628,21 @@ impl Agents {
 
 /// Write `meta.json` from the current state (blocking).
 fn write_meta(agent: &Agent) {
-    let _guard = agent.meta_write.lock();
+    let guard = agent.meta_write.lock();
+    write_meta_locked(agent, &guard);
+}
+
+/// [`write_meta`] unless the file has everything already; waits for a write under way.
+fn write_unsaved_meta(agent: &Agent) {
+    let guard = agent.meta_write.lock();
+    if agent.meta_unsaved.load(Ordering::Acquire) {
+        write_meta_locked(agent, &guard);
+    }
+}
+
+fn write_meta_locked(agent: &Agent, _guard: &parking_lot::MutexGuard<'_, ()>) {
+    // Before the state is read: a change after that is written once more.
+    agent.meta_unsaved.store(false, Ordering::Release);
     let meta = {
         let st = agent.state.lock();
         if st.deleted {

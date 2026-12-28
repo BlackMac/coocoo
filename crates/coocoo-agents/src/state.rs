@@ -852,6 +852,8 @@ pub(crate) struct Agent {
     pub sending: tokio::sync::Mutex<()>,
     /// An `agent.updated` emit + `meta.json` write is scheduled.
     pub flush_scheduled: AtomicBool,
+    /// `meta.json` lacks a change.
+    pub meta_unsaved: AtomicBool,
     /// Serializes `meta.json` writes against each other and against deletion.
     pub meta_write: Mutex<()>,
     /// The same for `outbox.json`.
@@ -873,6 +875,7 @@ impl Agent {
             prompt_gate: tokio::sync::Mutex::new(()),
             sending: tokio::sync::Mutex::new(()),
             flush_scheduled: AtomicBool::new(false),
+            meta_unsaved: AtomicBool::new(false),
             meta_write: Mutex::new(()),
             outbox_write: Mutex::new(()),
             refresh_running: AtomicBool::new(false),
