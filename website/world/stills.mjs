@@ -9,7 +9,7 @@ import { chromium } from 'playwright-core';
 
 const [url, executablePath] = process.argv.slice(2);
 const out = fileURLToPath(new URL('../public/assets/img/', import.meta.url));
-const AT = [0.42, 1.5, 2.42, 3.72, 4.6, 5.5, 6.45, 7.5, 8.5, 9.6];
+const AT = [0.42, 1.95, 3.72, 6.45, 7.5, 8.6]; // of the story, scene by scene (SCENES in story.js)
 const tmp = mkdtempSync(join(tmpdir(), 'stills-'));
 const browser = await chromium.launch({ executablePath, args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 for (const [name, width, height, scale] of [['wide', 1600, 1000, 1], ['tall', 420, 840, 2]]) {
@@ -18,10 +18,10 @@ for (const [name, width, height, scale] of [['wide', 1600, 1000, 1], ['tall', 42
   await page.waitForFunction(() => window.coocooWorld);
   // The page's own words, labels and phone are real elements: only the picture is wanted here.
   for (const [n, at] of AT.entries()) {
-    await page.evaluate((p) => {
-      const s = document.querySelectorAll('[data-scene]')[Math.floor(p)], r = s.getBoundingClientRect();
-      scrollTo({ top: p < 1 ? 0 : r.top + scrollY + (r.height - innerHeight) / 2, behavior: 'instant' }); // held, half way
-    }, at);
+    await page.evaluate((n) => {
+      const s = document.querySelectorAll('[data-scene]')[n], r = s.getBoundingClientRect();
+      scrollTo({ top: !n ? 0 : r.top + scrollY + (r.height - innerHeight) / 2, behavior: 'instant' }); // held, half way
+    }, n);
     await page.waitForTimeout(200);
     await page.evaluate((p) => {
       for (const e of document.querySelectorAll('nav, main, .labels, .pause')) e.style.visibility = 'hidden';

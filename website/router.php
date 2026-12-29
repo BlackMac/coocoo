@@ -15,7 +15,7 @@ if ($path === '/install.sh') {
     header('Location: https://raw.githubusercontent.com/BlackMac/coocoo/master/install.sh', true, 302);
     return true;
 }
-if (preg_match('#^/(changelog|impressum|datenschutz)/?$#', $path, $m)) {
+if (preg_match('#^/(setup|good-to-know|changelog|impressum|datenschutz)/?$#', $path, $m)) {
     require $root . '/' . $m[1] . '.php';
     return true;
 }

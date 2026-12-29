@@ -2,8 +2,7 @@
 // time, except the birds: they follow their places with a little inertia, which makes them fly.
 //
 // The picture follows what Coocoo does: the ring of the logo is a coordinator, a bird is an agent, a small
-// table is its own branch, the board is the Forum, a big device is a host, amber is the user's word or a
-// question for the user.
+// table is its own branch, a big device is a host, amber is the user's word or a question for the user.
 
 import { arc, bird, box, disc, plane, sphere } from './geometry.js';
 import { KIND, LIGHTS } from './engine.js';
@@ -24,7 +23,6 @@ const TABLES = [168, 138, 108, 76, 46, 16].map((d, i) => {
   return [Math.cos(a) * r, Math.sin(a) * r];
 });
 const APP = { x: 7.3, z: -4.6, yaw: -0.42 };
-const BOARD = { x: -7.4, z: -4.4, yaw: 0.52 };
 
 // The other projects: device, place on it, radius, product. Two layouts, the narrow one for upright screens.
 const wide = {
@@ -51,13 +49,9 @@ export class World {
     this.lights = Array.from({ length: LIGHTS }, () => ({ x: 0, y: 0, z: 0, r: 0, c: [0, 0, 0] }));
     this.spark = [0, 3, 0];
     this.answer = null; // { value, time }
-    this.origin = null; // where the spark comes from: the typed sentence
-    this.launched = -1;
     this.card = null;
-    this.travel = 0;
     this.setTall(false);
     this.makeFlock(count);
-    this.path = new Float32Array(121 * 4);
   }
 
   setTall(tall) {
@@ -111,7 +105,6 @@ export class World {
     if (p > 0.7 && p < 2.6) this.line(p, flow);
     this.project(p, time);
     if (open > 0.001 || p > 4.6 && p < 7.4) this.fleet(p, flow, open);
-    if (p > 7.8 && p < 9.1) this.route(p, time, dt);
     this.fly(p, flow, dt);
 
     for (let i = 0; i < LIGHTS; i++) {
@@ -138,14 +131,6 @@ export class World {
     t = mix3(t, free, smooth(1.74, 2.05, p));
     t = mix3(t, dot, smooth(2.72, 3.05, p));
     let rate = 9;
-    if (p < 0.8 && this.origin) {
-      // Typed in the page, then off into the ring.
-      const s = this.launched < 0 ? 0 : smooth(0, 1.5, time - this.launched);
-      const from = view.behind(this.origin[0], this.origin[1], view.dist * 0.72);
-      t = mix3(from, t, s);
-      t[1] += Math.sin(s * Math.PI) * 1.6;
-      rate = s < 1 ? 60 : 9;
-    }
     if (p > 6.9 && p < 8.1 && this.card) {
       // The question flies to the phone, and the answer back into the project.
       const goes = smooth(7.02, 7.24, p), back = this.answer ? smooth(0, 1.1, this.wake) : smooth(7.86, 8.05, p);
@@ -161,14 +146,19 @@ export class World {
     const dull = smooth(1, 1.25, p) * (1 - smooth(1.7, 1.85, p));
     const quiet = smooth(6.85, 7.1, p) * (1 - smooth(7.85, 8.1, p));
     const pulse = 1 + Math.sin(time * 3.2) * 0.12 * (1 - dull);
-    const typed = p < 0.8 && this.launched < 0 ? 0.45 : 1;
-    const away = 1 - smooth(8.02, 8.2, p) * (1 - smooth(8.92, 9.1, p));
-    if (away < 0.01) return;
-    const size = away * typed * 0.8 * (1 + 0.25 * (1 - dull) * (pulse - 1) * 4);
+    const size = 0.8 * (1 + 0.25 * (1 - dull) * (pulse - 1) * 4);
     const col = mix3(C.amber, C.white, 0.2);
     this.balls.add(x, y, z, ID, size, size, size, 0, col, 0, (1 - dull) * 0.7 + this.lamp * 1.4);
-    this.e.addGlow(x, y, z, (2.6 + this.lamp * 1.6 + quiet) * pulse, C.amber, away * (1 - dull * 0.8) * (0.55 + 0.25 * this.lamp), this.lamp > 0.5 ? 0 : 0.75);
+    this.e.addGlow(x, y, z, (2.6 + this.lamp * 1.6 + quiet) * pulse, C.amber, (1 - dull * 0.8) * (0.55 + 0.25 * this.lamp), this.lamp > 0.5 ? 0 : 0.75);
     this.light(x, y, z, 9 + this.lamp * 6, C.amber, (1 - dull) * (0.5 + this.lamp * 2.2));
+  }
+
+  /** Words come first: what flies and would cross them is not there. 0 to 1. */
+  free(x, y, z) {
+    const { view } = this;
+    if (!(view.words > 0)) return 1;
+    const [sx, sy] = view.project(x, y, z), [left, top] = view.box;
+    return 1 - view.words * (1 - (view.tall ? smooth(top - 26, top + 50, sy) : smooth(left - 70, left + 50, sx)));
   }
 
   /** The factory: five gates over a belt. Its slats are the birds, lying flat. */
@@ -179,7 +169,8 @@ export class World {
       const g = gone(seed), s = (1 - g) * grow;
       if (s <= 0.01) return;
       const q = euler((seed - 0.5) * g * 5, g * (seed * 7 - 3), g * 2 * seed);
-      this.box(x + (seed - 0.5) * g * 16, y * grow + g * (5 + seed * 8), z + g * (seed * 9 - 4), q, sx * (1 - g), sy * s, sz * (1 - g), col, 0, 0.06);
+      const px = x + (seed - 0.5) * g * 16, py = y * grow + g * (5 + seed * 8), pz = z + g * (seed * 9 - 4), f = g > 0 ? this.free(px, py, pz) : 1;
+      this.box(px, py, pz, q, sx * (1 - g) * f, sy * s * f, sz * (1 - g) * f, col, 0, 0.06);
     };
     const seed = (n) => fract(Math.sin(n * 91.7) * 4381.3);
     for (let i = 0; i < 9; i++) {
@@ -207,11 +198,11 @@ export class World {
     }
   }
 
-  /** The first project: its coordinator, tables, board and what is being made. */
+  /** The first project: its coordinator, tables and what is being made. */
   project(p, time) {
     const wide = smooth(2.78, 3.18, p) * (1 - smooth(7.88, 8.1, p)), rise = smooth(2.72, 3.12, p) * (1 - smooth(7.88, 8.1, p)), y = rise * 0.5, lamp = this.lamp;
-    // While the line stands there is no coordinator, and the Improver's path has the stage for itself.
-    const ring = 1 - smooth(0.72, 0.95, p) * (1 - smooth(2.6, 2.95, p)) - smooth(7.88, 8.1, p) * (1 - smooth(8.92, 9.12, p));
+    // While the line stands there is no coordinator.
+    const ring = 1 - smooth(0.72, 0.95, p) * (1 - smooth(2.6, 2.95, p));
     if (ring > 0.01) this.ring(0, RING.r * ring + y, 0, euler((1 - ring) * 2.4), ring, { glow: lamp * 0.35 });
     if (rise <= 0) return;
     this.discs.add(0, -0.4 + rise * 0.4, 0, ID, PROJECT.r * lerp(0.1, 1, wide), 0.5, PROJECT.r * lerp(0.1, 1, wide), 0, C.white);
@@ -226,34 +217,14 @@ export class World {
       this.discs.add(x, y, z, ID, 1.35 * g, 0.75 * g, 1.35 * g, 0, C.paper);
     });
 
-    if (p < 7.98) {
-      this.board(p, y, time);
-      this.app(p, y);
-    }
+    if (p < 7.98) this.app(p, y);
     if (lamp > 0) this.light(0, 5, 2.5, 17, mix3(C.soft, C.white, 0.5), lamp * (1.1 - 0.75 * smooth(6.85, 7.1, p) * (1 - smooth(7.8, 8, p)) * (this.answer ? 1 - smooth(0.4, 1.6, this.wake) : 1)));
-  }
-
-  board(p, y, time) {
-    const g = smooth(3.7, 4.1, p) * (1 - smooth(7.86, 7.98, p));
-    if (g <= 0) return;
-    const q = euler(BOARD.yaw), s = Math.sin(BOARD.yaw), c = Math.cos(BOARD.yaw);
-    const at = (u, v, w) => [BOARD.x + u * c + w * s, y + v * g, BOARD.z - u * s + w * c];
-    this.box(...at(0, 3.1, 0), q, 5.4, 3.7 * g, 0.24, C.ink, 0, 0.07);
-    for (const side of [-1, 1]) this.box(...at(side * 2.1, 0.7, -0.1), q, 0.26, 1.4 * g, 0.26, C.kraft);
-    const n = smooth(4.0, 4.72, p) * 12.5;
-    for (let i = 0; i < 12; i++) {
-      const k = clamp(n - i);
-      if (k <= 0) continue;
-      const u = ((i * 5) % 4) * 1.22 - 1.83, v = 4.25 - (i % 3) * 1.13;
-      const pop = 1 + Math.sin(k * Math.PI) * 0.5;
-      this.box(...at(u, v, 0.2 + (1 - k) * 1.4), euler(BOARD.yaw, 0, (fract(i * 0.37) - 0.5) * 0.24), 0.94 * k * pop, 0.8 * k * pop, 0.05, i % 5 === 2 ? C.coral : i % 4 === 1 ? C.soft : C.white, this.lamp * 0.12, 0.02);
-    }
   }
 
   /** The photo app from the sentence with its paid plans, put together piece by piece. */
   app(p, y) {
     const q = euler(APP.yaw), s = Math.sin(APP.yaw), c = Math.cos(APP.yaw);
-    const grow = smooth(2.98, 4.35, p) * 29 * (1 - smooth(7.86, 7.98, p)) + smooth(3, 3.2, p);
+    const grow = smooth(2.98, 3.72, p) * 29 * (1 - smooth(7.86, 7.98, p)) + smooth(3, 3.2, p);
     const at = (u, v, w) => [APP.x + u * c + w * s, y + v, APP.z - u * s + w * c];
     let i = 0;
     const piece = (u, v, w, sx, sy, sz, col, { glow = 0, ball = 0 } = {}) => {
@@ -396,55 +367,6 @@ export class World {
     }
   }
 
-  /** The way finished pieces take, with knots that the Improver irons out. */
-  route(p, time, dt) {
-    const show = smooth(7.92, 8.2, p) * (1 - smooth(8.92, 9.08, p));
-    const scan = lerp(-0.12, 1.15, smooth(8.3, 8.68, p));
-    this.scan = scan;
-    const n = 120, P = this.path;
-    let total = 0;
-    for (let i = 0; i <= n; i++) {
-      const s = i / n;
-      const knot = 1 - smooth(-0.1, 0.02, scan - s);
-      let ox = 0, oy = 0, oz = 0;
-      for (const [c, w, h] of [[0.27, 0.15, 3.6], [0.5, 0.12, 5.4], [0.7, 0.15, 4.4]]) {
-        const d = (s - c) / w;
-        if (Math.abs(d) >= 1) continue;
-        const win = (1 - d * d) ** 2 * knot, a = d * TAU * (1.1 + c * 0.9);
-        ox += -Math.sin(a) * h * 0.95 * win;
-        oy += (0.9 - Math.cos(a)) * h * 0.72 * win;
-        oz += Math.sin(a * 0.7 + c * 9) * h * 0.8 * win;
-      }
-      const x = lerp(-19, 14.5, s) + ox, y = 2.2 + Math.sin(s * Math.PI) * 1.6 + oy, z = LINE.z + oz;
-      if (i) total += Math.hypot(x - P[i * 4 - 4], y - P[i * 4 - 3], z - P[i * 4 - 2]);
-      P[i * 4] = x; P[i * 4 + 1] = y; P[i * 4 + 2] = z; P[i * 4 + 3] = total;
-    }
-    this.length = total;
-    this.travel += dt * 6.4;
-    for (let i = 1; i <= n; i++) {
-      const a = (i - 1) * 4, b = i * 4;
-      const dx = P[b] - P[a], dy = P[b + 1] - P[a + 1], dz = P[b + 2] - P[a + 2], l = Math.hypot(dx, dy, dz);
-      const done = smooth(-0.02, 0.05, scan - i / n);
-      const vis = smooth(i / n * 0.6, i / n * 0.6 + 0.3, show * 0.9);
-      this.box((P[a] + P[b]) / 2, (P[a + 1] + P[b + 1]) / 2, (P[a + 2] + P[b + 2]) / 2, euler(Math.atan2(dx, dz), -Math.asin(dy / l)), 0.62 * vis, 0.07, l * 1.04, mix3(C.coral, C.green, done), 0, 0.02);
-    }
-    // The Improver: a green ring that travels along the way.
-    const s = clamp(scan, 0, 1), i = Math.min(n - 1, Math.floor(s * n)) * 4;
-    const near = clamp(scan < 0 ? 0 : 1);
-    const x = lerp(-19, 14.5, s), y = near * 0 + 2.2 + Math.sin(s * Math.PI) * 1.6;
-    this.inner.add(x, y, LINE.z, euler(Math.PI / 2, 0, time * 0.9), 1.55 * show, 1.55 * show, 1.55 * show, 0, C.green, 0, 0.12);
-    this.outer.add(x, y, LINE.z, euler(Math.PI / 2, 0, -time * 0.5), 1.12 * show, 1.12 * show, 1.12 * show, 0, C.white);
-    // What arrives: a small pile before, a big one after.
-    const pile = (px, count, col) => {
-      for (let j = 0; j < 27; j++) {
-        const k = clamp(count - j) * show;
-        if (k <= 0) continue;
-        this.box(px + ((j % 9) % 3) * 1.06 - 1.06, 0.5 + Math.floor(j / 9) * 1.02 + (1 - k) * 2, LINE.z + Math.floor((j % 9) / 3) * 1.06 - 1.06, ID, 0.98 * k, 0.98 * k, 0.98 * k, col(j), 0, 0.07);
-      }
-    };
-    pile(17.6, 4 + smooth(8.1, 8.35, p) * 2 + smooth(8.4, 8.85, p) * 21, (j) => (j < 6 ? C.grey : [C.blue, C.white, C.soft][j % 3]));
-  }
-
   // ─── The birds ─────────────────────────────────────────────────────────────────────────────
 
   /** Place of bird `b` in a formation, written into `o`. */
@@ -520,19 +442,6 @@ export class World {
         }
         break;
       }
-      case 'route': {
-        const n = 30;
-        if (i < n) {
-          const l = this.length || 1, d = fract((this.travel + (i / n) * 90) / 90) * 90;
-          const s = (d / 90) * l, P = this.path;
-          let lo = 0, hi = 120;
-          while (hi - lo > 1) { const mid = (lo + hi) >> 1; P[mid * 4 + 3] < s ? (lo = mid) : (hi = mid); }
-          const f = clamp((s - P[lo * 4 + 3]) / Math.max(1e-4, P[hi * 4 + 3] - P[lo * 4 + 3]));
-          o.x = lerp(P[lo * 4], P[hi * 4], f); o.y = lerp(P[lo * 4 + 1], P[hi * 4 + 1], f) + 0.7; o.z = lerp(P[lo * 4 + 2], P[hi * 4 + 2], f);
-          o.size = 0.95; o.rate = 9; o.lift = 0;
-        } else { this.place('final', b, time, p, o); o.size = 0; }
-        break;
-      }
       case 'final': {
         const u = time * (0.16 + b.c * 0.08) + b.a * TAU, r = 6.4 + b.b * 7;
         o.x = Math.cos(u) * r; o.z = Math.sin(u) * r - 2;
@@ -559,20 +468,15 @@ export class World {
   /** One of the six: from the coordinator to its own table, to the finished thing, and back. */
   worker(b, time, p, o) {
     const u = fract(time / 11 + b.i / 6), [x, z] = TABLES[b.i];
-    const ring = [1.6, 4, 0.8], table = [x, 2.5, z], app = [APP.x - 0.6, 5, APP.z + 2.2], board = [BOARD.x + 1.2 + Math.cos(b.i * 2.1) * 1.7, 3.6 + (b.i % 3) * 0.8, BOARD.z + 2 + Math.sin(b.i * 2.1) * 0.8];
-    const talks = p > 3.95 && p < 4.95;
+    const ring = [1.6, 4, 0.8], table = [x, 2.5, z], app = [APP.x - 0.6, 5, APP.z + 2.2];
     let t, k;
     const go = (a, c, s) => { k = s * s * (3 - 2 * s); t = mix3(a, c, k); t[1] += Math.sin(k * Math.PI) * 1.8; };
     if (u < 0.13) go(ring, table, u / 0.13);
-    else if (u < 0.2 || !talks && u < 0.6) t = table;
-    else if (talks && u < 0.28) go(table, board, (u - 0.2) / 0.08);
-    else if (talks && u < 0.48) t = board;
-    else if (talks && u < 0.56) go(board, table, (u - 0.48) / 0.08);
-    else if (talks && u < 0.6) t = table;
+    else if (u < 0.6) t = table;
     else if (u < 0.74) go(table, app, (u - 0.6) / 0.14);
     else if (u < 0.8) t = app;
     else go(app, ring, (u - 0.8) / 0.2);
-    const still = t === table || t === board || t === app, w = time * 2.2 + b.a * 9;
+    const still = t === table || t === app, w = time * 2.2 + b.a * 9;
     o.x = t[0] + (still ? Math.cos(w) * 0.8 : 0);
     o.y = t[1] + Math.sin(time * 3 + b.b * 8) * 0.15;
     o.z = t[2] + (still ? Math.sin(w) * 0.8 : 0);
@@ -590,7 +494,6 @@ export class World {
         }
       } else if (u >= 0.6 && u < 0.78) this.box(b.x, b.y - 0.75, b.z, euler(b.yaw), 0.95, 0.7, 0.95, b.col, this.lamp * 0.3, 0.06);
       else if (u < 0.13) this.balls.add(b.x, b.y - 0.45, b.z, ID, 0.34, 0.34, 0.34, 0, C.amber, 0, 0.8);
-      if (talks && u > 0.2 && u < 0.38) this.box(b.x, b.y - 0.55, b.z, euler(b.yaw, 0.4), 0.8, 0.05, 0.66, C.white, 0, 0.02);
     }
   }
 
@@ -607,7 +510,7 @@ export class World {
   }
 
   fly(p, time, dt) {
-    const steps = [[0.8, 1.12, 'hero', 'line'], [1.76, 2.1, 'line', 'burst'], [2.76, 3.24, 'burst', 'team'], [4.76, 5.1, 'team', 'fleet'], [6.8, 7.06, 'fleet', 'sleep'], [7.84, 8.2, 'sleep', 'route'], [8.9, 9.12, 'route', 'final']];
+    const steps = [[0.8, 1.12, 'hero', 'line'], [1.76, 2.1, 'line', 'burst'], [2.76, 3.24, 'burst', 'team'], [4.76, 5.1, 'team', 'fleet'], [6.8, 7.06, 'fleet', 'sleep'], [7.84, 8.2, 'sleep', 'final']];
     let from = 'final', to = 'final', k = 0;
     for (const [a, b, f, t] of steps) {
       if (p < b) { from = f; to = p > a ? t : f; k = clamp((p - a) / (b - a)); break; }
@@ -663,13 +566,7 @@ export class World {
       const l = 1 / Math.hypot(...q);
       q = q.map((v) => v * l);
     }
-    // Words come first: a bird that would cross them is not there.
-    let size = b.size;
-    const { view } = this;
-    if (view.words > 0) {
-      const [sx, sy] = view.project(b.x, b.y, b.z), free = view.tall ? smooth(view.box[1] - 26, view.box[1] + 50, sy) : smooth(view.box[0] - 70, view.box[0] + 50, sx);
-      size *= 1 - view.words * (1 - free);
-    }
+    const size = b.size * this.free(b.x, b.y, b.z);
     const col = b.grey > 0.001 ? mix3(b.col, b.i % 2 ? C.grey : C.white, b.grey) : b.col;
     if (size > 0.02) this.birds.add(b.x, b.y, b.z, q, size, size, size, (flap * amp + 0.1) * b.fold, col, clamp(b.fold), late * amp * 0.8);
   }

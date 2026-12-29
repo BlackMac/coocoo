@@ -1,4 +1,4 @@
-// coocoo.dev: the question to answer, setup tabs, copy buttons, the bar at the top. No dependencies.
+// coocoo.dev: the question to answer, copy buttons, the bar at the top. No dependencies.
 (() => {
   'use strict';
   const d = document, root = d.documentElement;
@@ -70,7 +70,6 @@
     const pick = (o, focus) => {
       picked = o;
       options.forEach((x) => { x.setAttribute('aria-checked', String(x === o)); x.tabIndex = x === o ? 0 : -1; });
-      send.textContent = `Send “${o.dataset.text}”`;
       if (focus) o.focus();
     };
     options.forEach((o, i) => {
@@ -84,39 +83,17 @@
       const focused = d.activeElement === send;
       need.hidden = true;
       after.hidden = false;
-      $('[data-outcome]').textContent = picked.dataset.result;
-      root.classList.add('answered');
       if (focused) again.focus({ preventScroll: true });
       d.dispatchEvent(new CustomEvent('coocoo:answer', { detail: picked.dataset.value }));
     });
     again.addEventListener('click', () => {
       need.hidden = false;
       after.hidden = true;
-      root.classList.remove('answered');
       send.focus({ preventScroll: true });
       d.dispatchEvent(new CustomEvent('coocoo:answer', { detail: null }));
     });
   }
 
-  /* Setup tabs */
-  const tabs = $$('[role="tab"]');
-  const select = (tab, focus) => {
-    tabs.forEach((t) => {
-      const on = t === tab;
-      t.setAttribute('aria-selected', String(on));
-      t.tabIndex = on ? 0 : -1;
-      d.getElementById(t.getAttribute('aria-controls')).hidden = !on;
-    });
-    if (focus) tab.focus();
-  };
-  if (tabs.length) select(tabs[0]);
-  tabs.forEach((t, i) => {
-    t.addEventListener('click', () => select(t));
-    t.addEventListener('keydown', (e) => {
-      const n = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
-      if (n) { e.preventDefault(); select(tabs[(i + n + tabs.length) % tabs.length], true); }
-    });
-  });
   $$('[data-copy]').forEach((btn) => btn.addEventListener('click', async () => {
     const text = $$('[data-cmd]', btn.parentElement).map((c) => c.textContent).join('\n');
     btn.textContent = (await copy(text)) ? 'Copied' : 'Select the text to copy it';

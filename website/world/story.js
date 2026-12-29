@@ -1,12 +1,18 @@
 // Where the camera stands and what light falls on the world at every point of the story.
 //
-// `p` is the position in the story: scene n is held from n.25 to n.75, and on its way to the next one
-// around n+1. Also while it is held, scrolling turns the picture and moves it up with the words. Scenes: 0 sentence, 1 line, 2 release, 3 team, 4 forum, 5 fleet, 6 night, 7 decision,
-// 8 improver, 9 start.
+// `p` is the position in the story: 0 ring, 1 line, 2 release, 3 team, 5 fleet, 6 night, 7 decision, 8 start.
+// A scene of the page holds one part of it or two (SCENES), and between two scenes the story goes on. What lies
+// around 4 is behind the sheet with the app. Also while a scene is held, scrolling turns the picture and moves it
+// up with the words.
 
 import { clamp, lerp, lookAt, mix3, mul, perspective, rgb, smooth } from './math.js';
 
 const DEG = Math.PI / 180;
+
+/** Per scene of the page, in its order: the part of the story it shows while it is held. */
+export const SCENES = [[0.42, 0.72], [1.25, 2.6], [3.25, 3.75], [5.25, 6.7], [7.25, 7.75], [8.25, 8.75]];
+/** The scene that `p` belongs to; the ways between two scenes are shared. */
+export const sceneOf = (p) => Math.max(0, SCENES.findLastIndex(([from], i) => i && p >= (SCENES[i - 1][1] + from) / 2));
 
 // at, target, yaw, pitch, size of what must be in the picture; `tall`: the same for upright screens.
 const CAMERA = [
@@ -18,19 +24,15 @@ const CAMERA = [
   { at: 2.75, t: [0, 8, 11], yaw: -2, pitch: 0, fit: [18, 13], tall: { fit: [14, 15] } },
   { at: 3.25, t: [1.2, 2.7, 1], yaw: -20, pitch: 26, fit: [23, 13], tall: { fit: [21, 17], pitch: 36, t: [0.4, 2, 1] } },
   { at: 3.75, t: [1.6, 3, 0.5], yaw: -4, pitch: 22, fit: [23, 13], tall: { fit: [21, 17], pitch: 32, t: [0.4, 2, 1] } },
-  { at: 4.25, t: [-3.4, 3.1, 0], yaw: -24, pitch: 15, fit: [16.5, 10], tall: { fit: [13.5, 13], pitch: 22, t: [-3.8, 2.8, 0] } },
-  { at: 4.7, t: [-2.6, 3.1, 0], yaw: -12, pitch: 13, fit: [16.5, 10], tall: { fit: [13.5, 13], pitch: 19, t: [-3.4, 2.8, 0] } },
   { at: 5.3, t: [1, 18, 0], yaw: -14, pitch: 20, fit: [138, 70], tall: { fit: [102, 128], pitch: 29, t: [0, 10, -16], yaw: -12 } },
   { at: 5.75, t: [1, 18, 0], yaw: -5, pitch: 17, fit: [138, 70], tall: { fit: [102, 128], pitch: 27, t: [0, 11, -16], yaw: -5 } },
   { at: 6.25, t: [1, 21, 0], yaw: 8, pitch: 10, fit: [136, 68], tall: { fit: [100, 110], pitch: 17, t: [0, 17, -16], yaw: 7 } },
   { at: 6.7, t: [1, 21, 0], yaw: 16, pitch: 8, fit: [132, 66], tall: { fit: [98, 106], pitch: 14, t: [0, 18, -16], yaw: 14 } },
   { at: 7.2, t: [4.6, 3.6, 0], yaw: 12, pitch: 17, fit: [29, 14], tall: { t: [0.4, 3, 0], fit: [23, 13], pitch: 22 } },
   { at: 7.75, t: [4.6, 3.6, 0], yaw: 4, pitch: 15, fit: [29, 14], tall: { t: [0.4, 3, 0], fit: [22, 12.5], pitch: 21 } },
-  { at: 8.25, t: [-1, 3.8, 15], yaw: -36, pitch: 12, fit: [31, 12], tall: { fit: [21, 17], yaw: -52, pitch: 15, t: [-1, 3.4, 15] } },
-  { at: 8.75, t: [1.6, 3.6, 15], yaw: -28, pitch: 10, fit: [31, 12], tall: { fit: [21, 17], yaw: -42, pitch: 13, t: [2, 3.2, 15] } },
-  { at: 9.25, t: [0.2, 3.5, 0], yaw: -10, pitch: 4, fit: [13, 9], tall: { fit: [9.8, 9.8] } },
-  { at: 10, t: [0.2, 3.5, 0], yaw: -3, pitch: 2, fit: [12, 8.6], tall: { fit: [9.4, 9.4] } },
-];
+  { at: 8.25, t: [0.2, 3.5, 0], yaw: -10, pitch: 4, fit: [13, 9], tall: { fit: [9.8, 9.8] } },
+  { at: 9, t: [0.2, 3.5, 0], yaw: -3, pitch: 2, fit: [12, 8.6], tall: { fit: [9.4, 9.4] } },
+].map((c) => ({ ...c, scene: sceneOf(c.at) }));
 
 const env = (e) => ({ ...e, ...Object.fromEntries(['horizon', 'zenith', 'shade', 'sunCol', 'sky', 'bounce', 'halo'].map((k) => [k, scaled(e[k])])) });
 const scaled = ([hex, power = 1]) => rgb(hex).map((c) => c * power);
@@ -51,6 +53,10 @@ const DUSK = env({
   horizon: ['#ffe1c6'], zenith: ['#9f9be0'], shade: ['#c4a3c6'], sunCol: ['#ffc78c', 1.2], sky: ['#b4bdf2', 0.6], bounce: ['#e0b8b4', 0.42],
   halo: ['#ff9d5c', 0.55], az: -66, el: 17, stars: 0, day: 1, shadow: 0.95,
 });
+const TWILIGHT = env({
+  horizon: ['#8a6fa6'], zenith: ['#3a3c86'], shade: ['#8f7fb8'], sunCol: ['#ff9f7a', 0.7], sky: ['#7a7cd0', 0.42], bounce: ['#7a5f94', 0.48],
+  halo: ['#ff8a5c', 0.35], az: -90, el: 14, stars: 0.3, day: 0.4, shadow: 0.92,
+});
 const NIGHT = env({
   horizon: ['#24336f'], zenith: ['#070c28'], shade: ['#7f8cc8'], sunCol: ['#8fa8ff', 0.42], sky: ['#4560c0', 0.26], bounce: ['#232f6a', 0.55],
   halo: ['#6d86ff', 0.05], az: -146, el: 40, stars: 0.9, day: 0, shadow: 0.9,
@@ -64,8 +70,8 @@ const MORNING = env({
   halo: ['#ffdca0', 0.45], az: -48, el: 30, stars: 0, day: 1, shadow: 0.93,
 });
 const LIGHT = [
-  [0, DAWN], [0.75, DAWN], [1.2, GREY], [1.75, GREY], [2.15, DAY], [4.6, DAY], [5.3, DUSK], [5.6, DUSK],
-  [6.1, NIGHT], [6.75, NIGHT], [7.1, STILL], [7.8, STILL], [8.15, MORNING], [10, MORNING],
+  [0, DAWN], [0.75, DAWN], [1.2, GREY], [1.75, GREY], [2.15, DAY], [4.6, DAY], [5.3, DUSK], [5.6, DUSK], [5.85, TWILIGHT],
+  [6.1, NIGHT], [6.75, NIGHT], [7.1, STILL], [7.8, STILL], [8.15, MORNING], [9, MORNING],
 ];
 
 const at = (list, p, pos) => {
@@ -107,7 +113,7 @@ export class View {
     if (tall) { a = { ...a, ...a.tall }; b = { ...b, ...b.tall }; }
     const fov = 28 * DEG, ty = Math.tan(fov / 2), aspect = w / h, tx = ty * aspect;
     const boxOf = (c) => {
-      const i = Math.min(boxes.length - 1, Math.floor(c.at)), [l, t, r, u] = boxes[i], y = this.shift[i] || 0;
+      const [l, t, r, u] = boxes[c.scene], y = this.shift[c.scene] || 0;
       return [l, t + y, r, u + y];
     };
     const boxA = boxOf(a), boxB = boxOf(b), box = (this.box = boxA.map((v, i) => lerp(v, boxB[i], k)));

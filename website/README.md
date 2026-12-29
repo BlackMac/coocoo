@@ -5,7 +5,7 @@ Hetzner Webhosting (Apache + PHP). The contents of `public/` are the document ro
 
 ```
 public/
-  index.php changelog.php impressum.php datenschutz.php 404.php
+  index.php setup.php good-to-know.php changelog.php impressum.php datenschutz.php 404.php
   .htaccess        pretty URLs, 404, HTTPS + bare-domain redirect, security headers (CSP), compression
   inc/             config.php (site URL, repo, legal data, fallback release, measured numbers),
                    bootstrap.php, layout.php, github.php (GitHub API + file cache), ua.php (OS → installer)
@@ -19,28 +19,34 @@ shots/             takes the screenshots of the app, with invented projects (dat
 
 ## The homepage and its 3D world
 
-The homepage is one story in ten scenes (`data-scene` in `index.php`), told by real text in the page.
+The homepage is one story in six scenes (`data-scene` in `index.php`), told by real text in the page.
 Behind it a fixed canvas shows one paper world; the scroll position moves the camera through it. The
 picture follows what Coocoo does: the ring of the logo is a coordinator, a bird is an agent, a small
-table is its own branch, the board is the Forum, a big device is a host, amber is the visitor's word or
-a question for the visitor. The page is one day: dawn, grey factory, noon, dusk, night, morning.
+table is its own branch, a big device is a host, amber is the visitor's word or a question for the
+visitor. The page is one day: dawn, grey factory, noon, dusk, night, morning.
 
-- **Early and short.** Who it is for, what it needs and what it is not stand on the first screen, real screens of the
-  app right below it. Between two scenes there is only as much way as the old words need to go and the new ones to come.
-- **Invented and real.** Invented projects are marked as such. The section “One real morning” is a real run; its times,
-  lines and cost come from Coocoo's own records of the agent that built the Feed.
+- **Little text.** The pictures and the app carry the page: one short heading and one or two short sentences for each,
+  about 270 words in all, labels and buttons included. The first screen is a heading, a sentence and a button, whole on
+  a phone (390 × 664) and a small laptop (1280 × 713). Before something new goes on the homepage, something else leaves it.
+- **Honest before the download.** Who it is for and what it needs stand above the download button at the end, which is
+  where every other “Download” leads. Approvals, reach, costs and limits are on `/good-to-know`, the steps on `/setup`.
+- **Old links** to parts that are gone go to what replaced them: the list is in `boot.js`.
+- **Scenes and story.** A scene of the page shows a part of the world's story while it is held (`SCENES` in `story.js`);
+  the assembly line comes apart and the night falls within one scene (`long` in `site.css`). The sheet with the app hides
+  the jump between team and fleet, so it always fills the screen.
+- **Invented projects** are marked as such.
 - **Screenshots of the app** (`assets/img/app-*.webp`) come from the built interface and a faked daemon:
   `(cd ui && npm ci && npm run build)`, then `node website/shots/shots.mjs <Chromium binary>`. Take them again when a
   release changes what they show.
 - **Scrolling always shows.** Every step of 100 px (a small swipe, one notch of a wheel) must visibly move
   something in its direction, at every place of the page. The first screen scrolls like any page. The others are held
-  for 50svh, and meanwhile `main.js` moves the words and the picture up (`DRIFT`), the camera turns, and belt and
+  for 50svh or 120svh, and meanwhile `main.js` moves the words and the picture up (`DRIFT`), the camera turns, and belt and
   birds are driven on. Without 3D the page scrolls as usual. After changes to heights, camera or timing run
   `node world/scroll-check.mjs http://127.0.0.1:8080/ <Chromium binary>`, once more with `1440 900`: it lists the
   steps that change next to nothing, and should find none.
 - **Three files.** `boot.js` runs before the first paint and sets `html.live` when WebGL2 is there and
   neither reduced motion nor data saver is on. `world.js` draws. `site.js` is everything else (the question to
-  answer, tabs, copy buttons), also without 3D.
+  answer, copy buttons), also without 3D.
 - **Without 3D** (no WebGL, no JavaScript, reduced motion, data saver, a lost context, or a device that is too
   slow) every scene shows a still picture of the same world, `assets/img/scene-<n>-{wide,tall}.webp`.
 - **No library.** The renderer is about 400 lines of WebGL2: instanced meshes built in code, one shadow map,
@@ -53,7 +59,7 @@ a question for the visitor. The page is one day: dawn, grey factory, noon, dusk,
   low by the way that is left, with a stripe above. Let the scrolling come to rest first; what is really on the screen
   shows a grab of the X display.
 - **For tests:** `?3d` uses 3D also with a software renderer and never gives up; `?3d&capture` draws only on
-  request, `coocooWorld.draw(5.5, 4)` shows scene 5 at half its way after 4 seconds of flight,
+  request, `coocooWorld.draw(5.5, 4)` shows the story at 5.5 after 4 seconds of flight,
   `coocooWorld.frame()` the current scroll position, always at the same moment.
   `coocooStats()` returns draw calls, triangles and the time spent in JavaScript.
 
@@ -81,7 +87,7 @@ a page never waits on GitHub more than once. Unauthenticated, GitHub allows 60 r
 per IP, which the cache stays well below. A token is optional: set `COOCOO_GITHUB_TOKEN` on the
 server; never commit it.
 
-On each release, update `fallback_release` in `inc/config.php`. What the homepage says must be true of
+On each release, update `fallback_release` in `inc/config.php`. What the site says must be true of
 the latest normal release, which is what it offers. `stats` there is measured with the released
 `coocoo` binary and an empty `COOCOO_HOME`: `VmRSS` in `/proc/<pid>/status` after 45 idle seconds,
 then the CPU ticks (`/proc/<pid>/stat`, fields 14 and 15) over another 30.

@@ -74,11 +74,19 @@ function page_head(array $page): void
 <nav class="top" aria-label="Main">
   <a class="brand" href="/"><svg aria-hidden="true"><use href="#logo"/></svg>Coocoo</a>
   <div class="links">
-    <a href="/#gain">What you gain</a><a href="/#after">For experts</a><a href="/#facts">Good to know</a><a href="/#start">Get started</a><a href="/changelog">Changelog</a>
+    <a href="/setup">Set it up</a><a href="/good-to-know">Good to know</a><a href="/changelog">Changelog</a>
     <a href="<?= e(repo_url()) ?>">GitHub<?php if ($showStars): ?> <span class="star">★ <?= e(fmt_count((int) $stars)) ?></span><?php endif ?></a>
   </div>
   <a class="btn small" href="/#download">Download</a>
 </nav>
+<?php
+}
+
+/** On a phone, which cannot run Coocoo, the way to the download is a link sent to the computer. */
+function download_button(array $download): void
+{
+    ?>
+<a class="btn primary" href="<?= e($download['href']) ?>" <?= $download['installer'] ? 'data-download' : 'data-share' ?>><span data-label-text><?= e($download['label']) ?></span></a>
 <?php
 }
 
@@ -95,7 +103,7 @@ function foot(): void
   <a class="brand" href="/"><svg aria-hidden="true"><use href="#logo"/></svg>Coocoo</a>
   <span>MIT licence. Made by <a href="<?= e(site('legal')['website']) ?>">YuzuHub</a> in Düsseldorf.</span>
   <div class="r">
-    <a href="/changelog">Changelog</a><a href="<?= e(repo_url()) ?>">GitHub</a><a href="/impressum">Impressum</a><a href="/datenschutz">Datenschutz</a>
+    <a href="/setup">Set it up</a><a href="/good-to-know">Good to know</a><a href="/changelog">Changelog</a><a href="<?= e(repo_url()) ?>">GitHub</a><a href="/impressum">Impressum</a><a href="/datenschutz">Datenschutz</a>
   </div>
 </footer>
 <?php
