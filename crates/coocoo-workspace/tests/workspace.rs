@@ -703,6 +703,44 @@ async fn fs_upload_and_read_in_chunks() {
     }
     assert!(!e.root.join("out").exists());
 
+    // Nor does a link that lies there already lead an upload out of it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = e.root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let (secret, part) = (outside.join("secret"), outside.join(".f.coocoo-upload"));
+        let untouched = || assert_eq!((std::fs::read(&secret).unwrap(), std::fs::read(&part).unwrap()), (b"old".to_vec(), b"old".to_vec()));
+        std::fs::write(&secret, "old").unwrap();
+        std::fs::write(&part, "old").unwrap();
+        let send = |name: &str, offset: u64, done: bool| {
+            let params = json!({ "root": dir, "path": format!("{root}/{name}"), "offset": offset, "data": b64.encode(b"new"), "done": done, "overwrite": true });
+            e.ws.dispatch("fs.upload", params)
+        };
+        // At the start, and what follows goes on in the file that took its place.
+        symlink(&secret, dir.join(".begin.coocoo-upload")).unwrap();
+        send("begin", 0, false).await.unwrap();
+        send("begin", 3, true).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("begin")).unwrap(), b"newnew");
+        // In place of the partial file between two chunks.
+        send("swap", 0, false).await.unwrap();
+        std::fs::remove_file(dir.join(".swap.coocoo-upload")).unwrap();
+        symlink(&secret, dir.join(".swap.coocoo-upload")).unwrap();
+        assert_eq!(send("swap", 3, true).await.unwrap_err().code, "conflict");
+        // In place of the folder, for a later chunk and for giving up.
+        symlink(&outside, dir.join("a/out")).unwrap();
+        assert_eq!(send("a/out/f", 3, true).await.unwrap_err().code, "conflict");
+        let cancel = |name: &str| e.ws.dispatch("fs.uploadCancel", json!({ "root": dir, "path": format!("{root}/{name}") }));
+        assert_eq!(cancel("a/out/f").await.unwrap_err().code, "conflict");
+        cancel("swap").await.unwrap();
+        cancel("a/missing/f").await.unwrap();
+        // The target itself: the link is replaced, not what it leads to.
+        symlink(&secret, dir.join("target")).unwrap();
+        send("target", 0, true).await.unwrap();
+        assert!(std::fs::symlink_metadata(dir.join("target")).unwrap().is_file());
+        untouched();
+    }
+
     // Reading in chunks: `size` is the whole file, an offset past the end reads nothing.
     std::fs::write(&target, b"0123456789").unwrap();
     let first: Value = call(&e.ws, "fs.read", json!({ "path": target, "length": 4 })).await;

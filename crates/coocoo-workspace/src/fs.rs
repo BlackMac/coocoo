@@ -197,17 +197,43 @@ impl Target {
         Ok(Self { path: target, part, folders })
     }
 
-    /// Creates the missing folders. One that is a link is refused: it may lead out of `root`.
-    fn create_folders(&self) -> ApiResult<()> {
+    /// Refuses a folder that is a link, as it may lead out of `root`. `create`: makes the missing ones.
+    fn check_folders(&self, create: bool) -> ApiResult<()> {
         for folder in &self.folders {
             match std::fs::symlink_metadata(folder) {
                 Ok(m) if m.is_dir() => {}
                 Ok(m) if m.is_symlink() => return Err(ApiError::conflict(format!("{} is a link, not a folder", folder.display()))),
                 Ok(_) => return Err(ApiError::conflict(format!("{} exists and is not a folder", folder.display()))),
-                Err(_) => std::fs::create_dir(folder).map_err(|e| io_err(e, folder))?,
+                Err(_) if create => std::fs::create_dir(folder).map_err(|e| io_err(e, folder))?,
+                Err(_) => break,
             }
         }
         Ok(())
+    }
+
+    /// A new partial file. What lies there under its name goes first: a link would lead elsewhere.
+    fn create_part(&self) -> ApiResult<File> {
+        self.remove_part()?;
+        OpenOptions::new().write(true).create_new(true).open(&self.part).map_err(|e| io_err(e, &self.part))
+    }
+
+    /// The partial file to go on with; `None` when there is none, or something else in its place.
+    fn open_part(&self) -> Option<File> {
+        let mut options = OpenOptions::new();
+        options.append(true);
+        // Never through a link, and without waiting for a reader of a pipe.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        options.open(&self.part).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
+    }
+
+    fn remove_part(&self) -> ApiResult<()> {
+        match std::fs::remove_file(&self.part) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_err(e, &self.part)),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -242,11 +268,12 @@ pub(crate) async fn upload(p: UploadParams) -> ApiResult<Uploaded> {
             ApiError::conflict(format!("the upload of {name} was interrupted; start it again"))
         };
         let mut file = if p.offset == 0 {
-            to.create_folders()?;
+            to.check_folders(true)?;
             check_target(target, p.overwrite)?;
-            File::create(part).map_err(|e| io_err(e, part))?
+            to.create_part()?
         } else {
-            let file = OpenOptions::new().append(true).open(part).map_err(|_| interrupted())?;
+            to.check_folders(false)?;
+            let file = to.open_part().ok_or_else(interrupted)?;
             if file.metadata().map_err(|e| io_err(e, part))?.len() != p.offset {
                 return Err(interrupted());
             }
@@ -255,19 +282,21 @@ pub(crate) async fn upload(p: UploadParams) -> ApiResult<Uploaded> {
         file.write_all(&bytes).map_err(|e| io_err(e, part))?;
         let size = p.offset + bytes.len() as u64;
         if p.done {
-            file.sync_all().map_err(|e| io_err(e, part))?;
-            drop(file);
             // Checked again: the target may have appeared since the first chunk.
             let replaced = match check_target(target, p.overwrite) {
                 Ok(m) => m,
                 Err(err) => {
-                    let _ = std::fs::remove_file(part);
+                    drop(file);
+                    let _ = to.remove_part();
                     return Err(err);
                 }
             };
             if let Some(m) = replaced {
-                std::fs::set_permissions(part, m.permissions()).map_err(|e| io_err(e, part))?;
+                file.set_permissions(m.permissions()).map_err(|e| io_err(e, part))?;
             }
+            file.sync_all().map_err(|e| io_err(e, part))?;
+            drop(file);
+            // Replaces a link at the target, too, instead of writing to where it leads.
             std::fs::rename(part, target).map_err(|e| io_err(e, target))?;
         }
         Ok(Uploaded { size })
@@ -277,10 +306,10 @@ pub(crate) async fn upload(p: UploadParams) -> ApiResult<Uploaded> {
 
 /// Removes the partial file of an upload that is given up.
 pub(crate) async fn upload_cancel(path: &str, root: Option<&str>) -> ApiResult<()> {
-    let part = Target::new(path, root)?.part;
-    blocking(move || match std::fs::remove_file(&part) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_err(e, &part)),
-        _ => Ok(()),
+    let to = Target::new(path, root)?;
+    blocking(move || {
+        to.check_folders(false)?;
+        to.remove_part()
     })
     .await
 }
