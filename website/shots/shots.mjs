@@ -1,6 +1,6 @@
 // Takes the screenshots of the app (public/assets/img/app-*.webp): the built interface with the invented fleet of data.mjs.
 // (cd ui && npm ci && npm run build), then: node shots.mjs <Chromium binary> [<built interface>]; needs ImageMagick.
-// The built interface is ui/dist unless given; one without the Feed gets no pictures of it. No daemon runs.
+// The built interface is ui/dist unless given. No daemon runs.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -93,11 +93,7 @@ const DESKTOP = { viewport: { width: 1360, height: 850 }, deviceScaleFactor: 2 }
 const PHONE = { viewport: { width: 390, height: 780 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true };
 const SHOTS = [
   ['app-overview', DESKTOP, '#/', 'Merge the pull request'],
-  ['app-changes', DESKTOP, '#/a/laptop/checkout', 'isPlanId(planId)'],
   ['app-phone-needs', PHONE, '#/', 'Merge the pull request'],
-  ['app-phone-chat', PHONE, '#/a/laptop/photo-lead', 'One thing is left for you'],
-  ['app-feed', DESKTOP, '#/feed', 'Guests can move'],
-  ['app-phone-feed', PHONE, '#/feed', 'Guests can move'],
 ];
 // The interface asks for Inter and JetBrains Mono, which this computer may not have: the homepage does.
 const FONTS = [['Inter', 'Inter-4.1-latin'], ['JetBrains Mono', 'JetBrainsMono-2.304-latin']]
@@ -118,11 +114,6 @@ try {
     await page.goto(`${origin}/#token=example`);
     await page.addStyleTag({ content: FONTS });
     await page.getByText('Needs you').first().waitFor();
-    if (hash === '#/feed' && !(await page.locator('a[href="#/feed"]').count())) {
-      console.error(`${name}: this interface has no Feed, picture left as it is`);
-      await context.close();
-      continue;
-    }
     await page.evaluate((h) => (location.hash = h), hash);
     await page.getByText(text).last().waitFor();
     await page.evaluate(() => document.fonts.ready);

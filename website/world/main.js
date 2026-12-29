@@ -4,7 +4,7 @@
 
 import { Engine } from './engine.js';
 import { clamp, lerp, smooth } from './math.js';
-import { View } from './story.js';
+import { SCENES, View, sceneOf } from './story.js';
 import { GATES, World } from './world.js';
 
 const root = document.documentElement;
@@ -16,7 +16,6 @@ const capture = query.has('capture');
 // While a scene is held, its words and its picture still go up by this share of the screen. Nothing on the
 // page may stand still under a scrolling finger: check with scroll-check.mjs after changes here.
 const DRIFT = { wide: 0.24, tall: 0.21 };
-const START = 0.42, LEAVE = 0.72; // of the story, at the top of the page and when the first screen is gone
 
 const LEVELS = [
   { ratio: 2, shadow: 2048, taps: 9 },
@@ -28,10 +27,9 @@ const LEVELS = [
 
 function start() {
   const scenes = [...document.querySelectorAll('[data-scene]')].map((el) => ({ el, pin: el.querySelector('.pin'), copy: el.querySelector('.copy'), extra: [...el.querySelectorAll('[data-fade]')], parts: [], top: 0, height: 1, hold: 0, from: 0, to: 1, offset: 0, shown: -1 }));
-  const strip = document.querySelector('[data-spark]');
   const card = document.querySelector('[data-need]');
   const sheets = [...document.querySelectorAll('.sheet')];
-  const labels = [...document.querySelectorAll('[data-label]')].map((el) => ({ el, at: Number(el.dataset.at), name: el.dataset.label, on: false }));
+  const labels = [...document.querySelectorAll('[data-label]')].map((el) => ({ el, at: Number(el.dataset.at), scene: sceneOf(Number(el.dataset.at) + 0.5), name: el.dataset.label, on: false }));
   const pause = document.querySelector('[data-pause]');
   const small = Math.min(screen.width, screen.height) < 700;
 
@@ -63,6 +61,7 @@ function start() {
       s.height = r.height;
       s.hold = i && getComputedStyle(s.pin).position === 'sticky' ? Math.max(1, r.height - seen) : 0;
       s.first = !i || !s.el.previousElementSibling?.matches('.scene'); // comes up from under a sheet
+      s.last = !s.el.nextElementSibling?.matches('.scene'); // goes under one
     }
     // The way from one scene to the next is shared; where a sheet lies between them, each has its own.
     for (const [i, s] of scenes.entries()) {
@@ -75,7 +74,7 @@ function start() {
     const boxes = scenes.map(({ el, pin: held, copy }, i) => {
       const pin = held.getBoundingClientRect(), c = copy.getBoundingClientRect();
       scenes[i].parts = [...copy.children, ...el.querySelectorAll('.cue')].map((e) => { const r = e.getBoundingClientRect(); return { e, top: r.top - pin.top, h: r.height, cut: null }; });
-      if (!tall) return [Math.min(c.right - pin.left + w * 0.055, w * 0.56), seen * 0.13, w * 0.98, seen * 0.94];
+      if (!tall) return [Math.min(c.right - pin.left + w * 0.04, w * 0.56), seen * 0.13, w * 0.98, seen * 0.94];
       const low = [...el.querySelectorAll('[data-low]')].map((e) => e.getBoundingClientRect()).find((r) => r.height);
       const top = c.bottom - pin.top, bottom = low ? low.top - pin.top : seen * 0.97;
       if (!scenes[i].hold) return [w * 0.03, top, w * 0.97, Math.max(pin.height * 0.97, top + seen * 0.3)]; // reaches over the edge: there is more
@@ -96,15 +95,15 @@ function start() {
   /** Scroll position → position in the story. */
   function read() {
     const y = scrollY;
-    let v = START;
+    let v = SCENES[0][0];
     for (const [i, s] of scenes.entries()) {
-      const held = s.top + s.hold;
+      const held = s.top + s.hold, [from, to] = SCENES[i], next = SCENES[i + 1]?.[0] ?? to;
       if (i && y < s.from) break;
-      if (!i) v = lerp(START, LEAVE, clamp(y / s.to));
-      else if (y < s.top) v = i + lerp(s.first ? 0.2 : 0, 0.25, (y - s.from) / (s.top - s.from));
-      else if (!s.hold) v = i + 0.25 + 0.5 * clamp((y - s.top) / s.height);
-      else if (y < held) v = i + 0.25 + (0.5 * (y - s.top)) / s.hold;
-      else v = i + clamp(0.75 + (0.25 * (y - held)) / (s.to - held), 0, 0.9999);
+      if (!i) v = lerp(from, to, clamp(y / s.to));
+      else if (y < s.top) v = lerp(s.first ? from - 0.05 : (SCENES[i - 1][1] + from) / 2, from, (y - s.from) / (s.top - s.from));
+      else if (!s.hold) v = lerp(from, to, clamp((y - s.top) / s.height));
+      else if (y < held) v = lerp(from, to, (y - s.top) / s.hold);
+      else v = lerp(to, s.last ? to + 0.25 : (to + next) / 2, clamp((y - held) / (s.to - held)));
     }
     goal = v;
     const drift = seen * (view.tall ? DRIFT.tall : DRIFT.wide);
@@ -131,16 +130,10 @@ function start() {
 
   const SPOTS = {
     line: (i) => [GATES[i], 7.4, 15],
-    spark: () => [world.spark[0], world.spark[1] + 0.9, world.spark[2]],
     coordinator: () => [0, 6.6, 0],
     agent: () => [2.35, 3.6, 7.2],
     app: () => [7.3, 8.6, -4.6],
-    forum: () => [-7.4, 6, -4.4],
-    laptop: () => (view.tall ? [0, 25, -30] : [0, 44, -34]),
-    desktop: () => [world.map.tower[0], 58, world.map.tower[1]],
-    server: () => [world.map.server[0], 32, world.map.server[1]],
     you: () => [world.map.fleet[0], 14, world.map.fleet[2]],
-    improver: () => [clamp(world.scan ?? 0) * 33.5 - 19, 8.2, 15],
   };
 
   const shownAt = (i) => {
@@ -178,10 +171,10 @@ function start() {
       const [name, n] = l.name.split(':');
       const [x, y, z] = SPOTS[name](Number(n));
       const [sx, sy] = view.project(x, y, z);
-      const half = l.el.offsetWidth / 2 + 8, left = half + (view.tall ? 0 : view.boxes[l.at][0]), top = view.boxes[l.at][1] + view.shift[l.at] + 22;
+      const half = l.el.offsetWidth / 2 + 8, left = half + (view.tall ? 0 : view.boxes[l.scene][0]), top = view.boxes[l.scene][1] + view.shift[l.scene] + 22;
       l.el.style.transform = `translate(${clamp(sx, left, Math.max(left, w - half)).toFixed(1)}px, ${Math.max(sy, view.tall ? top : 90).toFixed(1)}px) translate(-50%, -100%)`;
     }
-    const dark = p > 5.92 && p < 7.96;
+    const dark = p > 5.82 && p < 7.96;
     if (dark !== night) { night = dark; root.dataset.sky = dark ? 'night' : 'day'; }
   }
 
@@ -190,9 +183,6 @@ function start() {
   function draw(dt) {
     // Together with drawing: a canvas is blank after a change of its size.
     if (resized) { resized = false; size(); }
-    if (p < 1 && strip) {
-      world.origin = place(strip);
-    }
     if (p > 6.9 && p < 8.1 && card && !card.hidden) world.card = place(card);
     view.nudge = world.answer && p < 7.9 ? smooth(0.5, 1.4, world.wake) * 0.9 : 0;
     view.frame(p, time);
@@ -269,7 +259,7 @@ function start() {
     if (lost) return;
     lost = true;
     cancelAnimationFrame(raf);
-    const i = Math.floor(goal), at = scenes[i];
+    const at = scenes[sceneOf(goal)];
     const near = at && scrollY + seen > at.top && scrollY < at.top + at.height;
     root.classList.remove('live', 'ready');
     delete root.dataset.sky;
@@ -310,11 +300,7 @@ function start() {
     // The birds are in the air when the curtain rises.
     p = goal;
     for (let i = 0; i < 24; i++) step(0.05);
-    if (!capture) {
-      setTimeout(() => { world.launched = time; }, 1000); // with the dot on the example, see .strip in site.css
-      return wake();
-    }
-    world.launched = 0;
+    if (!capture) return wake();
     window.coocooWorld = {
       /** Draws the story at `at`, after `seconds` of flight. */
       draw(at, seconds = 4, answer) {
@@ -330,7 +316,6 @@ function start() {
       frame(moment = 60) {
         read();
         p = goal;
-        world.travel = 0;
         world.sparkSet = false;
         for (const b of world.flock) Object.assign(b, { started: false, yaw: 0, pitch: 0, roll: 0, vx: 0, vy: 0, vz: 1, power: 0.5, beat: b.a * 6.28 });
         time = moment - 1.5;

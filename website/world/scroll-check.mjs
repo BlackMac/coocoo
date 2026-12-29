@@ -29,7 +29,6 @@ await eye.evaluate(() => {
 
 await page.goto(`${url}?3d&capture`);
 await page.waitForFunction(() => window.coocooWorld);
-await page.waitForTimeout(3200); // the sentence is typed
 const { end, plain } = await page.evaluate(() => ({
   end: document.documentElement.scrollHeight - innerHeight,
   plain: [...document.querySelectorAll('.sheet')].map((e) => { const r = e.getBoundingClientRect(); return [r.top + scrollY, r.bottom + scrollY - innerHeight]; }),
@@ -41,7 +40,7 @@ for (let y = 0; y <= end; y += STEP) {
   const now = await page.evaluate((top) => {
     scrollTo({ top, behavior: 'instant' });
     const at = coocooWorld.frame(), words = {};
-    document.querySelectorAll('h1, h2, h3, li, dt, dd, .say, .tech, .strip, .lead, .phone, .cta, .meta').forEach((e, i) => {
+    document.querySelectorAll('h1, h2, h3, .say, .lead, .phone, .cta, .meta').forEach((e, i) => {
       const r = e.getBoundingClientRect();
       if (r.bottom < 60 || r.top > innerHeight || !r.height) return;
       let seen = 1;

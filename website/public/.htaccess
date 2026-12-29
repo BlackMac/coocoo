@@ -26,7 +26,7 @@ AddDefaultCharset utf-8
   RewriteRule (^|/)\.(?!well-known/) - [F,L]
 
   # /changelog.php → /changelog
-  RewriteCond %{THE_REQUEST} \s/+(changelog|impressum|datenschutz)\.php[\s?] [NC]
+  RewriteCond %{THE_REQUEST} \s/+(setup|good-to-know|changelog|impressum|datenschutz)\.php[\s?] [NC]
   RewriteRule ^ /%1 [R=301,L]
   # /index.php → /
   RewriteCond %{THE_REQUEST} \s/+index\.php[\s?] [NC]
@@ -36,7 +36,7 @@ AddDefaultCharset utf-8
   RewriteRule ^install\.sh$ https://raw.githubusercontent.com/BlackMac/coocoo/master/install.sh [R=302,L]
 
   # Pretty URLs
-  RewriteRule ^(changelog|impressum|datenschutz)/?$ $1.php [L]
+  RewriteRule ^(setup|good-to-know|changelog|impressum|datenschutz)/?$ $1.php [L]
 </IfModule>
 
 <IfModule mod_headers.c>
