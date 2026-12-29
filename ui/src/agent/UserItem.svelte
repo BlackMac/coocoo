@@ -3,7 +3,9 @@
   import { ChevronLeft, ChevronRight, Image as ImageIcon, MousePointerClick } from '../lib/icons';
   import { bytes } from '../lib/format';
   import { files, loadAgentImage } from '../lib/files.svelte';
+  import { splitAttached, type Attached } from '../lib/attached';
   import Dialog from '../components/Dialog.svelte';
+  import FileChip from '../components/FileChip.svelte';
 
   // `pending`/`failed`: a provisional prompt from the outbox (fleet.sendPrompt), not yet in omp's
   // transcript; `failed` is the error shown with Retry/Edit/Discard. Its images come as data URLs
@@ -52,29 +54,31 @@
     step(e.key === 'ArrowLeft' ? -1 : 1);
   }
 
-  /** Text split into plain runs and design-mode element blocks (see Composer.buildMessage). */
-  type Part = { kind: 'text'; text: string } | { kind: 'element'; selector: string; body: string };
+  /** Text split into plain runs, attached files and design-mode element blocks (see Composer.buildMessage). */
+  type Part = { kind: 'text'; text: string } | { kind: 'files'; files: Attached[] } | { kind: 'element'; selector: string; body: string };
 
   const ELEMENT = /<selected-element url="[^"]*" selector="([^"]*)">\n?([\s\S]*?)\n?<\/selected-element>/g;
   const LONG = 900;
 
   const parts = $derived.by<Part[]>(() => {
     const out: Part[] = [];
+    const say = (s: string) => {
+      for (const p of splitAttached(s)) out.push(typeof p === 'string' ? { kind: 'text', text: p } : { kind: 'files', files: p });
+    };
     let last = 0;
     for (const m of text.matchAll(ELEMENT)) {
-      const before = text.slice(last, m.index).trim();
-      if (before) out.push({ kind: 'text', text: before });
+      say(text.slice(last, m.index));
       out.push({ kind: 'element', selector: m[1], body: m[2] });
       last = m.index + m[0].length;
     }
-    const rest = text.slice(last).trim();
-    if (rest) out.push({ kind: 'text', text: rest });
+    say(text.slice(last));
     return out;
   });
 
   let expanded = $state(false);
   let openEl = $state<Record<number, boolean>>({});
-  const long = $derived(text.length > LONG && parts.length === 1);
+  const written = $derived(parts.filter((p) => p.kind !== 'files'));
+  const long = $derived(written.length === 1 && written[0].kind === 'text' && written[0].text.length > LONG);
 </script>
 
 <svelte:window {onkeydown} />
@@ -103,6 +107,10 @@
     {#each parts as p, i (i)}
       {#if p.kind === 'text'}
         <div class="txt" class:clamp={long && !expanded}>{p.text}</div>
+      {:else if p.kind === 'files'}
+        <div class="files">
+          {#each p.files as f (f.path)}<FileChip name={f.name} size={f.size} count={f.count} title={f.path} />{/each}
+        </div>
       {:else}
         <button class="el" onclick={() => (openEl[i] = !openEl[i])} aria-expanded={!!openEl[i]}>
           <MousePointerClick size={12} /><span class="mono ellipsis">{p.selector}</span>
@@ -192,6 +200,12 @@
     line-clamp: 10;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }
+  .files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
   }
   .el {
     display: inline-flex;

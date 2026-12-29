@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import type { Attachment } from 'svelte/attachments';
   import { X } from '../lib/icons';
 
   let {
@@ -7,6 +8,7 @@
     width = 480,
     fill = false,
     onclose,
+    drop,
     children,
     actions,
     footer,
@@ -16,6 +18,8 @@
     /** Take the whole window (viewers for images and mocks); `width` is ignored. */
     fill?: boolean;
     onclose: () => void;
+    /** Takes files dropped anywhere while the dialog is open (`fileDrop`). */
+    drop?: Attachment<HTMLElement>;
     children: Snippet;
     /** Buttons in the header, left of Close. */
     actions?: Snippet;
@@ -75,7 +79,7 @@
 
 <div class="anchor">
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="overlay" class:fill bind:this={overlay} onmousedown={(e) => e.target === e.currentTarget && onclose()} {onkeydown}>
+  <div class="overlay" class:fill bind:this={overlay} {@attach drop} onmousedown={(e) => e.target === e.currentTarget && onclose()} {onkeydown}>
     <div class="dialog" role="dialog" aria-modal="true" aria-label={title} tabindex="-1" style:max-width={fill ? null : `${width}px`} bind:this={box}>
       <header>
         <h2 class="ellipsis">{title}</h2>

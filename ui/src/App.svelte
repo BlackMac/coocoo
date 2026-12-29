@@ -29,6 +29,7 @@
   import ForumView from './views/ForumView.svelte';
   import SettingsView from './views/SettingsView.svelte';
    import { track } from './lib/track';
+  import { guardDrops } from './lib/drop';
   import { introduce } from './lib/intro.svelte';
   import { resumeNotifications } from './lib/notify.svelte';
   import { INTRODUCTIONS } from './introductions';
@@ -40,6 +41,8 @@
   const FeedView = () => import('./views/FeedView.svelte');
   const ImproverView = () => import('./views/ImproverView.svelte');
   const VibeView = () => import('./views/VibeView.svelte');
+
+  guardDrops(() => ui.toast('info', 'Nothing was uploaded', 'Drop files on a chat, on its Files tab or on “New agent”.'));
 
   const endpoint = resolveEndpoint();
   let token = $state(endpoint.token);

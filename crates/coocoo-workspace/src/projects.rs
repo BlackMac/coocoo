@@ -200,8 +200,9 @@ struct FsReadParams {
 }
 
 #[derive(Deserialize)]
-struct FsPathParams {
+struct FsCancelParams {
     path: String,
+    root: Option<String>,
 }
 
 /// Emit `project.updated` only when something visible changed, or always.
@@ -328,7 +329,8 @@ impl Workspace {
             }
             "fs.upload" => ok(fs::upload(params(p)?).await?),
             "fs.uploadCancel" => {
-                fs::upload_cancel(&params::<FsPathParams>(p)?.path).await?;
+                let p: FsCancelParams = params(p)?;
+                fs::upload_cancel(&p.path, p.root.as_deref()).await?;
                 ok(json!({}))
             }
             _ => Err(ApiError::unknown_method(method)),

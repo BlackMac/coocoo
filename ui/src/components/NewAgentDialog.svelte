@@ -1,14 +1,19 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { fleet } from '../lib/fleet.svelte';
+  import { fleet, key } from '../lib/fleet.svelte';
   import ModelPicker from './ModelPicker.svelte';
   import { router } from '../lib/router.svelte';
-  import { ui, type ImageChip } from '../lib/ui.svelte';
+  import { ui, type Draft } from '../lib/ui.svelte';
   import type { ModelInfo } from '../lib/protocol';
-  import { imageFiles, onImagePaste, readImage, type PickedImage } from '../lib/images';
+  import { attach } from '../lib/attach';
+  import { fileDrop } from '../lib/drop';
+  import { bytes } from '../lib/format';
+  import { pasted, pickedFiles } from '../lib/upload';
   import Dialog from './Dialog.svelte';
+  import DropHint from './DropHint.svelte';
+  import FileChip from './FileChip.svelte';
   import ImageThumbs from './ImageThumbs.svelte';
-  import { GitBranch, Image } from '../lib/icons';
+  import { GitBranch } from '../lib/icons';
 
   let { hostId, projectId }: { hostId?: string; projectId?: string } = $props();
 
@@ -27,10 +32,9 @@
   let customHost = $state(untrack(() => hostId ?? fleet.homeId));
   let cwd = $state('');
   let title = $state('');
-  let prompt = $state('');
-  let images = $state<ImageChip[]>([]);
+  /** The first message. */
+  let draft = $state<Draft>({ text: '', images: [], elements: [], files: [] });
   let dragOver = $state(false);
-  let imageSeq = 0;
   let worktree = $state(false);
   let branch = $state('');
   let base = $state('');
@@ -60,16 +64,21 @@
     refreshModels(host);
   });
 
-  const add = (im: PickedImage) => images.push({ id: ++imageSeq, name: im.name, image: im.image });
-  const addFiles = (files: File[]) => files.forEach((f) => void readImage(f).then((im) => im && add(im)));
-  const onpaste = (e: ClipboardEvent) => onImagePaste(e, add);
-  const thumbs = $derived(images.map((im) => ({ key: String(im.id), name: im.name, src: `data:${im.image.mimeType};base64,${im.image.data}` })));
+  const onpaste = (e: ClipboardEvent) => {
+    const files = pasted(e);
+    if (files) void attach(draft, files);
+  };
+  const thumbs = $derived(draft.images.map((im) => ({ key: String(im.id), name: im.name, src: `data:${im.image.mimeType};base64,${im.image.data}` })));
 
   async function create(e?: SubmitEvent) {
     e?.preventDefault();
     if (busy) return;
     if (!project && !cwd.trim()) return ui.toast('error', 'Pick a project or enter a directory');
     busy = true;
+    const text = draft.text.trim();
+    const images = $state.snapshot(draft.images);
+    // Files need an agent to go to: its chat uploads them, then sends the message.
+    const later = draft.files.length > 0;
     try {
       const wt = worktree && isGit ? (branch.trim() || base.trim() ? { branch: branch.trim() || undefined, base: base.trim() || undefined } : true) : undefined;
       const a = await fleet.call(
@@ -78,8 +87,9 @@
           projectId: project?.id,
           cwd: project ? undefined : cwd.trim(),
           title: title.trim() || undefined,
-          prompt: prompt.trim() || undefined,
-          images: images.length ? $state.snapshot(images).map((i) => i.image) : undefined,
+          prompt: (!later && text) || undefined,
+          task: (later && text) || undefined,
+          images: !later && images.length ? images.map((i) => i.image) : undefined,
           worktree: wt,
           model: model || undefined,
           thinking: thinking || undefined,
@@ -88,8 +98,13 @@
         60_000,
       );
       fleet.agents[`${a.hostId}:${a.id}`] = a;
+      if (later) {
+        const k = key(a.hostId, a.id);
+        ui.drafts[k] = draft;
+        ui.sendDraft = k;
+      }
       // Shown at once while omp starts; its `user` item replaces it.
-      if (prompt.trim() || images.length) fleet.noteSent(a.hostId, a.id, prompt.trim(), $state.snapshot(images));
+      else if (text || images.length) fleet.noteSent(a.hostId, a.id, text, images);
       ui.submitDialog();
       router.go({ name: 'agent', host: a.hostId, id: a.id });
     } catch (err) {
@@ -107,26 +122,13 @@
   }
 </script>
 
-<Dialog title="New agent" width={560} onclose={() => (ui.dialog = null)}>
-  <form
-    class="form"
-    id="new-agent"
-    onsubmit={create}
-    ondragover={(e) => {
-      if (!e.dataTransfer?.types.includes('Files')) return;
-      e.preventDefault();
-      dragOver = true;
-    }}
-    ondragleave={(e) => {
-      if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) dragOver = false;
-    }}
-    ondrop={(e) => {
-      if (!e.dataTransfer?.types.includes('Files')) return;
-      e.preventDefault();
-      dragOver = false;
-      addFiles(imageFiles(e.dataTransfer.files));
-    }}
-  >
+<Dialog
+  title="New agent"
+  width={560}
+  onclose={() => (ui.dialog = null)}
+  drop={fileDrop({ over: (at) => (dragOver = !!at), drop: (files) => void attach(draft, files) })}
+>
+  <form class="form" id="new-agent" onsubmit={create}>
     <div class="row2">
       <label class="field">
         <span>Project</span>
@@ -163,9 +165,16 @@
       <label class="field">
         <span>Task</span>
         <!-- svelte-ignore a11y_autofocus -->
-        <textarea class="textarea" rows="5" bind:value={prompt} {onkeydown} {onpaste} placeholder="What should the agent do? (optional — you can prompt later)" autofocus></textarea>
+        <textarea class="textarea" rows="5" bind:value={draft.text} {onkeydown} {onpaste} placeholder="What should the agent do? (optional — you can prompt later)" autofocus></textarea>
       </label>
-      <ImageThumbs images={thumbs} onpick={addFiles} onremove={(key) => (images = images.filter((im) => String(im.id) !== key))} />
+      {#if draft.files.length}
+        <div class="files">
+          {#each draft.files as f (f.id)}
+            <FileChip name={f.name} size={bytes(f.size)} count={f.folder ? f.entries.length : undefined} disabled={busy} onremove={() => (draft.files = draft.files.filter((x) => x.id !== f.id))} />
+          {/each}
+        </div>
+      {/if}
+      <ImageThumbs images={thumbs} onpick={(files) => void attach(draft, pickedFiles(files))} onremove={(key) => (draft.images = draft.images.filter((im) => String(im.id) !== key))} />
     </div>
     <label class="field">
       <span>Title <span class="faint">(optional)</span></span>
@@ -206,7 +215,7 @@
         </select>
       </label>
     </div>
-    {#if dragOver}<div class="dropzone"><Image size={16} />Drop images to attach</div>{/if}
+    {#if dragOver}<DropHint>Drop files to attach</DropHint>{/if}
   </form>
   {#snippet footer()}
     <span class="hint grow">⌘↵ to create</span>
@@ -224,20 +233,10 @@
     flex-direction: column;
     gap: 14px;
   }
-  .dropzone {
-    position: absolute;
-    inset: -4px;
-    z-index: 2;
+  .files {
     display: flex;
-    align-items: center;
-    justify-content: center;
+    flex-wrap: wrap;
     gap: 6px;
-    border: 2px dashed var(--accent);
-    border-radius: var(--r-lg);
-    background: color-mix(in srgb, var(--bg-1) 80%, var(--accent));
-    color: var(--text);
-    font-weight: 500;
-    pointer-events: none;
   }
   .row2 {
     display: grid;

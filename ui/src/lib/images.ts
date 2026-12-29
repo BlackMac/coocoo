@@ -1,4 +1,4 @@
-// Images picked, pasted or dropped by the user (composer, card editor), read as base64.
+// Images picked, pasted or dropped by the user (messages, card editor), read as base64.
 
 import type { ImageInput } from './protocol';
 
@@ -8,9 +8,13 @@ export interface PickedImage {
   image: ImageInput;
 }
 
-/** Reads an image file; `undefined` for anything that is not an image. */
+/** What models can look at. Others (HEIC, TIFF, SVG, PSD…) are files like any other. */
+export const MODEL_IMAGES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+
+export const isModelImage = (file: File) => MODEL_IMAGES.includes(file.type) && file.size > 0;
+
+/** Reads an image file; `undefined` when it cannot be read. */
 export function readImage(file: File): Promise<PickedImage | undefined> {
-  if (!file.type.startsWith('image/')) return Promise.resolve(undefined);
   return new Promise((resolve) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -20,19 +24,6 @@ export function readImage(file: File): Promise<PickedImage | undefined> {
     reader.onerror = () => resolve(undefined);
     reader.readAsDataURL(file);
   });
-}
-
-/** The image files of a paste, a drop or a file input. */
-export function imageFiles(list: FileList | null | undefined): File[] {
-  return [...(list ?? [])].filter((f) => f.type.startsWith('image/'));
-}
-
-/** Calls `add` for each image the user pastes; the paste is consumed only when it has images. */
-export function onImagePaste(e: ClipboardEvent, add: (image: PickedImage) => void) {
-  const files = imageFiles(e.clipboardData?.files);
-  if (!files.length) return;
-  e.preventDefault();
-  for (const f of files) void readImage(f).then((im) => im && add(im));
 }
 
 /** Size of base64 data in bytes. */

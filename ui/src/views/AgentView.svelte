@@ -25,6 +25,8 @@
   import { agentMenu, deleteAgent, renameAgent } from '../lib/menus';
   import Transcript from '../agent/Transcript.svelte';
   import Composer from '../agent/Composer.svelte';
+  import DropHint from '../components/DropHint.svelte';
+  import { fileDrop } from '../lib/drop';
   import NextCard from '../agent/NextCard.svelte';
   import PauseBar from '../agent/PauseBar.svelte';
   import RefusalBar from '../agent/RefusalBar.svelte';
@@ -130,6 +132,10 @@
     });
   });
 
+  // The whole chat takes files for the next message.
+  let composer = $state<Composer>();
+  let filesOver = $state(false);
+
   // ─── Resizable panel ───────────────────────────────────────────────────────────────────────
   let dragging = $state(false);
   function startResize(e: PointerEvent) {
@@ -155,7 +161,7 @@
   <div class="empty"><strong>Agent not found</strong><span>It may have been deleted, or its host is offline.</span></div>
 {:else}
   <div class="agent" class:resizing={dragging} class:panel-open={ui.panel.open} style:--panel-w="{ui.panel.width}px" data-mobile={ui.mobilePane}>
-    <section class="chat">
+    <section class="chat" {@attach fileDrop({ over: (at) => (filesOver = !!at), drop: (files) => composer?.take(files) })}>
       <header class="ahead">
         <div class="main">
           <div class="who">
@@ -221,8 +227,9 @@
         <PauseBar agent={a} onmodel={() => (ui.modelPicker = key(host, id))} />
         <RefusalBar agent={a} onmodel={() => (ui.modelPicker = key(host, id))} />
         <NextCard agent={a} />
-        <Composer agent={a} {detail} />
+        <Composer bind:this={composer} agent={a} {detail} />
       </div>
+      {#if filesOver && a.status !== 'stopped'}<DropHint>Drop files to attach them to your message</DropHint>{/if}
     </section>
 
     {#if ui.panel.open}
@@ -293,6 +300,7 @@
     cursor: col-resize;
   }
   .chat {
+    position: relative;
     display: flex;
     flex-direction: column;
     min-width: 0;

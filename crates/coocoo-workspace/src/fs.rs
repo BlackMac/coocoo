@@ -123,6 +123,8 @@ pub(crate) async fn read(path: &str, offset: u64, length: Option<usize>) -> ApiR
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UploadParams {
     path: String,
+    /// The directory `path` must stay in; folders missing between the two are created.
+    root: Option<String>,
     offset: u64,
     /// Base64, at most [`MAX_CHUNK`] bytes decoded.
     data: String,
@@ -140,15 +142,79 @@ pub(crate) struct Uploaded {
     size: u64,
 }
 
-/// `path` split into its directory and the hidden partial file the chunks go to until the last.
-fn upload_paths(path: &str) -> ApiResult<(PathBuf, PathBuf)> {
-    let target = expand(path);
-    let name = target.file_name().ok_or_else(|| ApiError::invalid(format!("{} names no file", target.display())))?;
-    let mut part_name = std::ffi::OsString::from(".");
-    part_name.push(name);
-    part_name.push(".coocoo-upload");
-    let part = target.with_file_name(part_name);
-    Ok((target, part))
+/// Longest file name (bytes) that still leaves room for what the partial file's name adds.
+const MAX_PART_NAME: usize = 200;
+
+/// Where an upload goes.
+#[derive(Debug)]
+struct Target {
+    path: PathBuf,
+    /// The hidden partial file next to it that takes the chunks until the last.
+    part: PathBuf,
+    /// The folders between `root` and the file, outermost first.
+    folders: Vec<PathBuf>,
+}
+
+impl Target {
+    fn new(path: &str, root: Option<&str>) -> ApiResult<Self> {
+        let mut folders = Vec::new();
+        let target = match root {
+            None => expand(path),
+            Some(root) => {
+                // Names come from the user's files: taken as they are, but only as names.
+                let outside = || ApiError::invalid(format!("{path} is not a file below {root}"));
+                let mut at = PathBuf::from(root);
+                if !at.is_absolute() {
+                    return Err(ApiError::invalid(format!("{root} is not an absolute path")));
+                }
+                let below = path.strip_prefix(root).ok_or_else(outside)?;
+                let below = if root.ends_with(std::path::is_separator) { below } else { below.strip_prefix('/').ok_or_else(outside)? };
+                let mut names = below.split('/').peekable();
+                while let Some(name) = names.next() {
+                    if !is_file_name(name) {
+                        return Err(outside());
+                    }
+                    at.push(name);
+                    if names.peek().is_some() {
+                        folders.push(at.clone());
+                    }
+                }
+                at
+            }
+        };
+        let name = target.file_name().ok_or_else(|| ApiError::invalid(format!("{} names no file", target.display())))?;
+        let mut part_name = std::ffi::OsString::from(".");
+        if name.len() <= MAX_PART_NAME {
+            part_name.push(name);
+        } else {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            name.hash(&mut hasher);
+            part_name.push(format!("{:016x}", hasher.finish()));
+        }
+        part_name.push(".coocoo-upload");
+        let part = target.with_file_name(part_name);
+        Ok(Self { path: target, part, folders })
+    }
+
+    /// Creates the missing folders. One that is a link is refused: it may lead out of `root`.
+    fn create_folders(&self) -> ApiResult<()> {
+        for folder in &self.folders {
+            match std::fs::symlink_metadata(folder) {
+                Ok(m) if m.is_dir() => {}
+                Ok(m) if m.is_symlink() => return Err(ApiError::conflict(format!("{} is a link, not a folder", folder.display()))),
+                Ok(_) => return Err(ApiError::conflict(format!("{} exists and is not a folder", folder.display()))),
+                Err(_) => std::fs::create_dir(folder).map_err(|e| io_err(e, folder))?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `name` is the name of one file or folder on this system, and not a way elsewhere.
+fn is_file_name(name: &str) -> bool {
+    let reserved = |c: char| c == '\0' || (cfg!(windows) && matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
+    !matches!(name, "" | "." | "..") && !name.contains(reserved)
 }
 
 /// Refuses a target that is a directory, or that exists without `overwrite`.
@@ -168,39 +234,41 @@ pub(crate) async fn upload(p: UploadParams) -> ApiResult<Uploaded> {
     if bytes.len() > MAX_CHUNK {
         return Err(ApiError::invalid(format!("chunk over {MAX_CHUNK} bytes")));
     }
-    let (target, part) = upload_paths(&p.path)?;
+    let to = Target::new(&p.path, p.root.as_deref())?;
     blocking(move || {
+        let (target, part) = (&to.path, &to.part);
         let interrupted = || {
             let name = target.file_name().unwrap_or_default().to_string_lossy();
             ApiError::conflict(format!("the upload of {name} was interrupted; start it again"))
         };
         let mut file = if p.offset == 0 {
-            check_target(&target, p.overwrite)?;
-            File::create(&part).map_err(|e| io_err(e, &part))?
+            to.create_folders()?;
+            check_target(target, p.overwrite)?;
+            File::create(part).map_err(|e| io_err(e, part))?
         } else {
-            let file = OpenOptions::new().append(true).open(&part).map_err(|_| interrupted())?;
-            if file.metadata().map_err(|e| io_err(e, &part))?.len() != p.offset {
+            let file = OpenOptions::new().append(true).open(part).map_err(|_| interrupted())?;
+            if file.metadata().map_err(|e| io_err(e, part))?.len() != p.offset {
                 return Err(interrupted());
             }
             file
         };
-        file.write_all(&bytes).map_err(|e| io_err(e, &part))?;
+        file.write_all(&bytes).map_err(|e| io_err(e, part))?;
         let size = p.offset + bytes.len() as u64;
         if p.done {
-            file.sync_all().map_err(|e| io_err(e, &part))?;
+            file.sync_all().map_err(|e| io_err(e, part))?;
             drop(file);
             // Checked again: the target may have appeared since the first chunk.
-            let replaced = match check_target(&target, p.overwrite) {
+            let replaced = match check_target(target, p.overwrite) {
                 Ok(m) => m,
                 Err(err) => {
-                    let _ = std::fs::remove_file(&part);
+                    let _ = std::fs::remove_file(part);
                     return Err(err);
                 }
             };
             if let Some(m) = replaced {
-                std::fs::set_permissions(&part, m.permissions()).map_err(|e| io_err(e, &part))?;
+                std::fs::set_permissions(part, m.permissions()).map_err(|e| io_err(e, part))?;
             }
-            std::fs::rename(&part, &target).map_err(|e| io_err(e, &target))?;
+            std::fs::rename(part, target).map_err(|e| io_err(e, target))?;
         }
         Ok(Uploaded { size })
     })
@@ -208,8 +276,8 @@ pub(crate) async fn upload(p: UploadParams) -> ApiResult<Uploaded> {
 }
 
 /// Removes the partial file of an upload that is given up.
-pub(crate) async fn upload_cancel(path: &str) -> ApiResult<()> {
-    let (_, part) = upload_paths(path)?;
+pub(crate) async fn upload_cancel(path: &str, root: Option<&str>) -> ApiResult<()> {
+    let part = Target::new(path, root)?.part;
     blocking(move || match std::fs::remove_file(&part) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_err(e, &part)),
         _ => Ok(()),
@@ -228,5 +296,19 @@ mod tests {
         assert_eq!(expand("~/x/y"), home.join("x/y"));
         assert_eq!(expand("/abs"), PathBuf::from("/abs"));
         assert_eq!(expand("rel"), home.join("rel"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uploads_stay_below_their_root() {
+        let at = |path: &str| Target::new(path, Some("/a/b"));
+        let odd = at("/a/b/Übersicht März /x\\..\\y ").unwrap();
+        assert_eq!(odd.path, PathBuf::from("/a/b/Übersicht März /x\\..\\y "));
+        assert_eq!(odd.folders, [PathBuf::from("/a/b/Übersicht März ")]);
+        for path in ["/a/b", "/a/b/", "/a/bc", "/a/x", "x", "/a/b/../x", "/a/b/x/../../y", "/a/b//x", "/a/b/./x", "/a/b/x/", "/a/b/x\0"] {
+            assert!(at(path).is_err(), "{path:?}");
+        }
+        assert!(Target::new("b/x", Some("b")).is_err());
+        assert!(Target::new("/x", Some("/")).is_ok());
     }
 }

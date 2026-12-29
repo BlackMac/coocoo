@@ -2,6 +2,7 @@
 
 import type { ImageInput, InspectResult } from './protocol';
 import { track, type TrackRef } from './track';
+import type { PickedFile } from './upload';
 
 export type ThemePref = 'system' | 'dark' | 'light';
 export type PanelTab = 'changes' | 'files' | 'browser' | 'terminal' | 'images' | 'subagents' | 'board' | 'plan' | 'info';
@@ -33,10 +34,24 @@ export interface ImageChip {
   image: ImageInput;
 }
 
-/** A file of the user's to attach (uploaded to the agent's host when the message is sent). */
+/** A file or folder of the user's to attach (uploaded to the agent's host when the message is sent). */
 export interface FileChip {
   id: number;
-  file: File;
+  name: string;
+  size: number;
+  folder: boolean;
+  /** The file, or all files of the folder. */
+  entries: PickedFile[];
+  /** Where it goes on the host, once that is known, and how many of `entries` are there already. */
+  path?: string;
+  done: number;
+}
+
+/** The files of a draft on their way to the host, in bytes. */
+export interface DraftUpload {
+  sent: number;
+  total: number;
+  cancelled: boolean;
 }
 
 export interface Draft {
@@ -44,6 +59,8 @@ export interface Draft {
   images: ImageChip[];
   elements: ElementChip[];
   files: FileChip[];
+  /** Being sent: the files first, then the message. */
+  upload?: DraftUpload;
 }
 
 export type Dialog =
@@ -93,6 +110,8 @@ function save(key: string, value: unknown) {
 }
 
 let seq = 1;
+/** An id for something in a draft. */
+export const newId = () => seq++;
 
 class Ui {
   themePref = $state<ThemePref>(load<ThemePref>(THEME_KEY, 'system'));
@@ -127,6 +146,8 @@ class Ui {
   revealProject = $state<{ key: string; n: number } | null>(null);
   /** An agent (key) whose composer should open its model picker (an error block asked for another model). */
   modelPicker = $state<string | null>(null);
+  /** An agent (key) whose composer should send its draft right away (a new agent's task with files). */
+  sendDraft = $state<string | null>(null);
   /** Terminal font size in px (pinch on a touch screen changes it). */
   termFontSize = $state(load(TERM_FONT_KEY, 12.5));
 

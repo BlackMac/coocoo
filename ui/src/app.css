@@ -675,6 +675,11 @@ kbd,
   line-height: 1.55;
 }
 
+/* Files held over the page: a frame would take them for itself (lib/drop.ts). */
+.files-over iframe {
+  pointer-events: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -685,6 +685,24 @@ async fn fs_upload_and_read_in_chunks() {
     assert_eq!(listing["entries"][0]["size"], 3);
     assert!(listing["entries"][0]["modified"].as_i64().unwrap() > 0);
 
+    // A folder's files make the folders they need below `root`, and nothing outside it.
+    let below = |path: String| {
+        let params = json!({ "root": dir, "path": path, "offset": 0, "data": b64.encode(b"x"), "done": true });
+        e.ws.dispatch("fs.upload", params)
+    };
+    let root = dir.display();
+    below(format!("{root}/a/b c/ü.txt")).await.unwrap();
+    below(format!("{root}/a/{}", "n".repeat(250))).await.unwrap();
+    assert_eq!(std::fs::read(dir.join("a/b c/ü.txt")).unwrap(), b"x");
+    assert_eq!(below(format!("{root}/a/../../out")).await.unwrap_err().code, "invalid_params");
+    assert_eq!(below(format!("{root}/up.bin/x")).await.unwrap_err().code, "conflict");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&e.root, dir.join("a/link")).unwrap();
+        assert_eq!(below(format!("{root}/a/link/out")).await.unwrap_err().code, "conflict");
+    }
+    assert!(!e.root.join("out").exists());
+
     // Reading in chunks: `size` is the whole file, an offset past the end reads nothing.
     std::fs::write(&target, b"0123456789").unwrap();
     let first: Value = call(&e.ws, "fs.read", json!({ "path": target, "length": 4 })).await;

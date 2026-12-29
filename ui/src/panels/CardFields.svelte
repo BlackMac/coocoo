@@ -7,16 +7,18 @@
 
   export const MAX_IMAGES = 10;
   const MAX_BYTES = 5 << 20;
-  const TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
   let seq = 0;
 </script>
 
 <script lang="ts">
   import { tick } from 'svelte';
   import { ui } from '../lib/ui.svelte';
-  import { base64Bytes, imageFiles, onImagePaste, readImage } from '../lib/images';
+  import { base64Bytes, isModelImage, MODEL_IMAGES, readImage } from '../lib/images';
+  import { pasted, pickedFiles, type Picked } from '../lib/upload';
+  import { fileDrop } from '../lib/drop';
   import { files, loadCardFile } from '../lib/files.svelte';
-  import { ChevronRight, Image } from '../lib/icons';
+  import { ChevronRight } from '../lib/icons';
+  import DropHint from '../components/DropHint.svelte';
   import ImageThumbs from '../components/ImageThumbs.svelte';
 
   // The card editor (new card and opened card): title, a description that grows with its text,
@@ -70,13 +72,25 @@
   });
 
   function add(im: PickedImage) {
-    if (!TYPES.includes(im.image.mimeType)) return ui.toast('error', `${im.name}: not attached`, 'Only PNG, JPEG, GIF and WebP images can be attached.');
     if (base64Bytes(im.image.data) > MAX_BYTES) return ui.toast('error', `${im.name}: not attached`, 'Images can be at most 5 MB.');
     if (images.length >= MAX_IMAGES) return ui.toast('error', `${im.name}: not attached`, `A card can have at most ${MAX_IMAGES} images.`);
     images = [...images, { id: ++seq, picked: im }];
   }
-  const addFiles = (files: File[]) => files.forEach((f) => void readImage(f).then((im) => im && add(im)));
-  const onpaste = (e: ClipboardEvent) => onImagePaste(e, add);
+  async function addFiles(from: Picked | Promise<Picked>) {
+    const { files, folders, problems } = await from;
+    const refused = [...files.filter((f) => !isModelImage(f.file)).map((f) => f.path), ...folders.map((d) => `${d.name}/`)];
+    if (refused.length || problems.length)
+      ui.toast(
+        'error',
+        refused.length === 1 ? `${refused[0]}: not attached` : 'Not everything is attached',
+        'A card takes only PNG, JPEG, GIF and WebP images. Other files can go to an agent in its chat, or to the Files tab.',
+      );
+    for (const { file } of files) if (isModelImage(file)) void readImage(file).then((im) => im && add(im));
+  }
+  const onpaste = (e: ClipboardEvent) => {
+    const files = pasted(e);
+    if (files) void addFiles(files);
+  };
 
   const src = (im: EditImage): string | undefined =>
     'picked' in im
@@ -101,32 +115,16 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="fields"
-  class:drag={dragOver}
   {onkeydown}
-  ondragover={(e) => {
-    if (!e.dataTransfer?.types.includes('Files')) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dragOver = true;
-  }}
-  ondragleave={(e) => {
-    if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) dragOver = false;
-  }}
-  ondrop={(e) => {
-    if (!e.dataTransfer?.types.includes('Files')) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dragOver = false;
-    addFiles(imageFiles(e.dataTransfer.files));
-  }}
+  {@attach fileDrop({ over: (at) => (dragOver = !!at), drop: (files) => void addFiles(files) })}
 >
   <input class="input title" bind:this={titleEl} bind:value={title} placeholder="Title" aria-label="Title" {onpaste} />
   <textarea class="textarea body" bind:this={bodyEl} bind:value={body} rows="8" placeholder="Details for the agent (optional)" aria-label="Details" {onpaste}></textarea>
   <ImageThumbs
     images={thumbs}
     max={MAX_IMAGES}
-    accept={TYPES.join(',')}
-    onpick={addFiles}
+    accept={MODEL_IMAGES.join(',')}
+    onpick={(files) => void addFiles(pickedFiles(files))}
     onremove={(key) => (images = images.filter((im) => keyOf(im) !== key))}
   />
   <button class="more" onclick={() => (more = !more)} aria-expanded={more}>
@@ -136,7 +134,7 @@
     <label class="hook"><span class="faint">Webhook on start</span><input class="input mono" bind:value={startUrl} placeholder="https://… (POSTed when it moves to Doing)" spellcheck="false" /></label>
     <label class="hook"><span class="faint">Webhook on done</span><input class="input mono" bind:value={doneUrl} placeholder="https://… (POSTed when it moves to Done)" spellcheck="false" /></label>
   {/if}
-  {#if dragOver}<div class="dropzone"><Image size={16} />Drop images to attach</div>{/if}
+  {#if dragOver}<DropHint>Drop images to attach</DropHint>{/if}
 </div>
 
 <style>
@@ -183,20 +181,5 @@
     flex-direction: column;
     gap: 3px;
     font-size: var(--fs-xs);
-  }
-  .dropzone {
-    position: absolute;
-    inset: -4px;
-    z-index: 2;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    border: 2px dashed var(--accent);
-    border-radius: var(--r-lg);
-    background: color-mix(in srgb, var(--bg-1) 80%, var(--accent));
-    color: var(--text);
-    font-weight: 500;
-    pointer-events: none;
   }
 </style>

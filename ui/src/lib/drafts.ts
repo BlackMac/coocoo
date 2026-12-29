@@ -11,6 +11,7 @@ const POLICY = "default-src data: blob: 'unsafe-inline' 'unsafe-eval'; object-sr
  *  - says when something was blocked;
  *  - a link would replace the draft with the browser's error page. One within the draft (`#…`) scrolls,
  *    which it does not by itself in a `srcdoc` (its address counts from the app's);
+ *  - files dropped on it would open instead of it, or of Coocoo;
  *  - some browsers crash on WebRTC where connections are blocked. */
 const SCRIPT = `
 document.currentScript.remove();
@@ -19,6 +20,7 @@ delete window.webkitRTCPeerConnection;
 {
   const blocked = () => parent.postMessage('${DRAFT_BLOCKED}', '*');
   addEventListener('securitypolicyviolation', blocked);
+  for (const type of ['dragover', 'drop']) addEventListener(type, (e) => e.dataTransfer?.types.includes('Files') && e.preventDefault());
   addEventListener('click', (e) => {
     const href = e.target.closest?.('a[href]')?.getAttribute('href').trim();
     if (href === undefined || e.defaultPrevented || /^javascript:/i.test(href)) return;

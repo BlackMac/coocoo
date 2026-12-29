@@ -1,16 +1,18 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { fleet, key, type Outgoing } from '../lib/fleet.svelte';
-  import { ui, type Draft } from '../lib/ui.svelte';
+  import { ui, type Draft, type FileChip as Chip } from '../lib/ui.svelte';
   import { track } from '../lib/track';
   import type { AgentDetail, AgentSummary, ImageInput, ModelInfo, PromptContext } from '../lib/protocol';
   import { now } from '../lib/clock.svelte';
-  import { ArrowUp, File as FileIcon, MousePointerClick, Paperclip, Square, X } from '../lib/icons';
+  import { ArrowUp, MousePointerClick, Paperclip, Square, X } from '../lib/icons';
   import { slashMenu } from '../lib/slash';
   import UsageMeter from './UsageMeter.svelte';
-  import { readImage, type PickedImage } from '../lib/images';
+  import { attach } from '../lib/attach';
+  import { attachedNote } from '../lib/attached';
   import { ago, bytes, compact } from '../lib/format';
-  import { droppedFiles, hasFiles, uploadFile } from '../lib/upload';
+  import { pasted, pickedFiles, uploadFile, type Picked } from '../lib/upload';
+  import FileChip from '../components/FileChip.svelte';
   import ModelPicker from '../components/ModelPicker.svelte';
   import SlashMenu from './SlashMenu.svelte';
 
@@ -43,7 +45,6 @@
   const context = $derived<PromptContext>((contextPick ?? (suggestFresh ? 'fresh' : 'keep')) === 'fresh' ? 'fresh' : 'keep');
 
   let mode = $state<'steer' | 'followUp'>('steer');
-  let dragOver = $state(false);
   const models = $derived<ModelInfo[]>(fleet.models[a.hostId] ?? []);
   let ta = $state<HTMLTextAreaElement>();
   let fileInput = $state<HTMLInputElement>();
@@ -142,45 +143,54 @@
     return { message: parts.filter(Boolean).join('\n\n'), images };
   }
 
-  /** Attached files being uploaded before the message goes out: bytes sent of all. */
-  let uploading = $state<{ sent: number; total: number } | null>(null);
-
-  const canSend = $derived(!readonly && !uploading && (!!draft.text.trim() || draft.images.length > 0 || draft.elements.length > 0 || draft.files.length > 0));
+  const canSend = $derived(!readonly && !draft.upload && (!!draft.text.trim() || draft.images.length > 0 || draft.elements.length > 0 || draft.files.length > 0));
 
   /**
-   * Uploads the attached files to the agent's directory on its host (`agents.attachmentPath`,
-   * then `fs.upload`) and returns the lines that tell the agent where they are; `null` when an
-   * upload failed (the draft stays as it is).
+   * Uploads the attached files to the agent's directory on its host (`agents.attachmentPath`, then
+   * `fs.upload`). `false` when it failed or was cancelled: the draft stays, and sending it again
+   * goes on with the files that are missing.
    */
-  async function uploadAttachments(): Promise<string | null> {
-    const files = draft.files.map((f) => f.file);
-    if (!files.length) return '';
-    const total = files.reduce((n, f) => n + f.size, 0);
-    uploading = { sent: 0, total };
-    const lines: string[] = [];
-    let before = 0;
+  async function uploadAttachments(host: string, id: string, chips: Chip[]): Promise<boolean> {
+    if (!chips.length) return true;
+    draft.upload = { sent: 0, total: chips.reduce((n, f) => n + f.size, 0), cancelled: false };
+    const up = draft.upload;
     try {
-      for (const f of files) {
-        const { path } = await fleet.call('agents.attachmentPath', { id: a.id, name: f.name }, a.hostId);
-        // The path is new and reserved for this file.
-        await uploadFile(a.hostId, path, f, { overwrite: true, progress: (n) => (uploading = { sent: before + n, total }) });
-        before += f.size;
-        lines.push(`- ${path} (${f.name}, ${bytes(f.size)})`);
+      let before = 0;
+      for (const f of chips) {
+        if (!f.path) {
+          const at = await fleet.call('agents.attachmentPath', { id, name: f.name, folder: f.folder || undefined }, host);
+          if (f.folder && !at.folder) throw new Error('The Coocoo on that computer is too old to take folders. Update it, or attach an archive (ZIP).');
+          f.path = at.path;
+        }
+        // The path is new and reserved for this.
+        const where = f.folder ? { root: f.path, overwrite: true } : { overwrite: true };
+        for (const [i, e] of f.entries.entries()) {
+          if (i >= f.done) {
+            const path = f.folder ? `${f.path}/${e.path}` : f.path;
+            if (!(await uploadFile(host, path, e.file, { ...where, progress: (n) => (up.sent = before + n), cancelled: () => up.cancelled }))) return false;
+            f.done = i + 1;
+          }
+          before += e.file.size;
+          up.sent = before;
+        }
       }
+      return true;
     } catch (err) {
-      ui.error('Could not attach the files', err);
-      return null;
+      ui.error('Not sent: the files could not be uploaded', err);
+      return false;
     } finally {
-      uploading = null;
+      draft.upload = undefined;
     }
-    return `[Attached ${files.length === 1 ? 'file' : 'files'}, saved on this host; read ${files.length === 1 ? 'it' : 'them'} from ${files.length === 1 ? 'this path' : 'these paths'}:]\n${lines.join('\n')}`;
   }
 
   /** Hands the prompt to the fleet outbox (shown at once, confirmed later) and clears the draft. */
-  async function send() {
+  async function send(as?: 'auto') {
     if (!canSend) return;
-    const attached = await uploadAttachments();
-    if (attached === null) return;
+    // Files added meanwhile wait for the next message. The user may be elsewhere by the end.
+    const { hostId, id, projectId } = a;
+    const chips = draft.files.slice();
+    if (!(await uploadAttachments(hostId, id, chips))) return;
+    const attached = attachedNote(chips.map((f) => ({ path: f.path!, name: f.name, size: bytes(f.size), count: f.folder ? f.entries.length : undefined })));
     const built = buildMessage();
     const message = [built.message, attached].filter(Boolean).join('\n\n');
     // Edit restores the text with the paths: the files are on the host already.
@@ -192,14 +202,22 @@
     };
     // A slash command never starts a task.
     const choice = offerFresh && !message.startsWith('/') ? context : undefined;
-    if (choice) track('context', { agentId: a.id, projectId: a.projectId ?? undefined, meta: { pick: choice, suggested: suggestFresh ? 'fresh' : 'keep' } });
-    fleet.sendPrompt(a.hostId, a.id, { message, images: built.images, draft: restore, context: choice }, running ? mode : 'auto');
+    if (choice) track('context', { agentId: id, projectId: projectId ?? undefined, meta: { pick: choice, suggested: suggestFresh ? 'fresh' : 'keep' } });
+    fleet.sendPrompt(hostId, id, { message, images: built.images, draft: restore, context: choice }, as ?? (running ? mode : 'auto'));
     contextPick = null;
     draft.text = '';
     draft.images = [];
     draft.elements = [];
-    draft.files = [];
+    const sent = new Set(chips.map((f) => f.id));
+    draft.files = draft.files.filter((f) => !sent.has(f.id));
   }
+
+  // The task of a new agent, with files.
+  $effect(() => {
+    if (ui.sendDraft !== k) return;
+    ui.sendDraft = null;
+    untrack(() => void send('auto'));
+  });
 
   function edit(e: Outgoing) {
     fleet.discard(k, e.id);
@@ -266,31 +284,16 @@
     }
   }
 
-  const attach = (im: PickedImage) => ui.attachImage(k, im.name, im.image);
-
-  let nextFile = 1;
-  /** Images go along inline (the model sees them); any other file is uploaded as an attachment. */
-  function addFiles(files: File[]) {
-    for (const f of files) {
-      if (f.type.startsWith('image/')) void readImage(f).then((im) => im && attach(im));
-      else draft.files.push({ id: nextFile++, file: f });
-    }
+  /** Files dropped on the chat. */
+  export function take(files: Promise<Picked>) {
+    if (readonly) return ui.toast('info', 'Not attached', 'This agent is archived and read-only.');
+    void attach(draft, files);
+    ta?.focus();
   }
 
   function onpaste(e: ClipboardEvent) {
-    const files = [...(e.clipboardData?.files ?? [])];
-    if (!files.length) return;
-    e.preventDefault();
-    addFiles(files);
-  }
-
-  function ondrop(e: DragEvent) {
-    dragOver = false;
-    if (!hasFiles(e) || !e.dataTransfer) return;
-    e.preventDefault();
-    const { files, folders } = droppedFiles(e.dataTransfer);
-    if (folders.length) ui.toast('info', 'Folders cannot be attached', folders.join(', '));
-    addFiles(files);
+    const files = pasted(e);
+    if (files) void attach(draft, files);
   }
 
   async function setModel(model: string) {
@@ -375,17 +378,7 @@
       </div>
     </div>
   {/if}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="composer"
-    class:drag={dragOver}
-    ondragover={(e) => {
-      e.preventDefault();
-      dragOver = true;
-    }}
-    ondragleave={() => (dragOver = false)}
-    {ondrop}
-  >
+  <div class="composer">
     {#if draft.images.length || draft.elements.length || draft.files.length}
       <div class="attach">
         {#each draft.elements as el (el.id)}
@@ -403,16 +396,22 @@
           </div>
         {/each}
         {#each draft.files as f (f.id)}
-          <div class="chip-el" title="{f.file.name} ({bytes(f.file.size)}): uploaded to the agent's host when you send">
-            <span class="fic"><FileIcon size={13} /></span>
-            <span class="ellipsis">{f.file.name}</span>
-            <span class="faint num">{bytes(f.file.size)}</span>
-            <button aria-label="Remove file" disabled={!!uploading} onclick={() => (draft.files = draft.files.filter((x) => x.id !== f.id))}><X size={12} /></button>
-          </div>
+          <FileChip
+            name={f.name}
+            size={bytes(f.size)}
+            count={f.folder ? f.entries.length : undefined}
+            title="{f.name}: uploaded to the agent's host when you send"
+            disabled={!!draft.upload}
+            onremove={() => (draft.files = draft.files.filter((x) => x.id !== f.id))}
+          />
         {/each}
-        {#if uploading}
-          <div class="upl" role="status">
-            <span class="spinner"></span>Uploading {bytes(uploading.sent)} / {bytes(uploading.total)}
+        {#if draft.upload}
+          {@const up = draft.upload}
+          <div class="upl">
+            <span>{up.cancelled ? 'Cancelling…' : 'Uploading…'}</span>
+            <progress max={up.total || 1} value={up.sent} aria-label="Upload"></progress>
+            <span class="num">{bytes(up.sent)} / {bytes(up.total)}</span>
+            <button class="btn sm" disabled={up.cancelled} onclick={() => (up.cancelled = true)}>Cancel</button>
           </div>
         {/if}
       </div>
@@ -421,7 +420,7 @@
     <textarea
       bind:this={ta}
       bind:value={draft.text}
-      readonly={!!uploading}
+      readonly={!!draft.upload}
       rows="1"
       placeholder={a.paused?.reserve ? 'Message the agent… It starts at once' : a.paused ? 'Message the agent… It gets it when the limit is over' : running ? (mode === 'steer' ? 'Steer the agent mid-turn…' : 'Queue a follow-up for after this turn…') : 'Message the agent…  (/ for commands, Enter to send, Shift+Enter for a newline)'}
       role="combobox"
@@ -433,14 +432,14 @@
       {onpaste}
     ></textarea>
     <div class="bar">
-      <button class="btn ghost icon sm" title="Attach files (or drop or paste them)" aria-label="Attach files" onclick={() => fileInput?.click()}><Paperclip size={14} /></button>
+      <button class="btn ghost icon sm" title="Attach files of any type (or drop or paste them)" aria-label="Attach files" onclick={() => fileInput?.click()}><Paperclip size={14} /></button>
       <input
         type="file"
         multiple
         hidden
         bind:this={fileInput}
         onchange={(e) => {
-          addFiles([...(e.currentTarget.files ?? [])]);
+          void attach(draft, pickedFiles(e.currentTarget.files));
           e.currentTarget.value = '';
         }}
       />
@@ -458,11 +457,10 @@
         </div>
         <button class="btn sm stop" onclick={abort} title="Abort (Esc)" aria-label="Stop"><Square size={11} fill="currentColor" /><span class="stop-l">Stop</span></button>
       {/if}
-      <button class="btn primary icon sm send" disabled={!canSend} onclick={send} title="Send (Enter)" aria-label="Send">
+      <button class="btn primary icon sm send" disabled={!canSend} onclick={() => send()} title="Send (Enter)" aria-label="Send">
         <ArrowUp size={15} />
       </button>
     </div>
-    {#if dragOver}<div class="dropzone"><Paperclip size={18} /> Drop files to attach</div>{/if}
   </div>
 {/if}
 
@@ -569,9 +567,6 @@
   .composer:focus-within {
     border-color: color-mix(in srgb, var(--accent) 60%, var(--border-strong));
     box-shadow: 0 0 0 3px var(--accent-soft);
-  }
-  .composer.drag {
-    border-color: var(--accent);
   }
   textarea {
     display: block;
@@ -687,36 +682,32 @@
     background: var(--bg-hover);
     color: var(--text);
   }
-  .fic {
-    display: grid;
-    place-items: center;
-    width: 24px;
-    height: 24px;
-    flex: none;
-    border-radius: 3px;
-    background: var(--bg-3);
-    color: var(--text-3);
-  }
   .upl {
     display: flex;
     align-items: center;
-    gap: 6px;
-    height: 30px;
-    color: var(--text-3);
+    gap: 8px;
+    width: 100%;
+    color: var(--text-2);
     font-size: var(--fs-xs);
   }
-  .dropzone {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    border-radius: inherit;
-    background: color-mix(in srgb, var(--accent) 10%, var(--bg-1));
-    color: var(--accent-text);
-    font-weight: 500;
-    pointer-events: none;
+  progress {
+    flex: 1;
+    min-width: 40px;
+    height: 4px;
+    border: 0;
+    border-radius: 2px;
+    background: var(--border);
+    appearance: none;
+    overflow: hidden;
+  }
+  progress::-webkit-progress-bar {
+    background: transparent;
+  }
+  progress::-webkit-progress-value {
+    background: var(--accent);
+  }
+  progress::-moz-progress-bar {
+    background: var(--accent);
   }
   @container (max-width: 520px) {
     .mini {

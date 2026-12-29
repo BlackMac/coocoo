@@ -135,6 +135,11 @@ fn create_main_window(app: &AppHandle, backend: &Backend) -> tauri::Result<()> {
         // Shown once the window-state plugin has applied the saved geometry.
         .visible(false)
         .initialization_script(format!("window.__COOCOO__ = {bootstrap};"))
+        // Files dropped on the window are the page's: Tauri's own handler would keep every drag
+        // from it (on macOS and Windows).
+        .disable_drag_drop_handler()
+        // The page takes every drop; should one get past it, the file must not replace Coocoo.
+        .on_navigation(|url| url.scheme() != "file")
         // The app has one window: links with target=_blank (chat links, URL actions, release
         // downloads) and window.open go to the system browser.
         .on_new_window({

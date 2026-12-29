@@ -8,22 +8,22 @@
 </script>
 
 <script lang="ts">
-  import { imageFiles } from '../lib/images';
-  import { Image, X } from '../lib/icons';
+  import { Image, Paperclip, X } from '../lib/icons';
   import Dialog from './Dialog.svelte';
 
-  // Attached images as thumbnails (click opens one large), each removable, and an "Add image"
-  // tile that picks files; reading, checking and storing them is the parent's.
+  // Attached images as thumbnails (click opens one large), each removable, and a tile that picks
+  // files; reading, checking and storing them is the parent's.
   let {
     images,
     max,
-    accept = 'image/*',
+    accept,
     onpick,
     onremove,
   }: {
     images: Thumb[];
-    /** Hides the "Add image" tile once reached. */
+    /** Hides the tile once reached. */
     max?: number;
+    /** The image types taken; without it the tile picks any file. */
     accept?: string;
     onpick: (files: File[]) => void;
     onremove: (key: string) => void;
@@ -43,7 +43,7 @@
     </div>
   {/each}
   {#if max === undefined || images.length < max}
-    <button type="button" class="addimg" onclick={() => fileInput?.click()}><Image size={14} />Add image</button>
+    <button type="button" class="addimg" onclick={() => fileInput?.click()}>{#if accept}<Image size={14} />Add image{:else}<Paperclip size={14} />Add files{/if}</button>
   {/if}
   <input
     type="file"
@@ -52,7 +52,7 @@
     hidden
     bind:this={fileInput}
     onchange={(e) => {
-      onpick(imageFiles(e.currentTarget.files));
+      onpick([...(e.currentTarget.files ?? [])]);
       e.currentTarget.value = '';
     }}
   />

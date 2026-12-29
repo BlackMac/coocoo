@@ -111,6 +111,9 @@ struct CreateParams {
     #[serde(skip)]
     title_from: Option<TitleFrom>,
     prompt: Option<String>,
+    /// What the first message will say when it follows with `agents.prompt` (its files have to be
+    /// uploaded first): names the agent and its branch as `prompt` does.
+    task: Option<String>,
     /// Attached to the first prompt; without `prompt` they are sent alone.
     #[serde(default)]
     images: Vec<ImageInput>,
@@ -265,8 +268,18 @@ struct SubagentTimelineParams {
 #[serde(rename_all = "camelCase")]
 struct NameParams {
     id: String,
-    /// `TimelineImage.name` (`agents.image`), or the attached file's name (`agents.attachmentPath`).
+    /// `TimelineImage.name`.
     name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachmentParams {
+    id: String,
+    /// The user's file.
+    name: String,
+    #[serde(default)]
+    folder: bool,
 }
 
 fn image_content(image: ImageInput) -> ImageContent {
@@ -371,8 +384,8 @@ impl Agents {
             "agents.subagentTimeline" => self.subagent_timeline(params(p)?).await,
             "agents.image" => self.image(params(p)?).await,
             "agents.attachmentPath" => {
-                let NameParams { id, name } = params(p)?;
-                ok(json!({ "path": self.attachment_path(&id, &name).await? }))
+                let AttachmentParams { id, name, folder } = params(p)?;
+                ok(json!({ "path": self.attachment_path(&id, &name, folder).await?, "folder": folder }))
             }
             "agents.images" => {
                 let IdParams { id } = params(p)?;
@@ -452,6 +465,7 @@ impl Agents {
             title: Some(title.to_owned()),
             title_from: None,
             prompt: Some(prompt),
+            task: None,
             worktree: start.worktree.then_some(WorktreeParam::Enabled(true)),
             model: start.model,
             thinking: start.thinking,
@@ -485,6 +499,7 @@ impl Agents {
             title: Some(title),
             title_from: Some(title_from),
             prompt: None,
+            task: None,
             worktree: None,
             model,
             thinking,
@@ -532,9 +547,10 @@ impl Agents {
         self.improver_may_start(project_id.as_deref())?;
         let id = new_id();
         let prompt = p.prompt.filter(|s| !s.trim().is_empty());
+        let task = prompt.clone().or(p.task).filter(|s| !s.trim().is_empty());
         let given_title = p.title.map(|t| title::shorten(&t, title::MAX_GIVEN)).filter(|t| !t.is_empty());
         let title_from = p.title_from.unwrap_or(if given_title.is_some() { TitleFrom::Given } else { TitleFrom::Provisional });
-        let title = given_title.clone().unwrap_or_else(|| title::provisional(prompt.as_deref(), &id));
+        let title = given_title.clone().unwrap_or_else(|| title::provisional(task.as_deref(), &id));
         let worktree = match p.worktree {
             None | Some(WorktreeParam::Enabled(false)) => None,
             Some(WorktreeParam::Enabled(true)) => Some((None, None)),
@@ -549,8 +565,8 @@ impl Agents {
                     None => {
                         // Named by the smol model from the task, else from the title (given or
                         // the prompt's first line).
-                        let words = branch::suggest(&self.omp, &self.config.extra_args, &cwd, given_title.as_deref(), prompt.as_deref()).await;
-                        let named = given_title.is_some() || prompt.is_some();
+                        let words = branch::suggest(&self.omp, &self.config.extra_args, &cwd, given_title.as_deref(), task.as_deref()).await;
+                        let named = given_title.is_some() || task.is_some();
                         branch::worktree_branch(words.as_deref().or(named.then_some(title.as_str())), &id)
                     }
                 };

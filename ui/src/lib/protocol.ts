@@ -2006,9 +2006,9 @@ export interface Methods {
   /** Up to `length` (≤ 4 MiB, the default) bytes from `offset`, base64; `size` = the whole file now. */
   'fs.read': [{ path: string; offset?: number; length?: number }, { data: string; size: number }];
   /** One chunk (≤ 4 MiB decoded) into a partial file; `done` puts it at `path`. `conflict` when it exists without `overwrite`, or a chunk is missing. */
-  'fs.upload': [{ path: string; offset: number; data: string; done?: boolean; overwrite?: boolean }, { size: number }];
+  'fs.upload': [{ path: string; root?: string; offset: number; data: string; done?: boolean; overwrite?: boolean }, { size: number }];
   /** Removes the partial file of an upload that is given up. */
-  'fs.uploadCancel': [{ path: string }, Ok];
+  'fs.uploadCancel': [{ path: string; root?: string }, Ok];
 
   'agents.list': [{ projectId?: string } | undefined, AgentSummary[]];
   'agents.get': [{ id: string }, AgentDetail];
@@ -2018,6 +2018,8 @@ export interface Methods {
       cwd?: string;
       title?: string;
       prompt?: string;
+      /** What the first prompt will say when it follows with `agents.prompt`: names the agent and its branch. */
+      task?: string;
       /** Attached to the first prompt. */
       images?: ImageInput[];
       worktree?: CreateWorktree;
@@ -2057,8 +2059,9 @@ export interface Methods {
   /** Tool items are keyed by their call id (`TimelineImage.toolCall`). */
   'agents.subagentTimeline': [{ id: string; sessionFile: string; live?: boolean }, TimelinePage];
   'agents.image': [{ id: string; name: string }, { mime: string; data: string }];
-  /** A new, empty file in the agent's `files/` directory, named after `name`: upload an attachment there with `fs.upload`. */
-  'agents.attachmentPath': [{ id: string; name: string }, { path: string }];
+  /** A new, empty file (or folder) in the agent's `files/` directory, named after `name`: upload an
+   *  attachment there with `fs.upload`. Without `folder` in the answer the host knows only files. */
+  'agents.attachmentPath': [{ id: string; name: string; folder?: boolean }, { path: string; folder?: boolean }];
   /** Every item with `images`, oldest first; tool items without `args`/`output`/`subagents`. */
   'agents.images': [{ id: string }, TimelineItem[]];
   /** Every tool item that started subagents, oldest first, without `args`/`output`. */
