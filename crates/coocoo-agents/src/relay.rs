@@ -354,12 +354,14 @@ impl Agents {
             }
             let (notice, report) = closed_texts(&end, secret.as_deref(), &owner.id, &title, &title_of);
             self.notice_later(&owner, notice);
-            if let Some(text) = report {
+            if let Some(report) = report.map(closed_report) {
                 {
+                    // `report` first: it looks at the asking agent, and nobody holds one agent's
+                    // state while taking another's.
                     let mut st = owner.state.lock();
                     let quiet = st.awaiting.iter().any(|a| a.agent_id == agent.id && a.quiet) || self.on_round(&owner.id);
                     let orders = st.orders_for(&agent.id);
-                    st.reports.push(Report { quiet, orders, ..closed_report(text) });
+                    st.reports.push(Report { quiet, orders, ..report });
                 }
                 self.deliver_reports(&owner);
             }

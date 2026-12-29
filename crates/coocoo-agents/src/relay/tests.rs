@@ -236,6 +236,58 @@ fn a_view_leaves_images_out_and_names_who_must_answer() {
     assert!(request_view(&approval, true)["answerWith"].as_str().unwrap().contains("only the user"));
 }
 
+/// omp takes back a tool call while the user is asked to confirm it (they stop the turn): the
+/// dialog closes, and the agent stays usable. It once hung with everything that looks at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmation_closes_when_its_tool_call_is_cancelled() {
+    let root = temp();
+    let agents = fleet(&root);
+    let c = agents.get("c").unwrap();
+    agents.handle();
+    let me = agents.clone();
+    let tool = omp_rpc::HostTool::new("remove", "", Map::new(), move |_, ctx| {
+        let ask = crate::coordinator::Confirmation { title: "Remove it?".into(), message: String::new(), yes: "Remove", danger: true };
+        me.confirm("c", ask, ctx).map(|yes| yes.to_string().into()).map_err(Into::into)
+    });
+    let (client_read, mut omp_out) = std::io::pipe().unwrap();
+    let (omp_in, client_write) = std::io::pipe().unwrap();
+    let mut omp_answers = omp_out.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(omp_in).lines().map_while(Result::ok) {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["type"] == "set_host_tools" {
+                let answer = json!({ "type": "response", "id": frame["id"], "command": "set_host_tools", "success": true, "data": { "toolNames": ["remove"] } });
+                writeln!(omp_answers, "{answer}").unwrap();
+            }
+        }
+    });
+    let mut send = move |frame: Value| writeln!(omp_out, "{frame}").unwrap();
+    send(json!({ "type": "ready" }));
+    let options = ClientOptions { tools: vec![tool], ..ClientOptions::default() };
+    let (client, _events) = Client::from_io(client_read, client_write, options).unwrap();
+    c.state.lock().proc = Some(Proc { client: Arc::new(client), pid: 0, redactor: Arc::default(), stamp: None, _cgroup: None });
+    send(json!({ "type": "host_tool_call", "id": "h1", "toolCallId": "t1", "toolName": "remove", "arguments": {} }));
+    // Never waits for the lock itself: with the fault that would hang the test, too.
+    let open = || c.state.try_lock_for(Duration::from_secs(5)).expect("the agent is locked for good").requests.len();
+    let until = async |n: usize| {
+        for _ in 0..2000 {
+            if open() == n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{} dialogs open, not {n}", open());
+    };
+    until(1).await;
+    send(json!({ "type": "host_tool_cancel", "id": "x1", "targetId": "h1" }));
+    until(0).await;
+    // What follows the closing needs the agent as well.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(open(), 0);
+    assert!(agents.confirmations.lock().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn an_answer_by_the_coordinator_reaches_the_agent_and_says_who_gave_it() {
     let root = temp();

@@ -25,5 +25,9 @@
   other agent is starting, running or waiting: a restart interrupts all of them, you included.
 - **Feed** (`feed.*`): Coocoo's own entries appear with a normal release, not with a pre-release. `gh auth status`
   without `--active` takes a minute on homebase (a second login is locked away).
+- **Locks**: `if let`/`match`/`for` on `x.lock()…` holds the lock to the end of the block: take the value out in a
+  statement of its own first. Never lock one agent's `state` while holding another's (or its own).
+  Stacks of a released macOS binary: rebuild its tag on a runner with rustc's `-Cdebuginfo=line-tables-only
+  -Csplit-debuginfo=packed -Cstrip=none` added by a `RUSTC_WRAPPER`; the code stays byte for byte the same.
 - **Shared checkout**: other agents may work here at the same time. Commit only your own changes.
 - **Style**: the user writes German; UI texts, code comments and docs are English.
