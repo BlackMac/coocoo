@@ -39,7 +39,7 @@ page_head([
 
   <section id="cost">
     <h2>What it costs</h2>
-    <p>Coocoo is free. The agents use your subscription or key, and several use it up faster than one. When 10&nbsp;% or less of a short limit is left, such as five hours, what agents start by themselves waits.</p>
+    <p>Coocoo is free. The agents use your subscription or key, and several use it up faster than one. When 10&nbsp;% or less of a short limit is left, such as five hours, what agents start by themselves waits. At the limit, the agents wait and then carry on by themselves.</p>
     <p>One example: an agent built a feature of Coocoo in two and a half hours, for about $15 at API prices.</p>
     <p id="improver">The Improver looks for friction in how your agents work and suggests small fixes. It is off at first. A round cost $0.65 to $1.55 in our measurements.</p>
     <p>Idle, Coocoo itself takes <?= e($stats['daemon_rss_mb']) ?> MB of memory (<?= e($stats['version']) ?>, fresh install on Linux).</p>

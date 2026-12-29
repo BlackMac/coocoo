@@ -70,8 +70,8 @@ const MORNING = env({
   halo: ['#ffdca0', 0.45], az: -48, el: 30, stars: 0, day: 1, shadow: 0.93,
 });
 const LIGHT = [
-  [0, DAWN], [0.75, DAWN], [1.2, GREY], [1.75, GREY], [2.15, DAY], [4.6, DAY], [5.3, DUSK], [5.6, DUSK], [5.85, TWILIGHT],
-  [6.1, NIGHT], [6.75, NIGHT], [7.1, STILL], [7.8, STILL], [8.15, MORNING], [9, MORNING],
+  [0, DAWN], [0.75, DAWN], [1.2, GREY], [1.75, GREY], [2.15, DAY], [4.6, DAY], [5.3, DUSK], [5.5, DUSK], [5.77, TWILIGHT],
+  [6.03, NIGHT], [6.75, NIGHT], [7.1, STILL], [7.8, STILL], [8.15, MORNING], [9, MORNING],
 ];
 
 const at = (list, p, pos) => {

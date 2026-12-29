@@ -174,7 +174,7 @@ function start() {
       const half = l.el.offsetWidth / 2 + 8, left = half + (view.tall ? 0 : view.boxes[l.scene][0]), top = view.boxes[l.scene][1] + view.shift[l.scene] + 22;
       l.el.style.transform = `translate(${clamp(sx, left, Math.max(left, w - half)).toFixed(1)}px, ${Math.max(sy, view.tall ? top : 90).toFixed(1)}px) translate(-50%, -100%)`;
     }
-    const dark = p > 5.82 && p < 7.96;
+    const dark = p > 5.74 && p < 7.96;
     if (dark !== night) { night = dark; root.dataset.sky = dark ? 'night' : 'day'; }
   }
 

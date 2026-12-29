@@ -32,7 +32,9 @@ visitor. The page is one day: dawn, grey factory, noon, dusk, night, morning.
   where every other “Download” leads. Approvals, reach, costs and limits are on `/good-to-know`, the steps on `/setup`.
 - **Old links** to parts that are gone go to what replaced them: the list is in `boot.js`.
 - **Scenes and story.** A scene of the page shows a part of the world's story while it is held (`SCENES` in `story.js`);
-  the assembly line comes apart and the night falls within one scene (`long` in `site.css`). The sheet with the app hides
+  the assembly line comes apart and the night falls within one scene (`long` in `site.css`). A closed laptop does not
+  work: when it closes at night (`evening` in `world.js`), nothing on it glows or flies any more, and nothing moves from
+  it to the other computers. The sheet with the app hides
   the jump between team and fleet, so it always fills the screen.
 - **Invented projects** are marked as such.
 - **Screenshots of the app** (`assets/img/app-*.webp`) come from the built interface and a faked daemon:
@@ -53,7 +55,7 @@ visitor. The page is one day: dawn, grey factory, noon, dusk, night, morning.
   no textures. It lowers its resolution when frames take too long, stops off screen and in hidden tabs.
 - **After changes in `world/`** run `world/build.sh` (esbuild 0.28.2 through `npx`) and commit
   `public/assets/js/world.js`. When a scene looks different, render its stills again:
-  `node world/stills.mjs http://127.0.0.1:8080/ <Chromium binary>` (needs `playwright-core` where Node
+  `node world/stills.mjs http://127.0.0.1:8080/ <Chromium binary> [scene]` (needs `playwright-core` where Node
   finds it, and ImageMagick).
 - **Screenshots while the page still scrolls lie:** a browser's own screenshot can show the fixed bar and picture too
   low by the way that is left, with a stripe above. Let the scrolling come to rest first; what is really on the screen

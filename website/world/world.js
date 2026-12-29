@@ -14,6 +14,7 @@ const C = {
   night: rgb('#0f1533'), kraft: rgb('#d9dce6'),
 };
 const ID = euler(0);
+const AWAKE = { rest: 0, lie: 0, under: 0 };
 const RING = { r: 2.92, dot: 2.04 }; // of the logo, at size 1
 const LINE = { z: 15, y: 2.1, from: -20, to: 20, turn: 0.7 };
 export const GATES = [-14, -7, 0, 7, 14];
@@ -24,16 +25,17 @@ const TABLES = [168, 138, 108, 76, 46, 16].map((d, i) => {
 });
 const APP = { x: 7.3, z: -4.6, yaw: -0.42 };
 
-// The other projects: device, place on it, radius, product. Two layouts, the narrow one for upright screens.
+// The other projects: device, place on it, radius, product; `rise`: how high the ways there go, and to
+// the project of the near scenes: clear of the laptop's lid at every angle. Two layouts, the narrow one for upright screens.
 const wide = {
   tower: [-57, -14], server: [58, -10],
   discs: [[-24, 0, 3, 7.4, 1], [24, 0, 4, 7.4, 2], [-57, 43, -10, 10, 3], [47.5, 18, -9, 8.4, 4], [68.5, 18, -11, 8.4, 5]],
-  fleet: [-4, -3, 45, 2.3],
+  fleet: [-4, -3, 45, 2.3], rise: [13, 13, 13, 29, 29, 13],
 };
 const narrow = {
   tower: [-33, -64], server: [35, -60],
   discs: [[-24, 0, 3, 7.4, 1], [24, 0, 4, 7.4, 2], [-33, 43, -60, 10, 3], [25, 18, -59, 8.2, 4], [45, 18, -61, 8.2, 5]],
-  fleet: [0, -3, 44, 2.5],
+  fleet: [0, -3, 44, 2.5], rise: [13, 13, 20, 41, 41, 13],
 };
 
 export class World {
@@ -94,6 +96,7 @@ export class World {
     this.view = view;
     this.lamp = 1 - view.day;
     this.nLights = 0;
+    this.evening(p);
     const open = view.open;
     this.ground.add(0, -3, 0, ID, 900, 1, 900, 0, C.white, 0, -2);
     // The laptop's deck is the ground of the near scenes.
@@ -114,6 +117,29 @@ export class World {
     }
   }
 
+  /**
+   * The laptop is closed for the night. A closed laptop does not work: first its birds land and its lights go out
+   * (`rest`), then what stands on it lies down (`lie`), the lid comes down (`shut`), and out of sight under it
+   * everything folds flat (`under`). The other computers work on. On the way to the next scene the lid becomes its
+   * ground, and the project rises from it, still asleep (`again`).
+   */
+  evening(p) {
+    this.shut = smooth(5.7, 6.32, p);
+    this.again = smooth(6.8, 7.02, p);
+    this.rest = smooth(5.58, 5.9, p);
+    this.lie = smooth(5.72, 6, p);
+    this.under = smooth(0.9, 0.975, this.shut);
+    // The screen goes dark just before the lid hides it.
+    this.screen = 1 - smooth(0.45, 0.85, this.shut);
+    const k = 1 - this.again;
+    this.near = { rest: this.rest * k, lie: this.lie * k, under: this.under * k }; // the project of the near scenes
+  }
+
+  /** How far a project has gone to rest: only those on the laptop do. `k` as in `home`. */
+  asleep(k) {
+    return k < 0 ? this.near : k < 2 ? this : AWAKE;
+  }
+
   light(x, y, z, r, col, power) {
     if (this.nLights >= LIGHTS || power < 0.01) return;
     const l = this.lights[this.nLights++];
@@ -124,7 +150,8 @@ export class World {
   /** The user's sentence, and later the question for the user. */
   stepSpark(p, time, dt, view) {
     const rise = smooth(2.8, 3.15, p) * 0.5;
-    const dot = [RING.dot, RING.r + 0.08 + rise, 0];
+    const { rest, lie, under } = this.near;
+    const dot = [RING.dot, lerp(RING.r, 0.4, lie) + 0.08 + rise, -RING.r * lie];
     const wait = [lerp(-17, -10.5, smooth(1.2, 1.8, p)), LINE.y + 1.1, LINE.z];
     const free = [Math.sin(time * 0.7) * 2, 9 + Math.sin(time) * 0.8, 13];
     let t = mix3(dot, wait, smooth(0.8, 1.15, p));
@@ -144,13 +171,13 @@ export class World {
     if (!this.sparkSet || Math.hypot(t[0] - s[0], t[1] - s[1], t[2] - s[2]) > 60) { this.spark = [...t]; this.sparkSet = true; } else for (let i = 0; i < 3; i++) s[i] += (t[i] - s[i]) * k;
     const [x, y, z] = this.spark;
     const dull = smooth(1, 1.25, p) * (1 - smooth(1.7, 1.85, p));
-    const quiet = smooth(6.85, 7.1, p) * (1 - smooth(7.85, 8.1, p));
+    const quiet = smooth(6.85, 7.1, p) * (1 - smooth(7.85, 8.1, p)), on = 1 - rest;
     const pulse = 1 + Math.sin(time * 3.2) * 0.12 * (1 - dull);
-    const size = 0.8 * (1 + 0.25 * (1 - dull) * (pulse - 1) * 4);
+    const size = 0.8 * (1 + 0.25 * (1 - dull) * (pulse - 1) * 4) * (1 - under);
     const col = mix3(C.amber, C.white, 0.2);
-    this.balls.add(x, y, z, ID, size, size, size, 0, col, 0, (1 - dull) * 0.7 + this.lamp * 1.4);
-    this.e.addGlow(x, y, z, (2.6 + this.lamp * 1.6 + quiet) * pulse, C.amber, (1 - dull * 0.8) * (0.55 + 0.25 * this.lamp), this.lamp > 0.5 ? 0 : 0.75);
-    this.light(x, y, z, 9 + this.lamp * 6, C.amber, (1 - dull) * (0.5 + this.lamp * 2.2));
+    this.balls.add(x, y, z, ID, size, size, size, 0, col, 0, ((1 - dull) * 0.7 + this.lamp * 1.4) * on);
+    this.e.addGlow(x, y, z, (2.6 + this.lamp * 1.6 + quiet) * pulse, C.amber, (1 - dull * 0.8) * (0.55 + 0.25 * this.lamp) * on, this.lamp > 0.5 ? 0 : 0.75);
+    this.light(x, y, z, 9 + this.lamp * 6, C.amber, (1 - dull) * (0.5 + this.lamp * 2.2) * on);
   }
 
   /** Words come first: what flies and would cross them is not there. 0 to 1. */
@@ -201,13 +228,14 @@ export class World {
   /** The first project: its coordinator, tables and what is being made. */
   project(p, time) {
     const wide = smooth(2.78, 3.18, p) * (1 - smooth(7.88, 8.1, p)), rise = smooth(2.72, 3.12, p) * (1 - smooth(7.88, 8.1, p)), y = rise * 0.5, lamp = this.lamp;
+    const { rest, lie, under } = this.near, up = 1 - under;
     // While the line stands there is no coordinator.
     const ring = 1 - smooth(0.72, 0.95, p) * (1 - smooth(2.6, 2.95, p));
-    if (ring > 0.01) this.ring(0, RING.r * ring + y, 0, euler((1 - ring) * 2.4), ring, { glow: lamp * 0.35 });
-    if (rise <= 0) return;
-    this.discs.add(0, -0.4 + rise * 0.4, 0, ID, PROJECT.r * lerp(0.1, 1, wide), 0.5, PROJECT.r * lerp(0.1, 1, wide), 0, C.white);
+    if (ring > 0.01 && up > 0.01) this.standing(0, y, 0, ring * up, (1 - ring) * 2.4, lie, { glow: lamp * 0.35 * (1 - rest) });
+    if (rise <= 0 || up < 0.01) return;
+    this.discs.add(0, -0.4 + rise * 0.4, 0, ID, PROJECT.r * lerp(0.1, 1, wide) * up, 0.5 * up, PROJECT.r * lerp(0.1, 1, wide) * up, 0, C.white);
 
-    const out = (i) => smooth(2.95 + i * 0.03, 3.2 + i * 0.03, p) * (rise < 1 && p > 4 ? rise : 1);
+    const out = (i) => smooth(2.95 + i * 0.03, 3.2 + i * 0.03, p) * (rise < 1 && p > 4 ? rise : 1) * up;
     TABLES.forEach(([x, z], i) => {
       const g = out(i);
       if (g <= 0) return;
@@ -218,24 +246,34 @@ export class World {
     });
 
     if (p < 7.98) this.app(p, y);
-    if (lamp > 0) this.light(0, 5, 2.5, 17, mix3(C.soft, C.white, 0.5), lamp * (1.1 - 0.75 * smooth(6.85, 7.1, p) * (1 - smooth(7.8, 8, p)) * (this.answer ? 1 - smooth(0.4, 1.6, this.wake) : 1)));
+    if (lamp > 0) this.light(0, 5, 2.5, 17, mix3(C.soft, C.white, 0.5), lamp * (1 - rest) * (1.1 - 0.75 * smooth(6.85, 7.1, p) * (1 - smooth(7.8, 8, p)) * (this.answer ? 1 - smooth(0.4, 1.6, this.wake) : 1)));
+  }
+
+  /** A ring on its lowest point; `lie`: how far it has lain down on its back. */
+  standing(x, y, z, s, yaw, lie, look) {
+    const a = (lie * Math.PI) / 2, h = RING.r * Math.cos(a) + 0.4 * Math.sin(a), b = -RING.r * Math.sin(a);
+    this.ring(x + Math.sin(yaw) * b * s, y + h * s, z + Math.cos(yaw) * b * s, euler(yaw, -a), s, look);
   }
 
   /** The photo app from the sentence with its paid plans, put together piece by piece. */
   app(p, y) {
-    const q = euler(APP.yaw), s = Math.sin(APP.yaw), c = Math.cos(APP.yaw);
+    const q = euler(APP.yaw, (-this.near.lie * Math.PI) / 2), s = Math.sin(APP.yaw), c = Math.cos(APP.yaw);
     const grow = smooth(2.98, 3.72, p) * 29 * (1 - smooth(7.86, 7.98, p)) + smooth(3, 3.2, p);
-    const at = (u, v, w) => [APP.x + u * c + w * s, y + v, APP.z - u * s + w * c];
+    // It lies down on its back when the laptop is closed.
+    const { rest, lie, under } = this.near, up = 1 - under, a = (lie * Math.PI) / 2, sa = Math.sin(a), ca = Math.cos(a);
+    if (up < 0.01) return;
+    const place = (u, v, w) => [APP.x + (u * c + w * s) * up, y + v * up, APP.z + (w * c - u * s) * up];
+    const at = (u, v, w) => place(u, v * ca + (w + 0.2) * sa, w * ca - v * sa);
     let i = 0;
     const piece = (u, v, w, sx, sy, sz, col, { glow = 0, ball = 0 } = {}) => {
       const k = clamp(grow - i++);
       if (k <= 0) return;
-      const e = 1 - (1 - k) ** 3, pop = e * (1 + Math.sin(e * Math.PI) * 0.12);
+      const e = 1 - (1 - k) ** 3, pop = e * (1 + Math.sin(e * Math.PI) * 0.12) * up;
       const [x, yy, z] = at(u, v + (1 - e) * 2.2, w + (1 - e) * 1.6);
       if (ball) this.balls.add(x, yy, z, q, sx * pop, sy * pop, sz * pop, 0, col, 0, glow);
       else this.box(x, yy, z, q, sx * pop, sy * pop, sz * pop, col, glow, 0.07);
     };
-    const lit = this.lamp * 0.35;
+    const lit = this.lamp * 0.35 * (1 - rest);
     piece(0, 3.9, 0, 7, 7.2, 0.4, C.white, { glow: lit * 0.4 });
     piece(0, 7.15, 0.28, 7, 0.72, 0.2, C.ink);
     for (const [k, col] of [C.coral, C.amber, C.green].entries()) piece(-3.05 + k * 0.42, 7.16, 0.42, 0.26, 0.26, 0.14, col, { ball: 1 });
@@ -285,18 +323,24 @@ export class World {
     const m = this.map, lamp = this.lamp;
     const g = smooth(4.72, 5.12, p) * (1 - smooth(6.95, 7.2, p));
     if (g <= 0) return;
-    // Laptop: keys and the lid with its screen.
-    const key = smooth(4.8, 5.15, p) * (1 - smooth(6.9, 7.1, p));
-    for (let r = 0; r < 4; r++) for (let k = 0; k < 13; k++) {
-      this.box(-27.5 + k * 4.55 + (r % 2) * 0.5, 0.25 * key, -20.4 + r * 2.7, ID, 3.9, 0.6 * key, 2.1, C.kraft, 0, 0.12);
+    // Laptop: keys and the lid with its screen. Closed, it leaves by sinking into the deck.
+    const key = smooth(4.8, 5.15, p), keys = key * (1 - this.under), sunk = smooth(6.72, 6.92, p);
+    if (keys > 0) for (let r = 0; r < 4; r++) for (let k = 0; k < 13; k++) {
+      this.box(-27.5 + k * 4.55 + (r % 2) * 0.5, 0.25 * keys, -20.4 + r * 2.7, ID, 3.9, 0.6 * keys, 2.1, C.kraft, 0, 0.12);
     }
-    const tilt = lerp(0.05, 1.28, key), ly = Math.sin(tilt), lz = -Math.cos(tilt);
-    const lid = (u, v, w, sx, sy, sz, col, glow) => this.box(u, ly * v - lz * 0 + Math.cos(tilt) * w, -24 + lz * v + Math.sin(tilt) * w, euler(0, tilt - Math.PI / 2), sx, sy, sz, col, glow, 0.25);
-    lid(0, 21.5 * g, 0, 68 * g, 43 * g, 1.4, C.paper, 0);
-    lid(0, 21.5 * g, 0.8, 63 * g, 38 * g, 0.3, C.night, lamp * 0.8);
-    if (key > 0.9) for (let i = 0; i < 6; i++) {
-      lid(-24, 35 - i * 4.6, 1.1, 2, 2, 0.2, i === 2 ? C.amber : C.green, 0.3 + lamp * 1.2);
-      lid(-4 - (i % 3) * 3, 35 - i * 4.6, 1.1, 30 - (i % 3) * 6, 1.4, 0.2, C.dark, lamp * 0.5);
+    if (sunk < 1) {
+      // The hinge comes up a little, so that the lid lies on the deck and not in it, and reaches its front edge.
+      const { shut } = this, tilt = lerp(lerp(0.05, 1.28, key), Math.PI, shut), ly = Math.sin(tilt), lz = -Math.cos(tilt);
+      const hinge = 1.5 * shut - 2.4 * sunk, long = lerp(43, 47, shut);
+      const lid = (u, v, w, sx, sy, sz, col, glow) => this.box(u, hinge + ly * v + Math.cos(tilt) * w, -24 + lz * v + Math.sin(tilt) * w, euler(0, tilt - Math.PI / 2), sx, sy, sz, col, glow, 0.25);
+      lid(0, (long / 2) * g, 0, 68 * g, long * g, 1.4, C.paper, 0);
+      if (shut > 0.5) this.discs.add(0, hinge + ly * 23 - Math.cos(tilt) * 0.72, -24 + lz * 23 - Math.sin(tilt) * 0.72, euler(0, tilt - Math.PI), 3.6, 0.15, 3.6, 0, C.white); // the maker's mark
+      lid(0, 21.5 * g, 0.8, 63 * g, 38 * g, 0.3, C.night, lamp * 0.8 * this.screen);
+      if (key > 0.9 && this.screen > 0) for (let i = 0; i < 6; i++) {
+        const on = this.screen;
+        lid(-24, 35 - i * 4.6, 1.1, 2, 2, 0.2, mix3(C.night, i === 2 ? C.amber : C.green, on), (0.3 + lamp * 1.2) * on);
+        lid(-4 - (i % 3) * 3, 35 - i * 4.6, 1.1, 30 - (i % 3) * 6, 1.4, 0.2, mix3(C.night, C.dark, on), lamp * 0.5 * on);
+      }
     }
     // A desktop computer and a small server.
     const [tx, tz] = m.tower, [sx, sz] = m.server;
@@ -310,16 +354,15 @@ export class World {
       for (let i = 0; i < 6; i++) this.box(sx - 16 + i * 4.4, y, sz + 18.1, ID, 3.3, 4 * g, 0.4, C.dark, 0, 0.12);
       for (let i = 0; i < 3; i++) this.box(sx + 13 + i * 2, y, sz + 18.2, ID, 0.9, 0.9 * g, 0.4, (time * 2 + i * 1.7 + r) % 5 < 4 ? C.green : C.dark, 0.3 + lamp * 1.5, 0.1);
     }
-    // The projects on them. One waits at a limit for a while, and goes on by itself.
+    // The projects on them.
     m.discs.forEach(([x, y, z, r, kind], i) => {
-      const k = smooth(4.82 + i * 0.05, 5.1 + i * 0.05, p) * g;
+      const { rest, lie, under } = this.asleep(i), k = smooth(4.82 + i * 0.05, 5.1 + i * 0.05, p) * g * (1 - under);
       if (k <= 0) return;
-      const rest = this.resting(i, p);
-      const on = lamp * (1 - rest);
+      const on = lamp * (1 - rest), a = (lie * Math.PI) / 2, h = lerp(RING.r, 0.4, lie) * 1.3;
       this.discs.add(x, y, z, ID, r * k, 0.6 * k, r * k, 0, C.white);
-      this.ring(x - r * 0.2, y + 0.6 + RING.r * 1.3 * k, z, euler(0.1), 1.3 * k, { glow: on * 0.7, outer: rest > 0.5 ? C.dark : C.blue, inner: rest > 0.5 ? C.grey : C.soft });
-      this.balls.add(x - r * 0.2 + RING.dot * 1.3 * k, y + 0.6 + RING.r * 1.3, z, ID, k, k, k, 0, C.white, 0, on);
-      this.product(kind, x, y + 0.6, z, r, k, on, time);
+      this.standing(x - r * 0.2, y + 0.6, z, 1.3 * k, 0.1, lie, { glow: on * 0.7 });
+      this.balls.add(x - r * 0.2 + RING.dot * 1.3 * k, y + 0.6 + h, z - RING.r * 1.3 * Math.sin(a) * k, ID, k, k, k, 0, C.white, 0, on);
+      this.product(kind, x, y + 0.6, z, r, k * (1 - lie * 0.85), on, time);
       this.e.addGlow(x, y + 3, z, r * 1.5, mix3(C.amber, C.white, 0.4), on * 0.3, 0);
       if (i > 1) this.light(x, y + 6, z + 3, r * 2.6, mix3(C.amber, C.white, 0.5), on * 1.5);
     });
@@ -330,10 +373,12 @@ export class World {
     this.ring(fx, fy + 0.8 + RING.r * fs * k, fz, euler(0.05), fs * k, { glow: lamp * 0.5 });
     // Work goes out along these ways, results come back.
     [...m.discs, [0, 0, 0]].forEach(([x, y, z], i) => {
-      const len = Math.hypot(x - fx, z - fz), n = Math.round(clamp(len / 5, 9, 18));
+      const way = 1 - (i === 5 ? this : this.asleep(i)).rest;
+      if (way <= 0) return;
+      const len = Math.hypot(x - fx, z - fz), n = Math.round(clamp(len / 5, 9, 18)), up = m.rise[i];
       for (let j = 0; j < n; j++) {
-        const u = fract((j + time * 0.35) / n), a = this.arch(fx, fy + RING.r * fs * 2, fz, x, y + 7, z, u), b = this.arch(fx, fy + RING.r * fs * 2, fz, x, y + 7, z, u + 0.01);
-        const e = Math.sin(u * Math.PI) ** 0.5 * k;
+        const u = fract((j + time * 0.35) / n), a = this.arch(fx, fy + RING.r * fs * 2, fz, x, y + 7, z, u, up), b = this.arch(fx, fy + RING.r * fs * 2, fz, x, y + 7, z, u + 0.01, up);
+        const e = Math.sin(u * Math.PI) ** 0.5 * k * way;
         this.box(a[0], a[1], a[2], euler(Math.atan2(b[0] - a[0], b[2] - a[2]), -Math.atan2(b[1] - a[1], Math.hypot(b[0] - a[0], b[2] - a[2]))), 0.5 * e, 0.5 * e, 1.7 * e, i === 5 ? C.amber : C.white, 0.15 + lamp * 0.7, 0.1);
       }
     });
@@ -343,12 +388,8 @@ export class World {
     this.light(fx, fy + 9, fz + 5, 30, mix3(C.soft, C.white, 0.4), lamp * 1.3 * k);
   }
 
-  arch(ax, ay, az, bx, by, bz, u) {
-    return [lerp(ax, bx, u), lerp(ay, by, u) + Math.sin(u * Math.PI) * 13, lerp(az, bz, u)];
-  }
-
-  resting(i, p) {
-    return i === 3 ? smooth(6.2, 6.3, p) * (1 - smooth(6.52, 6.62, p)) : 0;
+  arch(ax, ay, az, bx, by, bz, u, up) {
+    return [lerp(ax, bx, u), lerp(ay, by, u) + Math.sin(u * Math.PI) * up, lerp(az, bz, u)];
   }
 
   /** Something different in every project, always made of a few pieces. */
@@ -420,17 +461,22 @@ export class World {
         else if (i < 30 && name === 'fleet') this.messenger(b, time, o);
         else {
           const at = this.home(b), u = time * (0.35 + b.c * 0.25) + b.a * TAU, r = at[3] * (0.55 + b.b * 0.6);
-          const rest = at[4] >= 0 ? this.resting(at[4], p) : 0;
           o.x = at[0] + Math.cos(u) * r; o.z = at[2] + Math.sin(u) * r;
           o.y = at[1] + 4 + b.c * 5 + Math.sin(u * 2 + b.d * 6) * 0.8;
           // Other projects are out of sight as long as the picture shows only this one.
           o.size = at[4] < 0 ? (b.b < 0.18 ? 0.5 : 0) : this.view.open * (1.15 + b.d * 0.4);
-          if (rest > 0) this.perch(b, at, o, rest);
+        }
+        if (this.rest > 0) {
+          // Those on the laptop land, one after the other, and stay.
+          const at = this.bed(b), late = b.c * 0.4, unseen = o.size === 0 && i >= 30;
+          if (at[4] < 2) this.perch(b, at, o, smooth(late, late + 0.6, this.rest));
+          o.size *= unseen ? 0 : 1 - this.asleep(at[4]).under;
         }
         break;
       case 'sleep': {
-        const at = this.home(b);
-        this.perch(b, i < 6 ? [TABLES[i][0], 1.25, TABLES[i][1], 0, -1] : at, o, 1);
+        const at = this.bed(b);
+        this.perch(b, at, o, 1);
+        o.size *= 1 - this.asleep(at[4]).under;
         if (this.wake >= 0) {
           // The answer is there: they start again, one after the other.
           const k = smooth(0.7 + b.a * 1.3, 1.5 + b.a * 1.3, this.wake), t = this.tmp;
@@ -459,10 +505,15 @@ export class World {
     return k === d.length ? (this.own ??= [0, 0.5, 0, 9, -1]) : [d[k][0], d[k][1], d[k][2], d[k][3], k];
   }
 
+  /** Where it sleeps: the six at their tables, the others at home. */
+  bed(b) {
+    return b.i < 6 ? [TABLES[b.i][0], 1.25, TABLES[b.i][1], 0, -1] : this.home(b);
+  }
+
   perch(b, at, o, k) {
     const a = b.a * TAU, r = at[3] * (0.35 + b.b * 0.55);
     o.x = lerp(o.x ?? 0, at[0] + Math.cos(a) * r, k); o.z = lerp(o.z ?? 0, at[2] + Math.sin(a) * r, k); o.y = lerp(o.y ?? 0, at[1] + 0.75, k);
-    o.fold = lerp(1, 0.12, k); o.flat = k; o.yaw = a * 3; o.pitch = 0; o.roll = 0; o.size = at[4] >= 0 ? this.view.open : lerp(o.size, 0.8, k); o.rate = 3;
+    o.fold = lerp(1, 0.12, k); o.flat = k; o.yaw = a * 3; o.pitch = 0; o.roll = 0; o.lift = 1 - k; o.size = at[4] >= 0 ? lerp(o.size, this.view.open, k) : lerp(o.size, 0.8, k); o.rate = 3;
   }
 
   /** One of the six: from the coordinator to its own table, to the finished thing, and back. */
@@ -484,16 +535,17 @@ export class World {
     o.u = u;
     if (o === this.tmp) return;
     // What it works on: grows on the table, is carried over, becomes part of the whole.
-    if (p > 3.1 && p < 6.9) {
+    const work = 1 - this.rest;
+    if (p > 3.1 && work > 0) {
       const y = 0.5 + 0.75;
       if (u > 0.13 && u < 0.6) {
         const g = smooth(0.13, 0.55, u);
         for (let j = 0; j < 4; j++) {
-          const e = clamp(g * 4 - j);
+          const e = clamp(g * 4 - j) * work;
           this.box(x + (j % 2) * 0.62 - 0.31, y + 0.3 * e, z + (j >> 1) * 0.62 - 0.31, ID, 0.56 * e, 0.6 * e * (1 + (j % 3) * 0.3), 0.56 * e, j === 1 ? C.white : b.col, this.lamp * 0.3, 0.05);
         }
-      } else if (u >= 0.6 && u < 0.78) this.box(b.x, b.y - 0.75, b.z, euler(b.yaw), 0.95, 0.7, 0.95, b.col, this.lamp * 0.3, 0.06);
-      else if (u < 0.13) this.balls.add(b.x, b.y - 0.45, b.z, ID, 0.34, 0.34, 0.34, 0, C.amber, 0, 0.8);
+      } else if (u >= 0.6 && u < 0.78) this.box(b.x, b.y - 0.75, b.z, euler(b.yaw), 0.95 * work, 0.7 * work, 0.95 * work, b.col, this.lamp * 0.3 * work, 0.06);
+      else if (u < 0.13) this.balls.add(b.x, b.y - 0.45, b.z, ID, 0.34 * work, 0.34 * work, 0.34 * work, 0, C.amber, 0, 0.8 * work);
     }
   }
 
@@ -504,7 +556,7 @@ export class World {
     const u = fract(time * 0.055 + b.a + j / 24), out = u < 0.5, s = out ? u * 2 : 2 - u * 2, k = s * s * (3 - 2 * s);
     const side = (out ? 1 : -1) * 3.5;
     o.x = lerp(fx + RING.dot * fs, x, k) + side * Math.sin(k * Math.PI);
-    o.y = lerp(fy + RING.r * fs, y + 6, k) + Math.sin(k * Math.PI) * 17;
+    o.y = lerp(fy + RING.r * fs, y + 6, k) + Math.sin(k * Math.PI) * (m.rise[d] + 4);
     o.z = lerp(fz, z, k);
     o.size = 3.2; o.rate = 6;
   }

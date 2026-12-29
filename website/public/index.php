@@ -97,10 +97,10 @@ function still(int $n, string $alt): void
 
 <section class="scene long" data-scene="3" id="fleet">
   <div class="pin">
-    <?php still(3, 'A laptop, a desktop computer and a server at night under the stars. Each carries projects with their own glowing ring, and birds fly between them and one large ring in front.') ?>
+    <?php still(3, 'Night. The laptop is closed and dark. On the desktop computer and the server beside it the projects still glow, and birds fly between them and one large ring that stands in front.') ?>
     <div class="copy">
       <h2>All your projects, day and&nbsp;night.</h2>
-      <p class="say">On one computer or several. At a usage limit, the agents wait and then carry on by themselves.</p>
+      <p class="say">Close your laptop. The agents on your other computers carry&nbsp;on.</p>
     </div>
   </div>
 </section>
