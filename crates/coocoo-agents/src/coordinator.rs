@@ -1031,7 +1031,10 @@ impl Agents {
             Some(confirmed) => Ok(confirmed),
             None => {
                 self.confirmations.lock().remove(&id);
-                if let Some(request) = agent.state.lock().resolve_request(&id) {
+                // Its own statement: in the condition the lock would last to the end of the block,
+                // where closing the request takes it again.
+                let resolved = agent.state.lock().resolve_request(&id);
+                if let Some(request) = resolved {
                     self.emit_resolved(&agent.id, &id);
                     self.request_closed(&agent, &request, crate::relay::End::Withdrawn);
                     self.changed(&agent);
