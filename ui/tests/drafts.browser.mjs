@@ -1,5 +1,5 @@
 // HTML drafts reach nothing outside themselves, in real browsers: `npm run test:browser`.
-// Needs Chrome and Playwright's WebKit (`npx playwright-core install webkit`).
+// Needs Chrome and Playwright's WebKit (`npx playwright-core install webkit`; `WEBKIT=<path>` takes another one).
 import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
 import { readFileSync } from 'node:fs';
@@ -162,7 +162,7 @@ after(async () => {
 
 for (const [engine, start] of [
   ['Chrome', () => chromium.launch({ channel: 'chrome' })],
-  ['WebKit', () => webkit.launch()],
+  ['WebKit', () => webkit.launch({ executablePath: process.env.WEBKIT })],
 ]) {
   test(engine, async (t) => {
     const browser = await start();

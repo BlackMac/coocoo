@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { untrack } from 'svelte';
   import { fleet } from '../lib/fleet.svelte';
   import { cost, duration } from '../lib/format';
   import { copyText } from '../lib/clipboard';
   import type { Subagent, TimelineImage, TimelineItem } from '../lib/protocol';
+  import { Tail } from '../lib/tail.svelte';
   import { ui } from '../lib/ui.svelte';
   import { ArrowDown, ChevronLeft, ChevronRight, MessageSquareText } from '../lib/icons';
   import ItemList from '../agent/ItemList.svelte';
@@ -100,31 +101,10 @@
   // ─── Follow the newest message ───────────────────────────────────────────────────────────────
   let scroller = $state<HTMLDivElement>();
   let content = $state<HTMLDivElement>();
-  let stick = $state(true);
-  let lastTop = 0;
+  const tail = new Tail();
+  $effect(() => (scroller && content ? tail.attach(scroller, content) : undefined));
   $effect(() => {
-    if (!content || !scroller) return;
-    const el = scroller;
-    const ro = new ResizeObserver(() => {
-      if (stick) el.scrollTop = el.scrollHeight;
-    });
-    ro.observe(content);
-    return () => ro.disconnect();
-  });
-  function onscroll() {
-    const el = scroller;
-    if (!el) return;
-    // Content growth never moves scrollTop up, so only an upward scroll (the user) unpins.
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 40) stick = true;
-    else if (el.scrollTop < lastTop) stick = false;
-    lastTop = el.scrollTop;
-  }
-  function toBottom() {
-    stick = true;
-    scroller?.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
-  }
-  $effect(() => {
-    if (loaded && scroller) void tick().then(() => scroller && (scroller.scrollTop = scroller.scrollHeight));
+    if (loaded && scroller) untrack(() => tail.toEnd());
   });
 
   function onclick(e: MouseEvent) {
@@ -166,7 +146,7 @@
     {#if sub.description && sub.description !== sub.id}<div class="desc">{sub.description}</div>{/if}
   </div>
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="scroller" bind:this={scroller} {onscroll} {onclick}>
+  <div class="scroller" bind:this={scroller} onscroll={() => tail.scrolled()} {onclick}>
     <div class="content" bind:this={content}>
       {#if hasMore}<div class="faint more">Earlier messages are not shown.</div>{/if}
       {#if !sub.sessionFile}
@@ -182,8 +162,8 @@
       {#if live}<div class="working"><span class="dots"><i></i><i></i><i></i></span><span class="ellipsis">{sub.activity ?? 'Working…'}</span></div>{/if}
     </div>
   </div>
-  {#if !stick}
-    <button class="jump btn sm" onclick={toBottom}><ArrowDown size={13} /> Latest</button>
+  {#if !tail.stick}
+    <button class="jump btn sm" onclick={() => tail.toEnd(true)}><ArrowDown size={13} /> Latest</button>
   {/if}
 </div>
 

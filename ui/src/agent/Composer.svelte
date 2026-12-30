@@ -108,9 +108,13 @@
   // Auto-grow the textarea up to ~40% of the viewport.
   $effect(() => {
     void draft.text;
-    if (!ta) return;
+    const box = ta?.parentElement;
+    if (!ta || !box) return;
+    // The box keeps its height while the text is measured, or the chat above would grow and scroll.
+    box.style.height = `${box.offsetHeight}px`;
     ta.style.height = 'auto';
     ta.style.height = `${Math.min(ta.scrollHeight, window.innerHeight * 0.4)}px`;
+    box.style.height = '';
   });
 
   // Focus the composer when the agent opens (desktop only: avoid popping the phone keyboard).

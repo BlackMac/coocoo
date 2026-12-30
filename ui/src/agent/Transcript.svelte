@@ -4,6 +4,7 @@
   import type { AgentSummary, TimelineItem } from '../lib/protocol';
   import { base64Bytes } from '../lib/images';
   import { copyText } from '../lib/clipboard';
+  import { Tail } from '../lib/tail.svelte';
   import { ui } from '../lib/ui.svelte';
   import { ArrowDown } from '../lib/icons';
   import WaitText from '../components/WaitText.svelte';
@@ -16,19 +17,7 @@
 
   let scroller = $state<HTMLDivElement>();
   let content = $state<HTMLDivElement>();
-  /** Follow the tail while the user is at the bottom. */
-  let stick = $state(true);
-
-  let lastTop = 0;
-  /** Heights of the content and of what is seen of it, as last known. */
-  let extent = '';
-  const extentOf = (el: HTMLElement) => `${el.scrollHeight}/${el.clientHeight}`;
-  function pin() {
-    if (!scroller) return;
-    scroller.scrollTop = scroller.scrollHeight;
-    lastTop = scroller.scrollTop;
-    extent = extentOf(scroller);
-  }
+  const tail = new Tail();
 
   const working = $derived(!agent.paused && (agent.status === 'running' || agent.status === 'starting'));
 
@@ -77,50 +66,55 @@
   $effect(() => {
     const n = outbox.length;
     if (n > outboxSize && scroller) {
-      stick = true;
-      void tick().then(pin);
+      void tick().then(() => tail.toEnd());
     }
     outboxSize = n;
   });
 
-  // Keep pinned to the bottom as content grows (new items, streaming text, expanding rows) and the
-  // view changes (composer, keyboard).
-  $effect(() => {
-    if (!content || !scroller) return;
-    const el = scroller;
-    const ro = new ResizeObserver(() => {
-      if (stick) pin();
-      else extent = extentOf(el);
-    });
-    ro.observe(content);
-    ro.observe(el);
-    return () => ro.disconnect();
-  });
+  $effect(() => (scroller && content ? tail.attach(scroller, content) : undefined));
 
   // A sent message makes way for the stored one: at the tail again before the browser reports the
-  // jump in between as a scroll of the user's.
+  // jump in between as a scroll.
   $effect(() => {
     void pending.length;
     void timeline.items.length;
-    if (untrack(() => stick)) void tick().then(() => stick && pin());
+    untrack(() => tail.follow());
   });
 
   $effect(() => {
-    if (timeline.loaded && scroller) {
-      void tick().then(() => {
-        pin();
-        void fill();
-      });
-    }
+    if (timeline.loaded && scroller) untrack(() => (tail.toEnd(), void older()));
   });
 
-  /** A page of folded reports can be a few lines, with nothing to scroll that would load the next one. */
-  async function fill() {
-    for (let pages = 0; pages < 5 && scroller && timeline.hasMore && scroller.scrollHeight < scroller.clientHeight + 300; pages++) {
+  /** Loads what comes before while the top is near. A page of folded reports can add a few lines or
+   *  none, with nothing to scroll that would load the next one. */
+  async function older() {
+    for (let pages = 0; pages < 5 && scroller && scroller.scrollTop < 300; pages++) {
       if (!(await timeline.loadOlder())) return;
       await tick();
     }
   }
+
+  // What the user reads stays in its place when older messages come in above it.
+  let oldest: string | undefined;
+  let reading: { el: Element; top: number }[] = [];
+  $effect.pre(() => {
+    const first = timeline.items[0]?.id;
+    if (first === oldest) return;
+    oldest = first;
+    if (!scroller || !content || untrack(() => tail.stick)) return;
+    const { top, bottom } = scroller.getBoundingClientRect();
+    for (const el of content.children) {
+      const box = el.getBoundingClientRect();
+      if (box.top >= bottom) break;
+      if (box.bottom > top && !el.matches('.older')) reading.push({ el, top: box.top });
+    }
+  });
+  $effect(() => {
+    void timeline.items[0]?.id;
+    const kept = reading.find((r) => r.el.isConnected);
+    reading = [];
+    if (kept && scroller) scroller.scrollTop += kept.el.getBoundingClientRect().top - kept.top;
+  });
 
   /** Older pages loaded at most while looking for `at`, so a far-off moment cannot load everything. */
   const MAX_AT_PAGES = 20;
@@ -134,7 +128,7 @@
   });
 
   async function jumpTo(ms: number) {
-    stick = false;
+    tail.stick = false;
     // The first item at or after `ms` may sit in an older page while the oldest loaded one is still later.
     for (let pages = 0; pages < MAX_AT_PAGES && timeline.hasMore && (timeline.items[0]?.ts ?? 0) >= ms; pages++) {
       if (!(await timeline.loadOlder())) break;
@@ -152,23 +146,9 @@
     }, 2600);
   }
 
-  async function onscroll() {
-    const el = scroller;
-    if (!el) return; // scroll events can still fire while the view is torn down
-    // Content that shrinks (a fold closes) and a view that grows (the composer empties) move
-    // scrollTop up, too: only an upward scroll with nothing else changed is the user's and unpins.
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 40) stick = true;
-    else if (el.scrollTop < lastTop && extentOf(el) === extent) stick = false;
-    lastTop = el.scrollTop;
-    extent = extentOf(el);
-    if (el.scrollTop < 300 && timeline.hasMore && !timeline.loading) {
-      const before = el.scrollHeight;
-      const added = await timeline.loadOlder();
-      if (added) {
-        await tick();
-        el.scrollTop += el.scrollHeight - before;
-      }
-    }
+  function onscroll() {
+    tail.scrolled();
+    void older();
   }
 
   function onclick(e: MouseEvent) {
@@ -183,20 +163,15 @@
       (err) => ui.error('Copy failed', err),
     );
   }
-
-  function toBottom() {
-    stick = true;
-    scroller?.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
-  }
 </script>
 
 <div class="wrap">
   {#if agent.task}<TaskBar {agent} task={agent.task} onjump={jumpTo} />{/if}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="scroller" bind:this={scroller} {onscroll} {onclick}>
+  <div class="scroller" class:reading={!tail.stick} bind:this={scroller} {onscroll} {onclick}>
     <div class="content" bind:this={content}>
       {#if timeline.hasMore}
-        <div class="older">{#if timeline.loading}<span class="spinner"></span>{:else}<button class="btn ghost sm" onclick={() => timeline.loadOlder()}>Load earlier messages</button>{/if}</div>
+        <div class="older">{#if timeline.loading}<span class="spinner"></span>{:else}<button class="btn ghost sm" onclick={older}>Load earlier messages</button>{/if}</div>
       {:else if timeline.loaded}
         <div class="start faint">Session started {new Date(agent.createdAt).toLocaleString()}</div>
       {/if}
@@ -216,8 +191,8 @@
         {erroractions}
         freshUndo={agent.freshUndo}
         onkeepcontext={keepContext}
-        reading={!stick}
-        onunfold={() => (stick = false)}
+        reading={!tail.stick}
+        onunfold={() => (tail.stick = false)}
         onsubagent={(item, s) => ui.showSubagent(agentKey, `${item.id}/${s.id}`, { agentId: agent.id, projectId: agent.projectId ?? undefined })}
       />
       {#each pending as e (e.id)}
@@ -236,8 +211,8 @@
       {/if}
     </div>
   </div>
-  {#if !stick}
-    <button class="jump btn sm" onclick={toBottom}><ArrowDown size={13} /> Latest{#if agent.wait && agent.status === 'running'}<span class="jwait"><WaitText wait={agent.wait} host={agent.hostId} /></span>{/if}</button>
+  {#if !tail.stick}
+    <button class="jump btn sm" onclick={() => tail.toEnd(true)}><ArrowDown size={13} /> Latest{#if agent.wait && agent.status === 'running'}<span class="jwait"><WaitText wait={agent.wait} host={agent.hostId} /></span>{/if}</button>
   {/if}
 </div>
 
@@ -255,6 +230,10 @@
     overflow-y: auto;
     overflow-anchor: none;
   }
+  /* Items above get their real height once they come near: what is read stays in its place. */
+  .reading {
+    overflow-anchor: auto;
+  }
   .content {
     max-width: 920px;
     margin: 0 auto;
@@ -270,8 +249,13 @@
   .older,
   .start {
     display: flex;
+    align-items: center;
     justify-content: center;
     font-size: var(--fs-xs);
+  }
+  /* The spinner takes as much room as the button. */
+  .older {
+    min-height: 24px;
   }
   .loading {
     display: grid;
