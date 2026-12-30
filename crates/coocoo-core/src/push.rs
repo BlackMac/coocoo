@@ -38,6 +38,7 @@ type PushClient = Client<
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use web_push::{SubscriptionInfo, VapidSignatureBuilder, WebPushMessageBuilder};
 
 use crate::app::App;
@@ -487,10 +488,7 @@ impl Push {
         builder.set_vapid_signature(signature);
         let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
         builder.set_payload(web_push::ContentEncoding::Aes128Gcm, &bytes);
-        // The Topic header collapses queued messages while offline; it must be base64url
-        // (no ':'), so the SW tag keeps the readable form and this is a compact alias.
-        let topic = payload.tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(32).collect::<String>();
-        builder.set_topic(topic);
+        builder.set_topic(topic(&payload.tag));
         builder.set_ttl(TTL);
         let message = builder.build().map_err(|e| e.to_string())?;
         let request = web_push::request_builder::build_request::<Vec<u8>>(message);
@@ -675,6 +673,13 @@ async fn pushed_by(link: &PeerLink, device_key: &str, kind: &str) -> bool {
 
 fn device_key(key: String) -> Option<String> {
     (!key.is_empty() && key.len() <= 64).then_some(key)
+}
+
+/// Same tag, same `Topic`: the push service keeps only the latest of them for a device that is
+/// away. At most 32 characters of base64url (RFC 8030, 5.4), and Apple takes only what decodes as
+/// that; no text of 4n + 1 characters does, so it is not a shortened tag.
+fn topic(tag: &str) -> String {
+    B64.encode(&Sha256::digest(tag)[..24])
 }
 
 fn agent_hash(host_id: &str, agent_id: &str) -> String {

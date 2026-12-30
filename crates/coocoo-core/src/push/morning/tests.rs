@@ -12,7 +12,8 @@ const EIGHT: i64 = 1_799_132_400_000;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 
-/// A push service and the device behind it: what arrived, decrypted.
+/// A push service, at least as strict about the `Topic` as Apple's, and the device behind it: what arrived,
+/// decrypted, with its `topic`.
 struct Phone {
     url: String,
     keys: PushKeys,
@@ -41,22 +42,25 @@ impl Phone {
 
     async fn serve(socket: &mut tokio::net::TcpStream, private: &EcKeyComponents, auth: &[u8], seen: &Mutex<Vec<Value>>, answer: &Mutex<u16>) -> Option<()> {
         let mut data = Vec::new();
-        let (head, len) = loop {
+        let (head, len, topic) = loop {
             let mut buf = [0u8; 4096];
             let n = socket.read(&mut buf).await.ok().filter(|n| *n > 0)?;
             data.extend_from_slice(&buf[..n]);
             if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
-                let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())?;
+                let lines = String::from_utf8_lossy(&data[..end]).into_owned();
+                let header = |name: &str| lines.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_owned());
+                let len: usize = header("content-length")?.parse().ok()?;
                 if data.len() >= end + 4 + len {
-                    break (end + 4, len);
+                    break (end + 4, len, header("topic")?);
                 }
             }
         };
-        let status = *answer.lock();
+        let status = if topic.len() <= 32 && B64.decode(&topic).is_ok() { *answer.lock() } else { 400 };
         if status < 300 {
             let text = ece::decrypt(private, auth, &data[head..head + len]).unwrap();
-            seen.lock().push(serde_json::from_slice(&text).unwrap());
+            let mut message: Value = serde_json::from_slice(&text).unwrap();
+            message["topic"] = topic.into();
+            seen.lock().push(message);
         }
         socket.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.ok()
     }
@@ -192,14 +196,18 @@ impl Host {
     }
 }
 
-/// What arrives at once, `n` messages and no more: title, text and route, sorted.
-async fn arrive(phone: &Phone, n: usize) -> Vec<[String; 3]> {
+async fn wait_for(phone: &Phone, n: usize) {
     for _ in 0..500 {
         if phone.got.lock().len() >= n {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// What arrives at once, `n` messages and no more: title, text and route, sorted.
+async fn arrive(phone: &Phone, n: usize) -> Vec<[String; 3]> {
+    wait_for(phone, n).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let mut got: Vec<[String; 3]> = phone.take().iter().map(|p| ["title", "body", "hash"].map(|k| p[k].as_str().unwrap().to_owned())).collect();
     got.sort();
@@ -552,6 +560,56 @@ async fn a_test_message() {
     assert!(test().await.unwrap_err().1.contains("off and on again"));
     assert_eq!(test().await.unwrap_err().0, "not_found");
     assert!(phone.take().is_empty() && other.take().is_empty());
+    host.stop().await;
+}
+
+/// Apple refused that an agent needs the user: without its colon, `needs_you:` and 12 characters
+/// are 21, which is no base64url.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_push_service_takes_every_kind_of_message() {
+    let host = Host::new("one", &[], json!([{ "title": "do" }])).await;
+    let phone = Phone::new().await;
+    phone.on(&host, None, PushPrefs { at_once: true, ..PushPrefs::default() });
+    let (a, b) = ("18aa5d544885", "18aa5d544886");
+    let quota = |provider: &str, low: bool, over: bool| host.event("quota.updated", json!({ "provider": provider, "until": now_ms() + HOUR, "agents": ["A"], "over": over, "low": low }));
+    let need = json!({
+        "id": a, "hostId": "one", "kind": "todo", "title": "T", "reason": "R", "createdAt": 1, "updatedAt": 1,
+        "author": { "id": "x", "title": "X" }, "dueAt": now_ms() + 600_000,
+    });
+    for id in [a, b] {
+        host.event("agent.request", json!({ "id": "r", "agentId": id }));
+    }
+    host.finishes(a);
+    host.event("agent.updated", json!({ "id": b, "status": "error", "unread": true, "pendingRequests": 0 }));
+    host.event("needs.updated", json!({ "need": need, "alert": true }));
+    host.event("needs.updated", json!({ "need": need, "remind": true }));
+    let long = "a-provider-with-a-name-that-is-longer-than-a-topic";
+    for provider in ["anthropic", "openai-codex", long] {
+        quota(provider, false, false);
+        quota(provider, true, false);
+    }
+    host.push().dispatch(&host.daemon.app, "push.test", json!({ "endpoint": phone.url })).await.map_err(|e| e.message).unwrap();
+    let want: BTreeSet<String> = [format!("needs_you:{a}"), format!("needs_you:{b}"), format!("finished:{a}"), format!("failed:{b}"), format!("urgent:{a}"), format!("due:{a}"), "test".into()]
+        .into_iter()
+        .chain(["anthropic", "openai-codex", long].iter().flat_map(|p| [format!("quota:{p}"), format!("quota:{p}:low")]))
+        .collect();
+    wait_for(&phone, want.len()).await;
+    let mut got = phone.take();
+    // The morning message goes only to devices that want one.
+    host.push().subscriptions.lock()[0].prefs.at_once = false;
+    host.at(EIGHT).await;
+    got.extend(phone.take());
+    let tags: BTreeSet<String> = got.iter().map(|m| m["tag"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(tags, want.into_iter().chain(["morning".to_owned()]).collect());
+    let topics: BTreeSet<&str> = got.iter().map(|m| m["topic"].as_str().unwrap()).collect();
+    assert_eq!(topics.len(), tags.len(), "one for each tag: {got:?}");
+
+    // The next message with the same tag replaces the one that waits.
+    host.event("agent.request", json!({ "id": "r2", "agentId": a }));
+    wait_for(&phone, 1).await;
+    let again = phone.take().remove(0);
+    let first = got.iter().find(|m| m["tag"] == again["tag"]).unwrap();
+    assert_eq!(first["topic"], again["topic"]);
     host.stop().await;
 }
 
