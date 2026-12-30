@@ -181,6 +181,25 @@ for (const [engine, start] of [
         await p.context().close();
       });
 
+      await t.test(`${size}: growing content that throws the view back is not the user`, async () => {
+        const p = await open();
+        for (const top of [0, 500]) {
+          // What WebKit on macOS does by itself now and then.
+          await p.evaluate((top) => {
+            chat.push({ kind: 'assistant', text: 'New. '.repeat(500) });
+            return new Promise((done) =>
+              setTimeout(() => {
+                chat.push({ kind: 'assistant', text: 'More. '.repeat(500) });
+                queueMicrotask(() => done((document.querySelector('.scroller').scrollTop = top)));
+              }, 100),
+            );
+          }, top);
+          await p.waitForTimeout(250);
+          assert.deepEqual(await p.evaluate(() => [chat.follows(), chat.end() < 2]), [true, true]);
+        }
+        await p.context().close();
+      });
+
       await t.test(`${size}: the end stays in view when a fold closes or the composer changes`, async () => {
         const p = await open();
         const stays = async (what) => {
@@ -224,6 +243,7 @@ for (const [engine, start] of [
 
       await t.test(`${size}: older messages come in above what is read, also while the agent writes`, async () => {
         const p = await open();
+        await p.waitForTimeout(600); // At rest a scroll without any input counts, too.
         await p.evaluate(() => {
           document.querySelector('.scroller').scrollTop = 310;
         });
