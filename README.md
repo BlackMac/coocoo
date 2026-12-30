@@ -284,6 +284,8 @@ every coordinator of the fleet in its own *Coordinators* section below *Pinned*,
 host filter: each row shows the project's icon and name, the coordinator's own name and the host small beside it, and the
 status dot. Its "…" menu has *Config* (the settings dialog: switch it off, round time, model,
 limit, rules) and *Open Project* (the project's page, its row shown in the *Projects* tree).
+On a project's page and in the chats of its agents, the top bar links to its coordinator, beside the project's
+name (on phones as an icon); a dot there says that it works or needs you.
 
 - **Its introduction** comes once, at a quiet moment on the Overview, when two agents you started worked in
   the same project within a day and you have not used a coordinator yet: what it is for, the way to the one
