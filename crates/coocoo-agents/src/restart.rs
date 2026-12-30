@@ -110,6 +110,7 @@ impl Agents {
     pub fn resume_after_restart(self: &Arc<Self>) {
         self.note_kept();
         self.needs_after_restart();
+        self.comments_after_restart();
         // Copies passed on whose dialog is gone are closed and offered again later.
         self.relays_after_restart();
         // Before the marks are taken: what a resumed agent is due goes out at its turn end.

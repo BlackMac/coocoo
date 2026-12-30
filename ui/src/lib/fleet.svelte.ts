@@ -234,7 +234,7 @@ export class Fleet {
   improverRoles = $derived(latest(namedRoles(this.improvers)));
   /** Counts what changed in the Improver's feed, on any host: the view loads it again. */
   improverChanges = $state(0);
-  /** Posts of the Feed the user has not seen, per host that keeps one (missing: its daemon is too old). */
+  /** Posts of the Feed and replies in it the user has not seen, per host that keeps one (missing: its daemon is too old). */
   feedNew = $state<Record<string, number>>({});
   feedUnseen = $derived(Object.values(this.feedNew).reduce((a, b) => a + b, 0));
   /** Counts what changed in the Feed, on any host: the view loads it again. */
@@ -1055,7 +1055,7 @@ export class Fleet {
       }),
     ]);
     this.call('feed.list', { limit: 1 }, host)
-      .then((f) => (this.feedNew[host] = f.unseen))
+      .then((f) => (this.feedNew[host] = f.unseen + (f.replies ?? 0)))
       .catch(() => delete this.feedNew[host]);
     this.call('stats.get', undefined, host)
       .then((s) => (this.stats[host] = s))
@@ -1240,8 +1240,8 @@ export class Fleet {
       this.improverChanges++;
     });
     for (const event of ['improver.post', 'improver.order'] as const) c.on(event, () => this.improverChanges++);
-    c.on('feed.changed', ({ unseen }, host) => {
-      this.feedNew[host] = unseen;
+    c.on('feed.changed', ({ unseen, replies }, host) => {
+      this.feedNew[host] = unseen + (replies ?? 0);
       this.feedChanges++;
     });
     c.on('pages.changed', (_, host) => (this.pagesChanges[host] = (this.pagesChanges[host] ?? 0) + 1));

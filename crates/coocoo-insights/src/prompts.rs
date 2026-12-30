@@ -162,7 +162,7 @@ fn is_automatic(text: &str) -> bool {
         ("[Order from the user in the Improver's feed", "]"),
         ("[Report from agent “", "]"),
     ];
-    const OPENINGS: [&str; 13] = [
+    const OPENINGS: [&str; 14] = [
         "[Coocoo daily round]",
         "[Coocoo Forum: ",
         RENAMED,
@@ -170,6 +170,7 @@ fn is_automatic(text: &str) -> bool {
         "Coocoo has restarted and is back. ",
         "[Coocoo: the user's answer to what you asked before Coocoo restarted]",
         "[From the user's list “Needs you”: ",
+        "[From the user's Feed: ",
         "Coocoo restarted your session: the secret",
         "Another Coocoo agent now works in your working copy (",
         "Work on this card from the project's Kanban board (card id",

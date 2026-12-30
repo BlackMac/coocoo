@@ -90,3 +90,46 @@ async fn every_host_has_the_entries_of_its_projects() {
     assert_eq!(older.call(None, "feed.list", json!({})).await.unwrap_err()["code"], "unknown_method");
     f.stop().await;
 }
+
+/// A comment on what a linked host shows: its coordinator, at work, gets it after its turn and
+/// answers beside it. Asleep, it is woken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comment_reaches_the_coordinator_of_a_linked_host() {
+    let mut f = Fleet::new("feed-comments").await;
+    let (b, project, c, dir) = (f.b_id.clone(), f.p.clone(), f.c.clone(), f.home_b.0.join("p"));
+    let b = Some(b.as_str());
+    f.ui.ok(b, "feed.setRule", json!({ "projectId": project, "rule": "done" })).await;
+    repository(&mut f.ui, b, &project, &dir).await;
+    f.ui.result(b, &c, json!([post("Orders")])).await;
+    let id = f.ui.until(b, "feed.list", json!({}), |p| p["entries"][0]["id"].is_string()).await["entries"][0]["id"].clone();
+    let asked = async |ui: &mut Client, part: &str| {
+        for _ in 0..200 {
+            if ui.chat(b, &c, "user").await.iter().filter(|t| t.contains(part)).count() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("not brought: {part}");
+    };
+
+    f.ui.ok(b, "agents.prompt", json!({ "id": c, "message": "RUN [{\"sleep\": 1.5}]" })).await;
+    f.ui.until(b, "agents.get", json!({ "id": c }), |a| a["summary"]["status"] == "running").await;
+    let entry = f.ui.ok(b, "feed.comment", json!({ "id": id, "text": "Does it print?" })).await;
+    assert_eq!(entry["comments"][0]["to"]["id"], json!(c));
+    asked(&mut f.ui, "): Does it print?").await;
+    f.ui.idle(b, &c).await;
+    let answer = json!([{ "tool": "coocoo_feed", "args": { "action": "reply", "id": id, "comment": entry["comments"][0]["id"], "text": "Not yet." } }]);
+    let said = f.ui.result(b, &c, answer).await;
+    assert!(said.contains("under their comment"), "{said}");
+    let page = f.ui.ok(b, "feed.list", json!({})).await;
+    assert_eq!((&page["entries"][0]["comments"][0]["replies"][0]["text"], &page["replies"]), (&json!("Not yet."), &json!(1)), "{page}");
+
+    f.ui.idle(b, &c).await;
+    f.ui.ok(b, "agents.hibernate", json!({ "id": c })).await;
+    f.ui.ok(b, "feed.comment", json!({ "id": id, "text": "A pity." })).await;
+    asked(&mut f.ui, "): A pity.").await;
+    // An agent does not speak for the user, not even one of another host.
+    let origin = json!([{ "tool": "coocoo_feed", "args": { "action": "comment", "id": id, "text": "Great" } }]);
+    assert!(f.ui.result(b, &c, origin).await.contains("unknown action"));
+    f.stop().await;
+}

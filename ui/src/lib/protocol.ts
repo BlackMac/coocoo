@@ -850,6 +850,18 @@ export interface FeedImage {
   height: number;
 }
 
+/** What the user said about an entry, and what the agents made of it. */
+export interface FeedComment {
+  id: string;
+  at: number;
+  text: string;
+  /** Who got it: the project's coordinator, without one the agent that wrote the entry. */
+  to: AgentRef;
+  /** Nobody was there to take it; sent again with its id as `key`, it goes out anew. */
+  undelivered?: boolean;
+  replies?: { id: string; at: number; text: string; by: AgentRef; seenAt?: number }[];
+}
+
 /** Something finished in a project (`feed.*`): a post, or a line in the list of small changes. */
 export interface FeedEntry {
   id: string;
@@ -873,16 +885,23 @@ export interface FeedEntry {
   /** The user saw it, on any device. */
   seenAt?: number;
   takenBackAt?: number;
+  /** The oldest first. */
+  comments?: FeedComment[];
 }
 
 export interface FeedPage {
   entries: FeedEntry[];
   /** Entries not among them. */
   older: number;
-  /** New in this visit. */
+  /** New in this visit: ids of entries and of replies to comments. */
   new: string[];
   /** Posts (not small changes) the user has not seen. */
   unseen: number;
+  /** Replies the user has not seen. */
+  replies?: number;
+  /** Who gets a comment, by entry; an entry without one has nobody to take it. Missing: the host
+   *  takes no comments (up to 0.31). */
+  to?: Record<string, AgentRef>;
 }
 
 export interface FeedProject {
@@ -2133,6 +2152,8 @@ export interface Methods {
   /** The Improver this host follows, and its settings on its own host. */
   'feed.list': [{ limit?: number } | undefined, FeedPage];
   'feed.image': [{ id: string; name: string }, { mime: string; data: string }];
+  /** Goes to `FeedPage.to`. Sent twice with one `key`, it is one comment. */
+  'feed.comment': [{ id: string; text: string; key?: string }, FeedEntry];
   'feed.seen': [{ ids: string[] }, Empty];
   'feed.check': [Empty | undefined, Empty];
   'feed.projects': [Empty | undefined, FeedProject[]];
@@ -2266,7 +2287,7 @@ export interface Events {
   'project.schedules': { projectId: string; schedules: Schedule[] };
   'project.coordinator': Coordinator;
   'fleet.updated': FleetState;
-  'feed.changed': { unseen: number };
+  'feed.changed': { unseen: number; replies?: number };
   'pages.changed': Empty;
   'improver.updated': ImproverState;
   'improver.post': ImproverPost;

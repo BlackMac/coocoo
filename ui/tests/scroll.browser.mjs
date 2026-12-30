@@ -1,11 +1,8 @@
 // The chat scrolls when the user wants it to and follows its end otherwise, in real browsers: `npm run test:browser`.
 // Needs Chrome and Playwright's WebKit (`npx playwright-core install webkit`; `WEBKIT=<path>` takes another one).
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { after, test } from 'node:test';
-import { svelte } from '@sveltejs/vite-plugin-svelte';
-import { chromium, webkit } from 'playwright-core';
-import { createServer } from 'vite';
+import { test } from 'node:test';
+import { ENGINES, serve } from './page.mjs';
 
 // The app's own index.html with one chat, whose daemon is made up.
 const page = `
@@ -62,31 +59,7 @@ const page = `
     },
     where() { return this.seen.isConnected && this.seen.getBoundingClientRect().top; },
   };`;
-const vite = await createServer({
-  configFile: false,
-  logLevel: 'silent',
-  appType: 'custom',
-  define: { __APP_VERSION__: '"0"' },
-  server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
-  plugins: [
-    svelte(),
-    {
-      name: 'chat-page',
-      resolveId: (id) => (id === '/test/page.js' ? id : undefined),
-      load: (id) => (id === '/test/page.js' ? page : undefined),
-      configureServer(server) {
-        server.middlewares.use(async (req, res, next) => {
-          if (new URL(req.url, 'http://x').pathname !== '/') return next();
-          res.setHeader('content-type', 'text/html');
-          res.end(await server.transformIndexHtml('/', readFileSync('index.html', 'utf8').replace('/src/main.ts', '/test/page.js')));
-        });
-      },
-    },
-  ],
-});
-await vite.listen();
-const APP = `http://127.0.0.1:${vite.httpServer.address().port}/`;
-after(() => vite.close());
+const APP = await serve(page);
 
 /** Ways to scroll up, each by more than 200 px. */
 const wheel = (step, times) => async (p) => {
@@ -125,10 +98,7 @@ const WAYS = {
   },
 };
 
-for (const [engine, start] of [
-  ['Chrome', () => chromium.launch({ channel: 'chrome', ignoreDefaultArgs: ['--hide-scrollbars'] })],
-  ['WebKit', () => webkit.launch({ executablePath: process.env.WEBKIT })],
-]) {
+for (const [engine, start] of ENGINES) {
   test(engine, async (t) => {
     const browser = await start();
     t.after(() => browser.close());

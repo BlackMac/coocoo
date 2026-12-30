@@ -898,6 +898,11 @@ impl Agent {
         self.state.lock().summary.clone()
     }
 
+    /// It by name, for what outlives it.
+    pub fn reference(&self) -> coocoo_proto::AgentRef {
+        coocoo_proto::AgentRef { id: self.id.clone(), title: self.state.lock().summary.title.clone(), host_id: None }
+    }
+
     pub fn client(&self) -> Option<Arc<Client>> {
         self.state.lock().proc.as_ref().map(|p| p.client.clone())
     }

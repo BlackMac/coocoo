@@ -1296,7 +1296,8 @@ impl ToolEnv {
             "withdraw" => "feed.withdraw",
             "live" => "feed.live",
             "list" => "feed.mine",
-            other => return Err(err(format!("unknown action `{other}` (post, withdraw, live, list)"))),
+            "reply" => "feed.reply",
+            other => return Err(err(format!("unknown action `{other}` (post, reply, withdraw, live, list)"))),
         };
         // Some models fill every field: an empty one says nothing.
         let empty = |v: &Value| v.is_null() || *v == "" || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(Map::is_empty);
@@ -1305,6 +1306,7 @@ impl ToolEnv {
         Ok(match action.as_str() {
             "post" => HostToolOutput::Text(crate::feed::tool_text(&done)),
             "withdraw" => HostToolOutput::Text("Taken back.".to_owned()),
+            "reply" => HostToolOutput::Text("The user finds it under their comment.".to_owned()),
             _ => text(&done),
         })
     }
@@ -3119,7 +3121,7 @@ const FEED_DOC: &str = "The user's Feed: what is finished in all projects, for p
 `feature`: the user can do something they could not do before, or it is clearly different; the text says in two to four plain sentences what they have of it, best with a picture or a small table. `small`: a fix or polish in one line. Internal work (refactoring, tests, tidying up) not at all. \
 One matter is one entry: change yours with its `id` instead of adding another, also for what you improve later. No jargon, no commit messages. Claim only what you checked: say what is different, not that it works where nobody tried. \
 Nothing private in texts and pictures: no secrets, logins, addresses in the home network, chats or personal data. Take pictures that exist (a screenshot, a simple drawing), never an invented screenshot. \
-`live`: you brought the project where it is used and checked there that it runs; that shows what waits for it. `withdraw`: it was taken out again, or is wrong. `list`: what waits and what is shown of your project.";
+`live`: you brought the project where it is used and checked there that it runs; that shows what waits for it. `withdraw`: it was taken out again, or is wrong. `reply`: answer a comment of the user that reached you. `list`: what waits and what is shown of your project, with comments nobody answered.";
 
 /// The content of an entry, for `coocoo_feed` and `kanban_done`.
 fn feed_props() -> Value {
@@ -3158,8 +3160,9 @@ fn feed_schema() -> Value {
     let mut schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["post", "withdraw", "live", "list"], "description": "Default: post." },
-            "id": { "type": "string", "description": "post: the entry to change, what you leave out stays; withdraw: the entry." },
+            "action": { "type": "string", "enum": ["post", "reply", "withdraw", "live", "list"], "description": "Default: post." },
+            "id": { "type": "string", "description": "post: the entry to change, what you leave out stays; reply, withdraw: the entry." },
+            "comment": { "type": "string", "description": "reply: the id of the comment." },
             "commit": { "type": "string", "description": "post: the commit that completes the work, when it is not what you have checked out; live: the commit that is live, the same." },
             "pr": { "type": "string", "description": "post: address of its GitHub pull request; Coocoo finds that of your branch by itself." },
             "another": { "type": "boolean", "description": "post: this is about something else than the post that Coocoo names for the same card or branch." },
@@ -3169,6 +3172,7 @@ fn feed_schema() -> Value {
     });
     if let (Some(all), Value::Object(entry)) = (schema["properties"].as_object_mut(), feed_props()) {
         all.extend(entry);
+        all["text"]["description"] = json!("feature: two to four sentences, at most 600 characters, plain text. reply: one or two sentences.");
     }
     schema
 }

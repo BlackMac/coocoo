@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack, type Snippet } from 'svelte';
   import { fleet } from '../lib/fleet.svelte';
   import type { FeedEntry, FeedImage, Project } from '../lib/protocol';
   import Dialog from '../components/Dialog.svelte';
@@ -13,7 +14,7 @@
 
   // One finished thing. Its texts are an agent's: shown as text only. Its pictures come from the
   // host that keeps the post, never from another address.
-  let { post, project, name, isNew }: { post: FeedEntry; project: Project | undefined; name: string; isNew?: boolean } = $props();
+  let { post, project, name, isNew, comments }: { post: FeedEntry; project: Project | undefined; name: string; isNew?: boolean; comments?: Snippet } = $props();
 
   const time = $derived(new Date(post.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }));
   const there = $derived([THERE[post.by], post.ref].filter(Boolean).join(post.by === 'released' ? ' in ' : ' · '));
@@ -23,6 +24,8 @@
 
   $effect(() => {
     for (const { name } of post.images ?? []) {
+      // The list was loaded again, for a comment or another post.
+      if (untrack(() => pictures[name])) continue;
       fleet.call('feed.image', { id: post.id, name }, post.hostId).then(
         ({ mime, data }) => (pictures[name] = `data:${mime};base64,${data}`),
         () => (pictures[name] = ''),
@@ -67,6 +70,7 @@
       {/each}
     </div>
   {/if}
+  {@render comments?.()}
 </PostFrame>
 
 {#if large}

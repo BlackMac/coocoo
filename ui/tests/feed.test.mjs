@@ -34,3 +34,14 @@ test('days', () => {
   assert.deepEqual(days.map((d) => ids(d.entries)), [['1'], ['2', '3']]);
   assert.deepEqual(days.map((d) => dayName(d.day, now)), ['Today', 'Yesterday']);
 });
+
+test('what was said about a post that is not the one shown stands at the shown one', () => {
+  const pr = { change: 'https://github.com/acme/shop/pull/1' };
+  const said = (id, time) => ({ id, at: time, text: id, to: { id: 'c', title: 'C' }, replies: [{ id: `${id}-r`, at: time, text: 'Yes', by: { id: 'c', title: 'C' } }] });
+  const list = [entry('b', 'orders', at(5, 8), { ...pr, comments: [said('late', at(7, 9))] }), entry('a', 'all-orders', at(5, 9), { ...pr, comments: [said('early', at(6, 9))] })];
+  const [shown, ...more] = merged(list, key);
+  assert.deepEqual([shown.hostId, more.length, shown.comments.map((c) => c.id)], ['b', 0, ['early', 'late']]);
+  // Their chats are where the agents are.
+  assert.deepEqual(shown.comments.map((c) => [c.to.hostId, c.replies[0].by.hostId]), [['a', 'a'], [undefined, undefined]]);
+  assert.equal(list[0].comments.length, 1, 'the lists of the hosts stay as they are');
+});

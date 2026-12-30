@@ -240,7 +240,7 @@
     <a class="row" class:active={route.name === 'feed'} href="#/feed">
       <Newspaper size={15} />
       <span>Feed</span>
-      {#if fleet.feedUnseen}<span class="badge" title="New posts">{fleet.feedUnseen}</span>{/if}
+      {#if fleet.feedUnseen}<span class="badge" title="New posts and replies">{fleet.feedUnseen}</span>{/if}
     </a>
     <a class="row" class:active={route.name === 'swarm'} href="#/swarm">
       <Waypoints size={15} />

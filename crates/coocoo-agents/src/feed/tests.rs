@@ -327,3 +327,160 @@ async fn pictures_come_from_the_entry_only_and_go_with_it() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `c` leads project `p`.
+fn led(agents: &Arc<Agents>) {
+    agents.coordinators.lock().push(serde_json::from_value(json!({ "projectId": "p", "agentId": "c", "enabled": true, "time": "07:30", "timezone": "UTC", "maxAgents": 3, "createdAt": 0, "updatedAt": 0 })).unwrap());
+    if agents.get("c").is_err() {
+        add(agents, "c", "p", Life::Hibernated, |_| {});
+        crate::write_meta(&agents.get("c").unwrap());
+    }
+}
+
+/// An entry of `a` that is in the Feed.
+async fn shown(agents: &Arc<Agents>, orch: &Orch, title: &str) -> String {
+    orch.lands("c1", merged(12, "m1"));
+    let id = added(agents, "a", with(post(title), json!({ "another": true }))).await;
+    agents.check_all(true).await;
+    id
+}
+
+/// Messages left for `id`, on disk (hibernated and without an omp, nobody reads them).
+fn left(agents: &Agents, id: &str) -> Vec<String> {
+    let list: Vec<Value> = read_json(&agents.get(id).unwrap().dir.join("outbox.json")).unwrap().unwrap_or_default();
+    list.iter().map(|e| e["message"].as_str().unwrap().to_owned()).collect()
+}
+
+fn comment(id: &str, text: &str) -> Value {
+    json!({ "id": id, "text": text })
+}
+
+#[tokio::test]
+async fn a_comment_goes_to_the_coordinator_and_the_answer_is_new() {
+    let dir = temp();
+    let (agents, orch) = host(&dir);
+    led(&agents);
+    let id = shown(&agents, &orch, "Orders on one page").await;
+    assert_eq!(page(&agents).await.to[&id].id, "c");
+    by(&agents, None, "feed.seen", json!({ "ids": [id] })).await.unwrap();
+
+    let keyed = with(comment(&id, "Nice, but the \u{202e}button is too small"), json!({ "key": "device-1-1" }));
+    let entry: FeedEntry = serde_json::from_value(by(&agents, None, "feed.comment", keyed.clone()).await.unwrap()).unwrap();
+    assert_eq!((entry.comments[0].to.id.as_str(), entry.comments[0].text.as_str()), ("c", "Nice, but the button is too small"));
+    // The client did not hear of it and sends it again.
+    by(&agents, None, "feed.comment", keyed).await.unwrap();
+    assert_eq!((left(&agents, "c").len(), left(&agents, "a").len(), page(&agents).await.entries[0].comments.len()), (1, 0, 1));
+    let sent = left(&agents, "c").remove(0);
+    for part in ["[From the user's Feed: a comment", &format!("id {id}, project Project p"), "#12, https://github.com/acme/shop/pull/12", "Orders on one page\nYou see all orders", "(comment device-1-1): Nice, but"] {
+        assert!(sent.contains(part), "{part}: {sent}");
+    }
+
+    let reply = |comment: &str, text: &str| json!({ "id": id, "comment": comment, "text": text });
+    assert_eq!(by(&agents, Some("a"), "feed.reply", reply("device-1-1", "Me!")).await.unwrap_err().code, "forbidden");
+    assert_eq!(by(&agents, Some("c"), "feed.reply", reply("other", "What?")).await.unwrap_err().code, "not_found");
+    assert!(by(&agents, Some("c"), "feed.reply", reply("device-1-1", "See 192.168.1.5")).await.is_err());
+    by(&agents, Some("c"), "feed.reply", reply("device-1-1", "It gets larger.")).await.unwrap();
+    let seen = page(&agents).await;
+    let answer = &seen.entries[0].comments[0].replies[0];
+    assert_eq!((seen.replies, seen.unseen, answer.by.id.as_str()), (1, 0, "c"));
+    assert!(seen.new.contains(&answer.id));
+    // Also when it is not among the latest.
+    assert_eq!(serde_json::from_value::<FeedPage>(by(&agents, None, "feed.list", json!({ "limit": 0 })).await.unwrap()).unwrap().entries.len(), 1);
+    by(&agents, None, "feed.seen", json!({ "ids": [id] })).await.unwrap();
+    assert_eq!(page(&agents).await.replies, 0);
+
+    // The next one brings along what was said, also about something that was taken back or changed.
+    by(&agents, Some("a"), "feed.add", json!({ "id": id, "title": "All orders on one page" })).await.unwrap();
+    by(&agents, Some("a"), "feed.withdraw", json!({ "id": id })).await.unwrap();
+    by(&agents, None, "feed.comment", comment(&id, "When?")).await.unwrap();
+    let sent = left(&agents, "c").remove(1);
+    for part in ["All orders on one page", "It was taken back", "- The user, ", "button is too small", "answered, ", "It gets larger."] {
+        assert!(sent.contains(part), "{part}: {sent}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn only_the_user_comments_and_only_on_what_is_there() {
+    let dir = temp();
+    let (agents, orch) = host(&dir);
+    led(&agents);
+    let waiting = added(&agents, "b", post("Not yet")).await;
+    assert_eq!(by(&agents, None, "feed.comment", comment(&waiting, "Hm")).await.unwrap_err().code, "not_found");
+    let id = shown(&agents, &orch, "Orders").await;
+    for agent in ["a", "c"] {
+        assert_eq!(by(&agents, Some(agent), "feed.comment", comment(&id, "Great work")).await.unwrap_err().code, "forbidden");
+    }
+    // Nobody says who they are.
+    assert_eq!(agents.feed_method("feed.comment", comment(&id, "Great work")).await.unwrap_err().code, "forbidden");
+    for bad in [comment(&id, " \n "), comment(&id, &"x".repeat(4001)), with(comment(&id, "x"), json!({ "key": "../../evil" }))] {
+        assert!(by(&agents, None, "feed.comment", bad).await.is_err());
+    }
+    assert!(left(&agents, "c").is_empty() && page(&agents).await.entries.iter().all(|e| e.comments.is_empty()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn without_a_coordinator_the_author_gets_it_and_with_nobody_it_is_refused() {
+    let dir = temp();
+    let (agents, orch) = host(&dir);
+    let id = shown(&agents, &orch, "Orders").await;
+    assert_eq!(page(&agents).await.to[&id].id, "a");
+    by(&agents, None, "feed.comment", comment(&id, "Like it")).await.unwrap();
+    assert!(left(&agents, "a")[0].contains("because you wrote the entry"));
+    agents.handle_method("agents.archive", json!({ "id": "a" })).await.unwrap();
+    assert!(page(&agents).await.to.is_empty());
+    assert_eq!(by(&agents, None, "feed.comment", comment(&id, "Hello?")).await.unwrap_err().code, "conflict");
+    assert_eq!(page(&agents).await.entries[0].comments.len(), 1, "it stays with whoever wrote it");
+    // Switched off is as none.
+    led(&agents);
+    assert_eq!(page(&agents).await.to[&id].id, "c");
+    agents.coordinators.lock()[0].enabled = false;
+    assert!(page(&agents).await.to.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_comment_survives_a_crash_and_arrives_once() {
+    let dir = temp();
+    let id = {
+        let (agents, orch) = host(&dir);
+        led(&agents);
+        let id = shown(&agents, &orch, "Orders").await;
+        by(&agents, None, "feed.comment", with(comment(&id, "One"), json!({ "key": "device-1-1" }))).await.unwrap();
+        // It dies before it could note that the message was left, and with another one just stored.
+        let mut feed = agents.feed.lock();
+        let mut stored = feed.entries[&id].clone();
+        stored.entry.comments.push(FeedComment { id: "device-1-2".into(), text: "Two".into(), ..stored.entry.comments[0].clone() });
+        stored.handing = vec!["device-1-1".into(), "device-1-2".into()];
+        feed.put(stored).unwrap();
+        drop(feed);
+        id
+    };
+    let (agents, _) = host(&dir);
+    led(&agents);
+    agents.comments_after_restart();
+    agents.comments_after_restart();
+    let sent = left(&agents, "c");
+    assert_eq!((sent.len(), agents.feed.lock().entries[&id].handing.len()), (2, 0), "{sent:?}");
+    assert!(sent[1].contains("(comment device-1-2): Two"));
+
+    // Nobody is left when it is to go out: it says so, and goes out when it is sent again.
+    agents.handle_method("agents.archive", json!({ "id": "a" })).await.unwrap();
+    agents.coordinators.lock()[0].enabled = false;
+    {
+        let mut feed = agents.feed.lock();
+        let mut stored = feed.entries[&id].clone();
+        stored.entry.comments[1].to = AgentRef { id: "a".into(), title: "A".into(), host_id: None };
+        stored.handing = vec!["device-1-2".into()];
+        feed.put(stored).unwrap();
+    }
+    agents.comments_after_restart();
+    assert!(page(&agents).await.entries[0].comments[1].undelivered);
+    agents.coordinators.lock()[0].enabled = true;
+    agents.get("c").unwrap().state.lock().outbox = Default::default();
+    by(&agents, None, "feed.comment", with(comment(&id, "Two"), json!({ "key": "device-1-2" }))).await.unwrap();
+    let there = page(&agents).await.entries.remove(0).comments.remove(1);
+    assert_eq!((there.undelivered, there.to.id.as_str(), left(&agents, "c").len()), (false, "c", 1));
+    let _ = std::fs::remove_dir_all(dir);
+}

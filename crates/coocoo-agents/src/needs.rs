@@ -1391,7 +1391,7 @@ impl Agents {
             return Err(ApiError::invalid("a decision is answered, also in your own words"));
         }
         let to = self.receiver_of(&open).ok_or_else(|| ApiError::conflict("nobody is there to ask: the agent that added this is gone, and its project has no coordinator"))?;
-        let to = AgentRef { id: to.id.clone(), title: to.summary().title, host_id: None };
+        let to = to.reference();
         let (need, new) = self.edit_needs(|needs, now| {
             let entry = needs.open_entry(&p.id)?;
             // A second tap, or another device.
@@ -1421,26 +1421,23 @@ impl Agents {
     fn hand_asks(&self, id: &str) {
         let Some((need, asks)) = self.needs.lock().entry(id).ok().map(|e| (e.need.clone(), e.asks.clone())) else { return };
         for ask in asks {
-            let leave = |agent: Arc<Agent>| self.leave_message(&agent, &ask.id, ask_message(&need, &ask, &agent.id)).map(|()| agent);
-            // Archived in between: whoever stands in for it.
-            let left = self.get(&ask.to).and_then(leave).or_else(|err| self.receiver_of(&need).filter(|a| a.id != ask.to).map_or(Err(err), leave));
-            let noted = self.edit_needs(|needs, _| {
-                let entry = needs.entry(id)?;
-                entry.asks.retain(|a| a.id != ask.id);
-                if entry.asked_id.as_ref() == Some(&ask.id) {
-                    match (&left, &mut entry.need.asked) {
-                        (Ok(agent), Some(asked)) => asked.to = AgentRef { id: agent.id.clone(), title: agent.summary().title, host_id: None },
-                        _ => entry.need.asked = None,
+            let noted = |left: Option<&Arc<Agent>>| {
+                let to = left.map(|agent| agent.reference());
+                self.edit_needs(|needs, _| {
+                    let entry = needs.entry(id)?;
+                    entry.asks.retain(|a| a.id != ask.id);
+                    if entry.asked_id.as_ref() == Some(&ask.id) {
+                        match (to, &mut entry.need.asked) {
+                            (Some(to), Some(asked)) => asked.to = to,
+                            _ => entry.need.asked = None,
+                        }
                     }
-                }
-                Ok(((), vec![Self::changed_need(&entry.need)]))
-            });
-            if let Err(err) = noted {
-                tracing::warn!(need = %id, %err, "could not note that a question was handed over");
-            }
-            match left {
-                Ok(agent) => self.send_left(&agent, &ask.id),
-                Err(err) => tracing::warn!(need = %id, %err, "nobody takes the question about an entry"),
+                    Ok(((), vec![Self::changed_need(&entry.need)]))
+                })
+            };
+            let handed = self.hand_message(&ask.id, &ask.to, || self.receiver_of(&need), |agent| ask_message(&need, &ask, &agent.id), noted);
+            if let Err(err) = handed {
+                tracing::warn!(need = %id, %err, "nobody takes the question about an entry");
             }
         }
     }
@@ -1504,8 +1501,12 @@ impl Agents {
     /// Who gets the outcome of an entry of `author` about `project_id` (`None`: not of this host):
     /// the agent itself, else the project's coordinator.
     fn needs_receiver(&self, author: &str, project_id: Option<&str>) -> Option<Arc<Agent>> {
-        let there = |id: &str| self.get(id).ok().filter(|a| a.state.lock().life != Life::Stopped);
-        there(author).or_else(|| there(&self.leading(project_id?)?.agent_id))
+        self.present(author).or_else(|| self.present(&self.leading(project_id?)?.agent_id))
+    }
+
+    /// Agent `id`, unless it is archived or gone.
+    pub(crate) fn present(&self, id: &str) -> Option<Arc<Agent>> {
+        self.get(id).ok().filter(|a| a.state.lock().life != Life::Stopped)
     }
 
     fn receiver_of(&self, need: &Need) -> Option<Arc<Agent>> {

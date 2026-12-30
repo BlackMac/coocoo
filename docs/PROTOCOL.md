@@ -683,7 +683,7 @@ when the agent is gone. Each host keeps the entries of its own projects in `<dat
 
 `FeedEntry` = `{ id, hostId, projectId, projectName, kind: "feature" | "small", title, text?, table?: {
 head, rows }, images?: { name, alt, width, height }[], at, by: FeedRule, ref? ("#12", a version), url?,
-change?, seenAt?, takenBackAt? }`. A `feature` is a post, a `small` change one line (`title` only). All
+change?, seenAt?, takenBackAt?, comments?: FeedComment[] }`. A `feature` is a post, a `small` change one line (`title` only). All
 texts are plain text. `at` is since when it is there. `change` is the change itself, the same on every
 host (address of its pull request, else the commit that brought it): of several hosts' posts about one
 change of a project a client shows the earliest, of lines the same words once.
@@ -703,16 +703,18 @@ seen, so it is never suggested. While GitHub cannot be asked and nothing is chos
 
 | Method | Who | Params | Result |
 |---|---|---|---|
-| `feed.list` | user | `{ limit? (100, ≤ 1000) }` | `{ entries (the latest first), older: n, new: id[] (new in this visit, as in the Improver's feed), unseen: n (posts, not lines) }` |
+| `feed.list` | user | `{ limit? (100, ≤ 1000) }` | `{ entries (the latest first; also earlier ones with a reply that is new), older: n, new: id[] (entries and replies new in this visit, as in the Improver's feed), unseen: n (posts, not lines), replies: n (not seen yet), to: { [entryId]: AgentRef } (who gets a comment) }` |
 | `feed.image` | user | `{ id, name }` | `{ mime, data (base64) }` — PNG, JPEG, WebP or SVG |
-| `feed.seen` | user | `{ ids }` | `{}` — the user has these on the screen |
+| `feed.seen` | user | `{ ids }` | `{}` — the user has these on the screen, with their replies |
+| `feed.comment` | user | `{ id, text (≤ 4000), key? (8–64 letters, digits, hyphens) }` | the `FeedEntry` with it; `conflict` when nobody is there to take it. Sent again with the same `key` it stays one comment |
 | `feed.check` | user | `{}` | `{}` — looks at what waits, at most once a minute |
 | `feed.projects` | user | – | `{ projectId, rule, suggested: FeedRule, why }[]` |
 | `feed.setRule` | user | `{ projectId, rule }` | the changed one; what waits is looked at again |
 | `feed.add` | agents | `{ kind, title (≤ 80 characters; small: 140), text? (≤ 600; a feature needs it), table? (2–4 columns, ≤ 8 rows), images?: { path, alt }[] (≤ 3, ≤ 5 MiB each), commit?, pr?, cardId?, another? }`, or `{ id, … }` with what changes | `{ id, shown, rule }` |
 | `feed.withdraw` | agents | `{ id }` | `{ id }` — what waits goes, what is shown is marked `takenBackAt` |
 | `feed.live` | agents | `{ commit?, checked }` | `{ rule, shown: title[], waiting: title[] }` |
-| `feed.mine` | agents | – | `{ rule, waiting, shown }` of the agent's project |
+| `feed.reply` | agents | `{ id, comment, text (≤ 600) }` | `{ id, comment }` — only the agent that got the comment or the project's coordinator, at most five times per comment |
+| `feed.mine` | agents | – | `{ rule, waiting, shown }` of the agent's project, with comments nobody answered |
 
 - **When it is looked at**: after `feed.add`, `feed.setRule`, `feed.live`, `feed.check` and `git.prMerge`, 20 s after a
   start and every 15 minutes. `git.landed` fetches the main branch and finds the change there: its pull
@@ -729,11 +731,22 @@ seen, so it is never suggested. While GitHub cannot be asked and nothing is chos
 - **Refused**: work with changes that are not committed (unless `commit` names it) and addresses of
   private networks (IPv4). Values of secrets that the project or the agent's process knows are masked, in SVG too; EXIF,
   XMP and comments are taken out of pictures. What a picture shows is not checked.
+- **Comments**: `FeedComment` = `{ id, at, text, to: AgentRef, undelivered?, replies?: { id, at, text, by:
+  AgentRef, seenAt? }[] }`, plain text, secrets masked. A comment goes to the project's coordinator on the
+  entry's host, without one to the agent that wrote the entry; an entry missing in `to` has neither, which
+  a client says before anybody writes, and it offers to set up a coordinator. It is stored with the entry
+  first and then left in the agent's outbox under a fixed id, as an answer in “Needs you”: the agent gets
+  it once, after its turn, also when the daemon dies in between. The message names the entry and what was
+  said about it before. When the agent was archived meanwhile, the other one gets it; with nobody left the
+  comment is marked `undelivered`, and sending it again with its id as `key` delivers it anew. Entries that
+  were taken back can be commented on, too. When clients show one of several hosts' posts about a change,
+  a comment goes to the shown one, and they show the comments on all of them there.
+- Hosts up to 0.31 send no `to` and know neither `feed.comment` nor `feed.reply`: clients offer no comment there.
 - `git.change`, `git.pin`, `git.landed` and `git.releases` do the part that needs git and `gh`. They
   keep refs of their own in the repository: `refs/coocoo/feed/<id>` (the commit of what waits, so that it
   outlives its branch) and `refs/coocoo/releases/<tag>`.
-- Tool: `coocoo_feed` (`action`: post, withdraw, live, list), and `feed` in `kanban_done`; not for the
-  Improver. No pushes, nothing in “Needs you”. Usage log: `feed.add`, `feed.shown` (`meta.kind`).
+- Tool: `coocoo_feed` (`action`: post, reply, withdraw, live, list), and `feed` in `kanban_done`; not for the
+  Improver. No pushes, nothing in “Needs you”. Usage log: `feed.add`, `feed.shown`, `feed.comment` (`meta.kind`), `feed.reply`, without any text.
 
 ### pages — `coocoo-agents` (what runs and can be looked at in a browser)
 Beside the Feed a client shows what runs right now on every host: what agents put there to be looked
@@ -1618,7 +1631,7 @@ are shown in, with `Connection-Allowlist: ()`, which blocks all connections in b
 | `improver.finding` / `improver.post` / `improver.order` | `Finding` / `ImproverPost` / `ImproverOrder` — new or changed | all |
 | `quota.updated` | `{ provider, until, agents: title[], over, low?, pool? }` — a provider's limit pauses the agents of this host until then (Unix ms), or (`over`) they go on; `low`: nobody is paused, but less than 10 % is left of a window of days (`pool`: of these models only), see “Exhausted quota” | all |
 | `quota.changed` | `{}` — what this host knows about limits changed: a linked host asks with `quota.exchange` | all |
-| `feed.changed` | `{ unseen: n }` — what the Feed of this host shows changed, or the user saw something of it | all |
+| `feed.changed` | `{ unseen: n, replies: n }` — what the Feed of this host shows changed, or the user saw something of it | all |
 | `pages.changed` | `{}` — other pages run on this host, or a picture is new (`pages.list`) | all |
 | `needs.updated` | `{ need?, alert?, remind?, later? }` — an entry of “Needs you” was added, changed or closed (`alert`: it just became urgent; `remind`: its time is near), or the whole `later` map changed | all |
 | `forum.thread` | `ForumThread` without its replies — opened, answered, renewed or closed | all |

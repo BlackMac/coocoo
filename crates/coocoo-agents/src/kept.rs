@@ -252,6 +252,28 @@ impl Agents {
         })
     }
 
+    /// Bring a message its caller has stored to agent `to`, or, when that was archived in between,
+    /// to `stand_in`: it is left there, `noted` writes down who has it (`None`: nobody), and then it
+    /// goes out. If the daemon dies on the way, the caller does this again and it still arrives
+    /// once. Blocking.
+    pub(crate) fn hand_message(
+        &self,
+        id: &str,
+        to: &str,
+        stand_in: impl FnOnce() -> Option<Arc<Agent>>,
+        message: impl Fn(&Agent) -> String,
+        noted: impl FnOnce(Option<&Arc<Agent>>) -> ApiResult<()>,
+    ) -> ApiResult<()> {
+        let leave = |agent: Arc<Agent>| self.leave_message(&agent, id, message(&agent)).map(|()| agent);
+        let left = self.get(to).and_then(leave).or_else(|err| stand_in().filter(|a| a.id != to).map_or(Err(err), leave));
+        if let Err(err) = noted(left.as_ref().ok()) {
+            // The next start does it again; the message is not sent twice, as it has its id.
+            tracing::warn!(message = %id, %err, "could not note that a message was handed over");
+        }
+        self.send_left(&left?, id);
+        Ok(())
+    }
+
     /// Send what [`Agents::leave_message`] left under `id`: after the agent's turn, or it is woken.
     pub(crate) fn send_left(&self, agent: &Arc<Agent>, id: &str) {
         let message = {

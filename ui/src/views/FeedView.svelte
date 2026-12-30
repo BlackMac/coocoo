@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { fleet } from '../lib/fleet.svelte';
   import { now } from '../lib/clock.svelte';
   import { RpcError } from '../lib/client';
@@ -8,6 +8,8 @@
   import type { FeedEntry, FeedPage, RunningPage } from '../lib/protocol';
   import { byDay, dayName } from '../lib/days';
   import { merged, sourceKey, type FeedSource } from '../feed/feed';
+  import CommentButton from '../feed/CommentButton.svelte';
+  import Comments from '../feed/Comments.svelte';
   import FeedPost from '../feed/FeedPost.svelte';
   import ProjectMark from '../feed/ProjectMark.svelte';
   import SmallChanges from '../feed/SmallChanges.svelte';
@@ -34,6 +36,14 @@
     if (fleet.conn !== 'open') return;
     const hosts = fleet.hostList.filter((h) => h.online).map((h) => h.id);
     untrack(() => hosts.forEach((h) => void load(h, size)));
+  });
+
+  // Who takes comments follows the coordinators.
+  const leading = $derived(Object.values(fleet.coordinators).map((c) => `${c.projectId} ${c.agentId} ${c.enabled}`).sort().join());
+  let led: string | undefined;
+  $effect(() => {
+    if (led !== undefined && led !== leading) untrack(() => fleet.feedChanges++);
+    led = leading;
   });
 
   // Somebody looks: every host sees whether something got there meanwhile.
@@ -88,7 +98,7 @@
       delete older[host];
       delete failed[host];
       if (document.visibilityState !== 'visible') return;
-      const ids = feeds[host].entries.filter((e) => !e.seenAt).map((e) => e.id);
+      const ids = feeds[host].entries.filter((e) => !e.seenAt || e.comments?.some((c) => c.replies?.some((r) => !r.seenAt))).map((e) => e.id);
       if (ids.length) fleet.call('feed.seen', { ids }, host).catch(() => {});
     } catch (err) {
       if (err instanceof RpcError && err.code === 'unknown_method') older[host] = true;
@@ -113,6 +123,29 @@
   const posts = $derived(shown.filter((e) => e.kind === 'feature'));
   const small = $derived(shown.filter((e) => e.kind === 'small'));
   const newPosts = $derived(entries.filter((e) => e.kind === 'feature' && news.has(e.id)).length);
+
+  /** Whose comments are open. */
+  let opened = $state<Record<string, boolean>>({});
+  const takesComments = (e: FeedEntry) => !!feeds[e.hostId]?.to;
+  /** When its latest reply that is new came; 0: it has none. */
+  const repliedAt = (e: FeedEntry) => Math.max(0, ...(e.comments ?? []).flatMap((c) => (c.replies ?? []).filter((r) => news.has(r.id)).map((r) => r.at)));
+  /** Entries with such a reply, the latest reply first. */
+  const answered = $derived(entries.filter(repliedAt).sort((a, b) => repliedAt(b) - repliedAt(a)));
+  function sent(e: FeedEntry) {
+    const list = feeds[e.hostId]?.entries;
+    const i = list?.findIndex((x) => x.id === e.id) ?? -1;
+    if (i >= 0) list[i] = e;
+  }
+  /** To the next one that is not open yet. */
+  async function showReply() {
+    const e = answered.find((e) => !opened[e.id]) ?? answered[0];
+    opened[e.id] = true;
+    source = '';
+    tab = e.kind === 'small' ? 'small' : 'posts';
+    await tick();
+    document.getElementById(`post-${e.id}`)?.scrollIntoView({ block: 'start' });
+  }
+
   const pageKey = (p: RunningPage) => sourceKey(p, fleet.project(p.hostId, p.projectId));
   const running = $derived(
     listed(fleet.hostList.flatMap((h) => (h.online && pages[h.id]) || [])).filter((p) => !source || pageKey(p) === source),
@@ -139,12 +172,26 @@
   );
 </script>
 
+{#snippet button(e: FeedEntry)}
+  {#if takesComments(e) || e.comments?.length}
+    <CommentButton entry={e} open={!!opened[e.id]} {news} line={e.kind === 'small'} onclick={() => (opened[e.id] = !opened[e.id])} />
+  {/if}
+{/snippet}
+{#snippet thread(e: FeedEntry)}
+  {#if opened[e.id]}
+    <div class="comments"><Comments entry={e} to={feeds[e.hostId]?.to?.[e.id]} able={takesComments(e)} {news} onsent={sent} /></div>
+  {/if}
+{/snippet}
+
 <div class="scroll">
   <div class="page">
     <header>
       <div class="grow">
         <h1>Feed</h1>
-        <p class="faint">{newPosts ? `${newPosts} new since your last visit` : 'What is finished in your projects'}</p>
+        <p class="faint">
+          {#if newPosts}{newPosts} new since your last visit{:else if !answered.length}What is finished in your projects{/if}
+          {#if answered.length}{newPosts ? ' · ' : ''}<button class="link" type="button" onclick={showReply}>{answered.length === 1 ? 'New reply to your comment' : 'New replies to your comments'}</button>{/if}
+        </p>
       </div>
       <button class="btn sm" type="button" onclick={() => (ui.dialog = { kind: 'feed' })}><Settings size={13} /> Config</button>
     </header>
@@ -173,7 +220,9 @@
         {#each byDay(posts) as { day, entries } (day)}
           <h2>{dayName(day, now.value)}</h2>
           {#each entries as e (e.id)}
-            <FeedPost post={e} project={projectOf(e)} name={nameOf(e)} isNew={news.has(e.id)} />
+            <FeedPost post={e} project={projectOf(e)} name={nameOf(e)} isNew={news.has(e.id)}>
+              {#snippet comments()}{@render button(e)}{@render thread(e)}{/snippet}
+            </FeedPost>
           {/each}
         {:else}
           <p class="empty">{known.length ? 'Nothing here yet. When something is finished, it stands here.' : ''}</p>
@@ -191,7 +240,7 @@
         </aside>
         <aside class="small" aria-label="Small changes">
           <h2>Small changes</h2>
-          <SmallChanges entries={small} {projectOf} {nameOf} isNew={(e) => news.has(e.id)} />
+          <SmallChanges entries={small} {projectOf} {nameOf} isNew={(e) => news.has(e.id)} {button} comments={thread} />
         </aside>
       </div>
     </div>
@@ -237,6 +286,27 @@
     color: var(--text-2);
     font-size: var(--fs-sm);
     font-weight: 600;
+  }
+  .link {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent-text);
+    font: inherit;
+    cursor: pointer;
+  }
+  .link:hover {
+    text-decoration: underline;
+  }
+  .comments {
+    flex: 1 0 100%;
+    min-width: 0;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .small .comments {
+    padding: 4px 0 8px;
+    border: 0;
   }
   .posts > h2:first-child {
     margin-top: 0;

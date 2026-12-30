@@ -8,7 +8,9 @@
 //! - Each host keeps the entries of its own projects in `<data_dir>/feed/`: `entries/<id>.json`,
 //!   `images/<id>/`, and `settings.json` (rules, the user's latest visit). Clients put the hosts
 //!   side by side.
+//! - The user comments on what is shown, and the project's coordinator answers there ([`comments`]).
 
+mod comments;
 mod picture;
 #[cfg(test)]
 mod tests;
@@ -23,7 +25,7 @@ use coocoo_proto::error::{ok, params};
 use coocoo_proto::orchestrator::BoxFuture;
 use coocoo_proto::insights::{Actor, InsightEvent, current_origin, current_peer};
 use coocoo_proto::util::{new_id, now_ms, read_json, write_json_atomic};
-use coocoo_proto::{AgentRef, ApiError, ApiResult, CardColumn, FeedEntry, FeedImage, FeedKind, FeedPage, FeedProject, FeedRelease, FeedRule, FeedTable, FeedVisit, Landing, Project, events};
+use coocoo_proto::{AgentRef, ApiError, ApiResult, CardColumn, FeedComment, FeedEntry, FeedImage, FeedKind, FeedPage, FeedProject, FeedRelease, FeedReply, FeedRule, FeedTable, FeedVisit, Landing, Project, events};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -102,6 +104,9 @@ struct Stored {
     waiting: bool,
     #[serde(default)]
     source: Source,
+    /// Comments that are not in an agent's outbox yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handing: Vec<String>,
 }
 
 /// What Coocoo takes for a project by itself.
@@ -191,19 +196,35 @@ impl Feed {
         self.shown().iter().filter(|e| e.kind == FeedKind::Feature && e.seen_at.is_none() && e.taken_back_at.is_none()).count()
     }
 
+    /// Answers to comments the user has not seen.
+    fn unseen_replies(&self) -> usize {
+        self.entries.values().flat_map(|s| replies(&s.entry)).filter(|r| r.seen_at.is_none()).count()
+    }
+
     fn page(&self, limit: usize, now: i64) -> FeedPage {
         let all = self.shown();
-        let entries: Vec<FeedEntry> = all.iter().take(limit).map(|e| (*e).clone()).collect();
-        let new = entries.iter().filter(|e| FeedVisit::is_new(self.settings.visit, e.seen_at, now)).map(|e| e.id.clone()).collect();
-        FeedPage { older: all.len() - entries.len(), entries, new, unseen: self.unseen() }
+        let is_new = |seen_at| FeedVisit::is_new(self.settings.visit, seen_at, now);
+        let answered = |e: &FeedEntry| replies(e).any(|r| is_new(r.seen_at));
+        let entries: Vec<FeedEntry> = all.iter().enumerate().filter(|(i, e)| *i < limit || answered(e)).map(|(_, e)| (*e).clone()).collect();
+        let new = entries.iter().flat_map(|e| [(&e.id, e.seen_at)].into_iter().chain(replies(e).map(|r| (&r.id, r.seen_at)))).filter(|(_, seen_at)| is_new(*seen_at)).map(|(id, _)| id.clone()).collect();
+        FeedPage { older: all.len() - entries.len(), entries, new, unseen: self.unseen(), replies: self.unseen_replies(), to: BTreeMap::new() }
+    }
+
+    fn entry_of(&self, project_id: &str, id: &str) -> ApiResult<Stored> {
+        let stored = self.entries.get(id).filter(|s| s.entry.project_id == project_id);
+        stored.cloned().ok_or_else(|| ApiError::not_found(format_args!("entry {id} of your project's Feed")))
     }
 
     fn see(&mut self, ids: &[String], now: i64) -> ApiResult<bool> {
         self.save_settings(|s| s.visit = Some(FeedVisit::look(s.visit, now)))?;
-        let new: Vec<Stored> = ids.iter().filter_map(|id| self.entries.get(id)).filter(|s| !s.waiting && s.entry.seen_at.is_none()).cloned().collect();
+        let unseen = |e: &FeedEntry| e.seen_at.is_none() || replies(e).any(|r| r.seen_at.is_none());
+        let new: Vec<Stored> = ids.iter().filter_map(|id| self.entries.get(id)).filter(|s| !s.waiting && unseen(&s.entry)).cloned().collect();
         let any = !new.is_empty();
         for mut stored in new {
-            stored.entry.seen_at = Some(now);
+            stored.entry.seen_at.get_or_insert(now);
+            for reply in stored.entry.comments.iter_mut().flat_map(|c| &mut c.replies) {
+                reply.seen_at.get_or_insert(now);
+            }
             self.put(stored)?;
         }
         Ok(any)
@@ -227,6 +248,10 @@ impl Feed {
             ours().filter(both).find(|s| same(&s.source.card, &a.card) || same(&s.source.pr, &a.pr) || same(&s.source.branch, &a.branch)).map(|s| (s, false))
         })
     }
+}
+
+fn replies(entry: &FeedEntry) -> impl Iterator<Item = &FeedReply> {
+    entry.comments.iter().flat_map(|c| &c.replies)
 }
 
 #[derive(Deserialize)]
@@ -330,6 +355,13 @@ fn table(t: FeedTable) -> ApiResult<Option<FeedTable>> {
     Ok(Some(t))
 }
 
+fn refuse_address(found: Option<&str>) -> ApiResult<()> {
+    match found {
+        Some(ip) => Err(ApiError::invalid(format!("not stored: {ip} is an address in the user's home network. Say it without"))),
+        None => Ok(()),
+    }
+}
+
 /// An address of a private network in `text`: it says where something is at the user's home.
 fn private_address(text: &str) -> Option<&str> {
     text.split(|c: char| !(c.is_ascii_digit() || c == '.')).map(|part| part.trim_matches('.')).find(|part| part.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private()))
@@ -343,19 +375,26 @@ impl Agents {
     }
 
     async fn feed_call(self: &Arc<Self>, method: &str, p: Value) -> ApiResult<Value> {
-        if let "feed.add" | "feed.withdraw" | "feed.live" | "feed.mine" = method {
+        if let "feed.add" | "feed.withdraw" | "feed.live" | "feed.mine" | "feed.reply" = method {
             let agent = self.feed_agent()?;
             let project = agent.summary().project_id.ok_or_else(|| ApiError::invalid("not stored: you belong to no project, and the Feed is about projects"))?;
             return match method {
                 "feed.add" => self.feed_add(&agent, project, params(p)?).await,
                 "feed.withdraw" => self.feed_withdraw(&project, &params::<IdParams>(p)?.id).await,
                 "feed.live" => self.feed_live(&agent, &project, params(p)?).await,
+                "feed.reply" => self.feed_reply(&agent, &project, params(p)?),
                 _ => Ok(self.feed_of(&project)),
             };
         }
         self.refuse_agent("reading and setting up the Feed")?;
         match method {
-            "feed.list" => ok(self.feed.lock().page(params::<ListParams>(p)?.limit.unwrap_or(100).min(1000), now_ms())),
+            "feed.list" => {
+                let limit = params::<ListParams>(p)?.limit.unwrap_or(100).min(1000);
+                let mut page = self.feed.lock().page(limit, now_ms());
+                page.to = self.commenters(&page.entries);
+                ok(page)
+            }
+            "feed.comment" => self.feed_comment(params(p)?),
             "feed.image" => {
                 let p: ImageParams = params(p)?;
                 let path = {
@@ -411,8 +450,11 @@ impl Agents {
     }
 
     fn feed_changed(&self) {
-        let unseen = self.feed.lock().unseen();
-        self.emitter.emit(events::FEED_CHANGED, &json!({ "unseen": unseen }));
+        let (unseen, replies) = {
+            let feed = self.feed.lock();
+            (feed.unseen(), feed.unseen_replies())
+        };
+        self.emitter.emit(events::FEED_CHANGED, &json!({ "unseen": unseen, "replies": replies }));
     }
 
     // ─── what agents write ────────────────────────────────────────────────────────────────
@@ -422,7 +464,7 @@ impl Agents {
         let project = self.project(&project_id).await?;
         let now = now_ms();
         let before = match &p.id {
-            Some(id) => Some(self.entry_of(&project_id, id)?),
+            Some(id) => Some(self.feed.lock().entry_of(&project_id, id)?),
             None => None,
         };
         let kind = p.kind.or(before.as_ref().map(|b| b.entry.kind)).ok_or_else(|| ApiError::invalid("not stored: `kind` is missing (feature or small)"))?;
@@ -453,6 +495,7 @@ impl Agents {
             change: old.as_ref().and_then(|o| o.change.clone()),
             seen_at: old.as_ref().and_then(|o| o.seen_at),
             taken_back_at: old.as_ref().and_then(|o| o.taken_back_at),
+            comments: Vec::new(),
         };
         let redactors = self.feed_redactors(agent, &project_id);
         let mask = |text: &mut String| {
@@ -460,18 +503,14 @@ impl Agents {
                 redactor.redact_string(text);
             }
         };
-        let refuse = |found: Option<&str>| match found {
-            Some(ip) => Err(ApiError::invalid(format!("not stored: {ip} is an address in the user's home network. Say it without"))),
-            None => Ok(()),
-        };
         let clean = |text: &mut String| -> ApiResult<()> {
             mask(text);
-            refuse(private_address(text))
+            refuse_address(private_address(text))
         };
         // Of a drawing only its words: the numbers of a path can look like an address.
         let drawing = |mut text: String| -> ApiResult<String> {
             mask(&mut text);
-            refuse(text.split('<').filter_map(|part| part.split_once('>')).find_map(|(_, words)| private_address(words)))?;
+            refuse_address(text.split('<').filter_map(|part| part.split_once('>')).find_map(|(_, words)| private_address(words)))?;
             Ok(text)
         };
         let pictures = match p.images {
@@ -524,9 +563,13 @@ impl Agents {
                 source.card = p.card_id.filter(|c| !c.trim().is_empty()).or_else(|| self.card_of(&project_id, &me.id));
             }
         }
-        let mut stored = Stored { entry, waiting, source };
+        let mut stored = Stored { entry, waiting, source, handing: Vec::new() };
         {
             let mut feed = self.feed.lock();
+            // Not from `before`: the user may have commented meanwhile.
+            if let Some(now) = feed.entries.get(&stored.entry.id) {
+                (stored.entry.comments, stored.entry.seen_at, stored.handing) = (now.entry.comments.clone(), now.entry.seen_at, now.handing.clone());
+            }
             if p.id.is_none()
                 && let Some((there, words)) = feed.like(&stored).filter(|(_, words)| *words || !p.another)
             {
@@ -580,12 +623,6 @@ impl Agents {
         json!({ "id": id, "title": stored.entry.title, "shown": !stored.waiting, "rule": feed.rule(project_id) })
     }
 
-    fn entry_of(&self, project_id: &str, id: &str) -> ApiResult<Stored> {
-        let feed = self.feed.lock();
-        let stored = feed.entries.get(id).filter(|s| s.entry.project_id == project_id);
-        stored.cloned().ok_or_else(|| ApiError::not_found(format_args!("entry {id} of your project's Feed")))
-    }
-
     /// The card `agent_id` works on.
     fn card_of(&self, project_id: &str, agent_id: &str) -> Option<String> {
         let doing = |c: &&coocoo_proto::Card| c.column == CardColumn::Doing && c.agent_id.as_deref() == Some(agent_id);
@@ -598,14 +635,22 @@ impl Agents {
     }
 
     async fn feed_withdraw(self: &Arc<Self>, project_id: &str, id: &str) -> ApiResult<Value> {
-        let mut stored = self.entry_of(project_id, id)?;
-        if stored.waiting {
-            self.feed.lock().remove(id)?;
+        let waiting = {
+            let mut feed = self.feed.lock();
+            let mut stored = feed.entry_of(project_id, id)?;
+            let waiting = stored.waiting;
+            if waiting {
+                feed.remove(id)?;
+            } else {
+                stored.entry.taken_back_at = Some(now_ms());
+                stored.source.reverted = false;
+                feed.put(stored)?;
+            }
+            waiting
+        };
+        if waiting {
             self.pin(project_id, id, None).await;
         } else {
-            stored.entry.taken_back_at = Some(now_ms());
-            stored.source.reverted = false;
-            self.feed.lock().put(stored)?;
             self.feed_changed();
         }
         Ok(json!({ "id": id }))
@@ -636,7 +681,14 @@ impl Agents {
     /// The entries of a project, for its agents: those that wait, and the latest that are shown.
     fn feed_of(&self, project_id: &str) -> Value {
         let feed = self.feed.lock();
-        let view = |s: &Stored| json!({ "id": s.entry.id, "kind": s.entry.kind, "title": s.entry.title, "at": s.entry.at, "by": s.source.agent.as_ref().map(|a| &a.title), "takenBack": s.entry.taken_back_at.is_some() });
+        let view = |s: &Stored| {
+            let mut view = json!({ "id": s.entry.id, "kind": s.entry.kind, "title": s.entry.title, "at": s.entry.at, "by": s.source.agent.as_ref().map(|a| &a.title), "takenBack": s.entry.taken_back_at.is_some() });
+            let open: Vec<Value> = s.entry.comments.iter().filter(|c| c.replies.is_empty()).map(|c| json!({ "comment": c.id, "at": c.at, "to": c.to.title, "text": c.text })).collect();
+            if !open.is_empty() {
+                view["commentsWithoutAnswer"] = json!(open);
+            }
+            view
+        };
         let mut ours: Vec<&Stored> = feed.entries.values().filter(|s| s.entry.project_id == project_id).collect();
         ours.sort_by_key(|s| std::cmp::Reverse(s.entry.at));
         let (waiting, shown): (Vec<&Stored>, Vec<&Stored>) = ours.into_iter().partition(|s| s.waiting);

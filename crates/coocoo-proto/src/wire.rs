@@ -104,7 +104,8 @@ pub mod events {
     pub const FORUM_SETTINGS: &str = "forum.settings";
     /// `NeedsEvent` — an entry of “Needs you” was added, changed or closed, or something was put off.
     pub const NEEDS_UPDATED: &str = "needs.updated";
-    /// `{ "unseen": usize }` — the Feed of this host changed; so many posts in it are new to the user.
+    /// `{ "unseen": usize, "replies": usize }` — the Feed of this host changed; so many posts in it
+    /// and answers to comments are new to the user.
     pub const FEED_CHANGED: &str = "feed.changed";
     /// `{}` — which pages run on this host changed (`pages.list`).
     pub const PAGES_CHANGED: &str = "pages.changed";

@@ -6,7 +6,7 @@
   `README.md` in step with behaviour changes). `crates/omp-rpc` is vendored: see its `VENDORED.md`.
 - **Checks**: `cargo test -p <crate> -j 4`, `cargo clippy --workspace --exclude coocoo-desktop
   --all-targets -j 4` (one known warning in `coocoo-core/src/push.rs`), `cd ui && npm run check`, `npm test` (Swarm view, Improver examples, what texts of agents may load),
-  `npm run test:browser` after changes to HTML drafts or to how chats scroll (Chrome and Playwright's WebKit; on homebase
+  `npm run test:browser` after changes to HTML drafts, to comments in the Feed or to how chats scroll (Chrome and Playwright's WebKit; on homebase
   with `WEBKIT=~/.cache/ms-playwright/webkit-2370/pw_run.sh`, the newest does not start).
   The desktop app: `. ~/.local/share/coocoo-sysroot/env.sh`, then `cargo test -p coocoo-desktop -j 4`.
   `cargo` may need `export PATH="$HOME/.cargo/bin:$PATH"`. The host has 16 GB: keep `-j 4`.

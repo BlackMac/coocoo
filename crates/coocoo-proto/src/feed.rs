@@ -1,6 +1,10 @@
 //! The Feed (`feed.*`): what is finished in the projects of a host, told by the agents that did it.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::AgentRef;
 
 /// When finished work counts as there, per project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +44,36 @@ pub struct FeedImage {
     pub height: u32,
 }
 
-/// One finished thing. All texts are an agent's, plain text.
+/// What the user said about an entry, for the project's coordinator. All texts are plain text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedComment {
+    pub id: String,
+    pub at: i64,
+    pub text: String,
+    /// Who got it: the project's coordinator, without one the agent that wrote the entry.
+    pub to: AgentRef,
+    /// Nobody was there to take it when it was to be delivered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undelivered: bool,
+    /// The oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<FeedReply>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedReply {
+    pub id: String,
+    pub at: i64,
+    pub text: String,
+    pub by: AgentRef,
+    /// The user saw it, on any device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<i64>,
+}
+
+/// One finished thing. All texts but the comments are an agent's, plain text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedEntry {
@@ -75,19 +108,29 @@ pub struct FeedEntry {
     pub seen_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_back_at: Option<i64>,
+    /// The oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<FeedComment>,
 }
 
 /// Result of `feed.list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedPage {
-    /// What is there, the latest first.
+    /// What is there, the latest first: the first `limit`, and those with a reply that is new.
     pub entries: Vec<FeedEntry>,
     /// Entries not among them.
     pub older: usize,
-    /// New in this visit.
+    /// New in this visit: ids of entries and of replies.
     pub new: Vec<String>,
     /// Posts (not small changes) the user has not seen.
     pub unseen: usize,
+    /// Replies to comments the user has not seen.
+    #[serde(default)]
+    pub replies: usize,
+    /// Who gets a comment, by entry; an entry without one has nobody to take it. Hosts up to
+    /// 0.31 send none of this and take no comments.
+    #[serde(default)]
+    pub to: BTreeMap<String, AgentRef>,
 }
 
 /// The rule of a project (`feed.projects`).
