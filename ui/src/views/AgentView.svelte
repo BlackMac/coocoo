@@ -11,6 +11,7 @@
   import { untrack } from 'svelte';
   import { fleet, key } from '../lib/fleet.svelte';
   import { cost, modelName } from '../lib/format';
+  import { billing } from '../lib/billing';
   import { router } from '../lib/router.svelte';
   import { agentState, namedRole } from '../lib/status';
   import { ui, type PanelTab } from '../lib/ui.svelte';
@@ -51,6 +52,9 @@
   const project = $derived(a ? fleet.project(host, a.projectId) : undefined);
   const todoCount = $derived(a?.projectId ? (fleet.boards[key(host, a.projectId)]?.cards.filter((c) => c.column === 'todo').length ?? 0) : 0);
   const git = $derived(a ? agentGit(a, project, Object.values(fleet.agents)) : undefined);
+  /** Whether the cost figure is money: the composer's quota meter loads the provider's usage. */
+  const provider = $derived(a?.model?.includes('/') ? a.model.slice(0, a.model.indexOf('/')) : undefined);
+  const billed = $derived(billing(provider, provider && a?.model ? fleet.usage[key(host, a.model)] : undefined));
 
   $effect(() => {
     void fleet.loadDetail(host, id);
@@ -198,7 +202,9 @@
           <span title={a.model}>{modelName(a.model)}</span>
           {#if a.thinking}<span class="faint">· {a.thinking}</span>{/if}
           {#if a.contextPercent != null}<span class="sep">·</span><span class:hot={a.contextPercent >= 80}>{Math.round(a.contextPercent)}% ctx</span>{/if}
-          <span class="sep">·</span><span>{cost(a.costUsd)}</span>
+          <span class="sep">·</span>{#if a.costUsd != null}<span class="cost" class:plan={billed.subscription} title={billed.title}
+              >{billed.subscription ? '≈' : ''}{cost(a.costUsd)}{#if billed.subscription}<span class="faint">{' '}in plan</span>{/if}</span
+            >{:else}<span>{cost(a.costUsd)}</span>{/if}
         </span>
         <div class="hacts">
           {#if project}<ActionsButton {project} agent={a} />{/if}
@@ -375,6 +381,14 @@
     overflow: hidden;
   }
   .meta .sep {
+    color: var(--text-3);
+  }
+  .meta .cost {
+    cursor: help;
+    text-decoration: underline dotted var(--text-3);
+    text-underline-offset: 2px;
+  }
+  .meta .cost.plan {
     color: var(--text-3);
   }
   /* Too narrow for all of it in one row: the title goes first. Once it would get less than 180px
