@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use coocoo_proto::insights::{Actor, TOOL_AGENT, current_origin, current_peer};
 use coocoo_proto::util::{now_ms, preview, truncate};
 use coocoo_proto::{
-    AgentSummary, ApiError, DoneAction, Emitter, FromAgent, FromAgentKind, ImproverMode, ItemKind, LeadAgent, Orchestrator, TaskSummary, UiRequest, Worktree, events,
+    AgentSummary, ApiError, ConflictReport, DoneAction, Emitter, FromAgent, FromAgentKind, ImproverMode, ItemKind, LeadAgent, Orchestrator, TaskSummary, UiRequest, Worktree, events,
 };
 use omp_rpc::{HostTool, HostToolContext, HostToolError, HostToolOutput, ToolLoadMode};
 use serde_json::{Map, Value, json};
@@ -33,6 +33,59 @@ fn refused(of: &Value) -> Option<Value> {
 fn paused(of: &Value) -> Option<Value> {
     let paused = of.get("paused").filter(|p| p.is_object())?;
     serde_json::from_value(paused.clone()).ok().map(|p| crate::quota::view(&p))
+}
+
+/// Files listed for each conflict, and agents a branch conflicts with.
+const MAX_CONFLICT_FILES: usize = 6;
+const MAX_CONFLICT_AGENTS: usize = 6;
+
+/// How the branch of the worktree at `path` collides, for the model; `None`: not known. `agents` as
+/// in `agents.list`.
+fn conflicts_view(report: &ConflictReport, path: &str, agents: &Value) -> Option<Value> {
+    let is = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
+    let found = report.branches.iter().find(|b| is(&b.path, path))?;
+    let files = |files: &[String]| {
+        let mut view = json!({ "files": files[..files.len().min(MAX_CONFLICT_FILES)] });
+        if files.len() > MAX_CONFLICT_FILES {
+            view["more"] = json!(files.len() - MAX_CONFLICT_FILES);
+        }
+        view
+    };
+    // Several may share a worktree: the first one there stands for it.
+    let first = |path: &str| {
+        let there = agents.as_array().into_iter().flatten().filter(|a| a.pointer("/worktree/path").and_then(Value::as_str).is_some_and(|p| is(p, path)));
+        there.min_by_key(|a| (a["status"] == "stopped", a["createdAt"].as_i64()))
+    };
+    let agent = |path: &str| first(path).map_or_else(|| json!({ "worktree": path }), |a| json!({ "agentId": a["id"], "title": a["title"] }));
+    // Whoever was at work last matters most.
+    let mut with: Vec<_> = found.with.iter().collect();
+    with.sort_by_key(|pair| std::cmp::Reverse(first(&pair.path).and_then(|a| a["lastActivityAt"].as_i64())));
+    let mut view = json!({
+        "base": report.base,
+        "withBase": if found.with_base.is_empty() { json!(false) } else { files(&found.with_base) },
+        "withAgents": with.iter().take(MAX_CONFLICT_AGENTS).map(|pair| {
+            let mut other = agent(&pair.path);
+            other.as_object_mut()?.extend(files(&pair.files).as_object()?.clone());
+            Some(other)
+        }).collect::<Vec<_>>(),
+    });
+    if with.len() > MAX_CONFLICT_AGENTS {
+        view["moreAgents"] = json!(with.len() - MAX_CONFLICT_AGENTS);
+    }
+    if found.in_base {
+        view["inBase"] = json!(true);
+    }
+    if !found.shares.is_empty() {
+        view["sharesCommitsWith"] = found.shares.iter().map(|path| agent(path)).collect();
+    }
+    match found.uncommitted {
+        Some(0) => {}
+        n => view["uncommitted"] = json!(n.map_or_else(|| "unknown".to_owned(), |n| format!("{n} files, not compared"))),
+    }
+    if found.incomplete {
+        view["note"] = json!("not all branches could be compared");
+    }
+    Some(view)
 }
 
 /// The agent just started has to wait: whoever started it learns that right away.
@@ -346,6 +399,16 @@ impl ToolEnv {
             .filter_map(|w| serde_json::from_value::<Worktree>(w.clone()).ok())
             .map(|w| (w.path.trim_end_matches('/').to_owned(), w))
             .collect();
+        // Only for one project, as git replays many merges for it. A host up to 0.32 does not know it.
+        let conflicts = str_arg(&args, "projectId").and_then(|project| {
+            let own = |a: &&Value| archived || a["status"] != "stopped";
+            let paths: Vec<&Value> = agents.as_array()?.iter().filter(own).filter_map(|a| a.pointer("/worktree/path")).collect();
+            if paths.is_empty() {
+                return None;
+            }
+            let report = self.call(host.clone(), "git.conflicts", json!({ "projectId": project, "paths": paths }));
+            serde_json::from_value::<ConflictReport>(report.ok()?).ok()
+        });
         // Who relies on an agent is known for this host's agents only.
         let local = if host.is_none() { self.agents.upgrade() } else { None };
         let list: Vec<Value> = agents
@@ -394,6 +457,9 @@ impl ToolEnv {
                         // The directory is gone or the project is no git repository any more.
                         None => json!({ "path": path, "missing": true }),
                     };
+                    if let Some(found) = conflicts.as_ref().and_then(|report| conflicts_view(report, path, &agents)) {
+                        entry["worktree"]["conflicts"] = found;
+                    }
                 }
                 if let Some(paused) = paused(a) {
                     entry["paused"] = paused;
@@ -2294,7 +2360,7 @@ pub(crate) fn host_tools(agents: &Arc<Agents>, agent_id: &str, orchestrator: Arc
         tool(
             "coocoo_agents",
             "Coocoo agents",
-            "List the coding agents on a host with their status (starting, running, idle, waiting = blocked on the user, error, hibernated, stopped = archived), title, working directory, model, cost so far, last activity, the summary of their current task and a preview of their last answer. An agent in its own worktree has `worktree`: uncommitted files (`changed`), commits its base branch lacks (`baseAhead`, unless `changesInBase`: merged by squash or rebase) and `safeToRemove` (nothing would be lost with it). For agents of this host, `keep` lists why somebody still relies on an agent, `requests` what it asks the user right now (kind, question, options, defaults, `requestId`), and `relayed` the requests of others it passed on to the user. Your own entry has self=true.",
+            "List the coding agents on a host with their status (starting, running, idle, waiting = blocked on the user, error, hibernated, stopped = archived), title, working directory, model, cost so far, last activity, the summary of their current task and a preview of their last answer. An agent in its own worktree has `worktree`: uncommitted files (`changed`), commits its base branch lacks (`baseAhead`, unless `changesInBase`: merged by squash or rebase) and `safeToRemove` (nothing would be lost with it). With `projectId` it also has `conflicts`: files in which merging its commits conflicts with the base branch (`withBase`; `base` names it) and with other agents' branches (`withAgents`), and whose unmerged commits it has or shares (`sharesCommitsWith`: after a squash merge of one the other conflicts). Changes that are not committed are not compared (`uncommitted` counts them). `inBase`: all of it is in there already. Without `conflicts` nothing is known: that does not mean there are none. For agents of this host, `keep` lists why somebody still relies on an agent, `requests` what it asks the user right now (kind, question, options, defaults, `requestId`), and `relayed` the requests of others it passed on to the user. Your own entry has self=true.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2699,7 +2765,7 @@ Without a column the card goes to the bottom of todo: use that only for work the
                         "after": { "type": "string", "description": "What happens by itself then." },
                         "due": { "type": "string", "description": "YYYY-MM-DD, or YYYY-MM-DD HH:MM in this host's time zone; only if there really is a deadline. The entry comes to the front on that day; with a time the user also gets one notification ahead of it, so give one only when that very time counts." },
                         "lead": { "type": "integer", "minimum": 0, "maximum": 720, "description": "Minutes that notification comes ahead (default 15): as long as it takes them." },
-                        "pr": { "type": "string", "description": "Address of a GitHub pull request the user is to merge: the entry closes with it." },
+                        "pr": { "type": "string", "description": "Address of a GitHub pull request the user is to merge: the entry closes with it, and you get a message when it has conflicts." },
                         "cardId": { "type": "string", "description": "Card of the project's board: a button opens it with its plan and pictures, and the entry closes when it is done." },
                         "urgent": { "type": "string", "description": "Only for what does harm if the user sees it hours later: why. It interrupts them at once." },
                         "tellWhenDone": { "type": "boolean", "description": "todo: you go on once it is done, so you get a message then. Else nobody tells you." },
@@ -3254,6 +3320,35 @@ Scope `project` runs in the project directory, `agent` in the agent's directory 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicts_name_the_agents_and_say_what_is_not_known() {
+        let agents = json!([
+            { "id": "a", "title": "A", "status": "idle", "createdAt": 1, "worktree": { "path": "/w/a" } },
+            { "id": "old", "title": "Old", "status": "stopped", "createdAt": 0, "worktree": { "path": "/w/b" } },
+            { "id": "b", "title": "B", "status": "running", "createdAt": 2, "worktree": { "path": "/w/b/" } },
+        ]);
+        let many: Vec<String> = (0..9).map(|n| format!("f{n}")).collect();
+        let report: ConflictReport = serde_json::from_value(json!({ "base": "origin/main", "branches": [
+            { "path": "/w/a", "uncommitted": 2, "withBase": many, "with": [{ "path": "/w/b", "files": ["x"] }], "shares": ["/w/b"] },
+            { "path": "/w/b", "uncommitted": 0, "withBase": [], "with": [], "shares": [] },
+        ] }))
+        .unwrap();
+        let a = conflicts_view(&report, "/w/a/", &agents).unwrap();
+        assert_eq!((a["base"].as_str(), a["withBase"]["files"].as_array().unwrap().len(), &a["withBase"]["more"]), (Some("origin/main"), 6, &json!(3)));
+        assert_eq!(a["withAgents"], json!([{ "agentId": "b", "title": "B", "files": ["x"] }]));
+        assert_eq!(a["sharesCommitsWith"], json!([{ "agentId": "b", "title": "B" }]));
+        assert_eq!(a["uncommitted"], "2 files, not compared");
+        assert_eq!(conflicts_view(&report, "/w/b", &agents).unwrap(), json!({ "base": "origin/main", "withBase": false, "withAgents": [] }));
+        assert_eq!(conflicts_view(&report, "/w/c", &agents), None, "not known is not “none”");
+
+        // Of many the ones at work last.
+        let agents: Value = (0..9).map(|n| json!({ "id": n.to_string(), "title": "T", "status": "idle", "createdAt": 1, "lastActivityAt": n, "worktree": { "path": format!("/w/{n}") } })).collect();
+        let with: Vec<Value> = (1..9).map(|n| json!({ "path": format!("/w/{n}"), "files": ["x"] })).collect();
+        let report = serde_json::from_value(json!({ "base": "main", "branches": [{ "path": "/w/0", "withBase": [], "with": with, "shares": [] }] })).unwrap();
+        let view = conflicts_view(&report, "/w/0", &agents).unwrap();
+        assert_eq!((view["withAgents"][0]["agentId"].as_str(), view["withAgents"].as_array().unwrap().len(), &view["moreAgents"]), (Some("8"), 6, &json!(2)));
+    }
 
     #[test]
     fn no_login_in_notices() {

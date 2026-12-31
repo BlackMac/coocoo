@@ -368,7 +368,7 @@ type Standing = ((u32, u32), bool);
 static STANDINGS: LazyLock<Mutex<HashMap<(String, String), Standing>>> = LazyLock::new(Mutex::default);
 const STANDINGS_MAX: usize = 2000;
 
-async fn standing(path: &Path, base: String, head: String) -> Option<Standing> {
+pub(crate) async fn standing(path: &Path, base: String, head: String) -> Option<Standing> {
     let key = (base, head);
     if let Some(known) = STANDINGS.lock().get(&key) {
         return Some(*known);

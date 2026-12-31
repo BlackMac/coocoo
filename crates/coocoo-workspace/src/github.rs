@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use coocoo_proto::{ApiError, ApiResult, GhState, GitInfo, MergeMethod, PrCheck, PrChecks, PrReview, PrState, PullRequestInfo};
+use coocoo_proto::{ApiError, ApiResult, GhState, GitInfo, MergeMethod, PrCheck, PrChecks, PrLook, PrMergeable, PrReview, PrState, PullRequestInfo};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
@@ -194,26 +194,41 @@ impl Cache {
     }
 }
 
-/// The state of the pull request at `url`, of any repository `gh` can read. Beside [`Cache`]: a pull
-/// request that is gone says nothing about `gh` or a project's repository.
-pub(crate) async fn pr_state(url: &str) -> ApiResult<PrState> {
+/// The state of the pull request at `url`, of any repository `gh` can read, and whether it can be
+/// merged. Beside [`Cache`]: a pull request that is gone says nothing about `gh` or a project's
+/// repository.
+pub(crate) async fn pr_state(url: &str) -> ApiResult<PrLook> {
     if !url.starts_with("https://github.com/") {
         return Err(ApiError::invalid("not the address of a GitHub pull request"));
     }
     let cwd = std::env::temp_dir();
-    let out = run(&cwd, &["pr", "view", url, "--json", "state"], None).await?;
+    let out = run(&cwd, &["pr", "view", url, "--json", "state,mergeable,headRefOid"], None).await?;
     if !out.ok {
         return Err(match probe(&cwd).await {
             GhState::Ready => ApiError::conflict(format!("gh pr view failed: {}", out.error_text())),
             _ => ApiError::unavailable("gh is not logged in to github.com"),
         });
     }
+    parse_pr_look(&out.stdout).map_err(|e| ApiError::internal(format!("gh pr view: {e}")))
+}
+
+fn parse_pr_look(raw: &[u8]) -> Result<PrLook, serde_json::Error> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Raw {
         state: String,
+        #[serde(default)]
+        mergeable: String,
+        #[serde(default)]
+        head_ref_oid: String,
     }
-    let raw: Raw = serde_json::from_slice(&out.stdout).map_err(|e| ApiError::internal(format!("gh pr view: {e}")))?;
-    Ok(state_of(&raw.state))
+    let raw: Raw = serde_json::from_slice(raw)?;
+    let mergeable = match raw.mergeable.as_str() {
+        "MERGEABLE" => PrMergeable::Mergeable,
+        "CONFLICTING" => PrMergeable::Conflicting,
+        _ => PrMergeable::Unknown,
+    };
+    Ok(PrLook { state: state_of(&raw.state), mergeable, head: raw.head_ref_oid })
 }
 
 fn state_of(state: &str) -> PrState {
@@ -378,6 +393,15 @@ pub(crate) fn parse_pr_list(raw: &[u8], now: i64) -> Result<Option<PullRequestIn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whether_a_pull_request_can_be_merged() {
+        let look = |raw: &str| parse_pr_look(raw.as_bytes()).unwrap();
+        let open = look(r#"{"headRefOid":"abc","mergeable":"CONFLICTING","state":"OPEN"}"#);
+        assert_eq!(open, PrLook { state: PrState::Open, mergeable: PrMergeable::Conflicting, head: "abc".into() });
+        assert_eq!(look(r#"{"mergeable":"MERGEABLE","state":"OPEN"}"#).mergeable, PrMergeable::Mergeable);
+        assert_eq!(look(r#"{"mergeable":"UNKNOWN","state":"MERGED"}"#), PrLook { state: PrState::Merged, mergeable: PrMergeable::Unknown, head: String::new() });
+    }
 
     #[test]
     fn github_remote_urls() {

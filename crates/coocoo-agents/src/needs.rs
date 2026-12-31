@@ -22,6 +22,8 @@
 //!   it.
 //! - **Time**: an entry can be due at a time of day. Coocoo reminds the user once, early enough
 //!   ([`Agents::remind_due`]), and nothing is put off beyond its deadline ([`back_at`]).
+//! - **Conflicts**: a pull request GitHub cannot merge says so in its entry, and whoever would get
+//!   the answer is told once per commit of its branch to have that resolved ([`Agents::check_needs`]).
 //! - **Closing by itself**: with the pull request (looked up with `gh`, [`Agents::check_needs`]),
 //!   the card ([`Agents::needs_board_changed`]) or, without a coordinator, the agent that asked.
 //! - An urgent entry an agent reports as solved stays until the user has seen it.
@@ -37,7 +39,7 @@ use coocoo_proto::error::{ok, params};
 use coocoo_proto::insights::{Actor, InsightEvent, current_origin, current_peer};
 use base64::Engine as _;
 use coocoo_proto::util::{new_id, now_ms, read_json, write_json_atomic};
-use coocoo_proto::{AgentRef, AgentStatus, ApiError, ApiResult, Board, CardColumn, Coordinator, Need, NeedAsk, NeedAsked, NeedClosed, NeedEnd, NeedKind, NeedPicture, NeedReply, NeedSolved, NeedStep, NeedsEvent, OpenItem, OpenKind, Project, UiRequest, events};
+use coocoo_proto::{AgentRef, AgentStatus, ApiError, ApiResult, Board, CardColumn, Coordinator, Need, NeedAsk, NeedAsked, NeedClosed, NeedConflict, NeedEnd, NeedKind, NeedPicture, NeedReply, NeedSolved, NeedStep, NeedsEvent, OpenItem, OpenKind, PrLook, PrMergeable, PrState, Project, UiRequest, events};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, civil};
 use serde::{Deserialize, Serialize};
@@ -132,6 +134,15 @@ struct Ask {
     text: Option<String>,
 }
 
+/// The last conflict of the entry's pull request that an agent was told of.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictTold {
+    /// The commit its branch was at.
+    head: String,
+    delivery: Delivery,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
@@ -147,6 +158,8 @@ struct Entry {
     /// Message id of [`Need::asked`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflict_told: Option<ConflictTold>,
     /// The user opened it again: its card no longer closes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     loose: bool,
@@ -656,6 +669,18 @@ fn ask_message(need: &Need, ask: &Ask, to: &str) -> String {
     text
 }
 
+/// The message that has agent `to` see to the conflicts of the pull request of `need`.
+fn conflict_message(need: &Need, to: &str) -> String {
+    format!(
+        "{HEADER}a pull request has conflicts]\n\nYour entry (id {}): {}\nPull request: {}\n\nGitHub cannot merge it as it is: it conflicts with its base branch. The user should get only what they can merge, so have that resolved now: by the agent the branch belongs to, or do it yourself when it is yours. Bring the branch up to date with the current base branch, check it and push it. \
+         The entry stays open and shows the user that you were told; the note goes away by itself once GitHub can merge the pull request. Change the entry only if something else is new, such as the order in which several are to be merged.{}",
+        need.id,
+        need.title,
+        need.pr.as_deref().unwrap_or_default(),
+        for_another(need, to)
+    )
+}
+
 /// One entry as an agent reads it.
 fn line(need: &Need, now: i64) -> String {
     let kind = if need.kind == NeedKind::Decision { "decision" } else { "to-do" };
@@ -677,6 +702,9 @@ fn line(need: &Need, now: i64) -> String {
     }
     if let Some(at) = need.reminded_at {
         text.push_str(&format!(", the user was reminded {}", crate::forum::clock(at)));
+    }
+    if need.conflict.is_some() {
+        text.push_str(", its pull request has conflicts");
     }
     if need.solved.is_some() {
         text.push_str(", reported as solved");
@@ -1109,6 +1137,7 @@ impl Agents {
             remind_at: None,
             reminded_at: None,
             pr: given(&p.pr).map(|url| clean_pr(&url)).transpose()?,
+            conflict: None,
             card_id: given(&p.card_id).map(|id| id.trim().to_owned()),
             urgent,
             calmed: false,
@@ -1156,7 +1185,7 @@ impl Agents {
                 )));
             }
             (need.created_at, need.updated_at) = (now, now);
-            needs.stored.entries.push(Entry { need: need.clone(), delivery: None, earlier: None, asks: Vec::new(), asked_id: None, loose: false, senders, untold: false });
+            needs.stored.entries.push(Entry { need: need.clone(), delivery: None, earlier: None, asks: Vec::new(), asked_id: None, conflict_told: None, loose: false, senders, untold: false });
             Ok((need.clone(), vec![NeedsEvent { alert: need.urgent.is_some(), ..Self::changed_need(&need) }]))
         });
         if added.is_err() && !files.is_empty() {
@@ -1312,6 +1341,10 @@ impl Agents {
                 need.snoozed_until = entry.need.snoozed_until.and_then(|until| back_at(&need, until, now, &TimeZone::system()).ok());
             }
             need.reminded_at = entry.need.reminded_at;
+            // Of another pull request nothing is known yet.
+            let same_pr = need.pr == entry.need.pr;
+            need.conflict = entry.need.conflict.take().filter(|_| same_pr);
+            entry.conflict_told = entry.conflict_told.take().filter(|_| same_pr);
             if entry.need.calmed {
                 (need.calmed, need.urgent) = (true, None);
             }
@@ -1456,6 +1489,7 @@ impl Agents {
             (entry.need.asked, entry.asked_id) = (None, None);
             // Else the same merge or card would close it again.
             let pr = entry.need.pr.take();
+            entry.conflict_told = None;
             entry.need.link = entry.need.link.take().or(pr);
             entry.loose = true;
             if gone {
@@ -1527,6 +1561,7 @@ impl Agents {
             let entry = needs.open_entry(id)?;
             entry.need.closed = Some(NeedClosed { at: now, why, answer, note });
             entry.need.updated_at = now;
+            entry.need.conflict = None;
             entry.untold = !entry.senders.is_empty() && matches!(why, NeedEnd::Answered | NeedEnd::Done | NeedEnd::Merged | NeedEnd::PrClosed | NeedEnd::CardDone);
             entry.delivery = receiver.filter(|_| tells(&entry.need)).map(|to| Delivery { id: format!("need:{}", new_id()), to: to.id.clone(), handed: false });
             Ok((entry.need.clone(), vec![Self::changed_need(&entry.need)]))
@@ -1636,6 +1671,9 @@ impl Agents {
         for id in asked {
             self.hand_asks(&id);
         }
+        for need in open.iter().filter(|n| n.conflict.is_some()) {
+            self.hand_conflict(&need.id);
+        }
         for id in untold {
             self.tell_senders(&id);
         }
@@ -1655,10 +1693,12 @@ impl Agents {
         });
         let me = Arc::downgrade(self);
         self.handle().spawn(async move {
+            // GitHub works out whether it can merge only once it is asked: ask again soon, once.
+            let mut soon = false;
             loop {
-                tokio::time::sleep(CHECK_EVERY).await;
+                tokio::time::sleep(if soon { CHECK_AT_MOST } else { CHECK_EVERY }).await;
                 let Some(me) = me.upgrade() else { return };
-                me.check_needs(true).await;
+                soon = me.check_needs(true).await && !soon;
             }
         });
     }
@@ -1736,39 +1776,118 @@ impl Agents {
         });
     }
 
-    /// Look the pull requests of open entries up and close what is merged or closed. Without `now`
-    /// at most once a minute. Without `gh` nothing happens: the user ticks them off.
-    pub async fn check_needs(&self, now: bool) {
+    /// Note whether the pull request `url` of the open entry `id`, whose branch is at `head`, has
+    /// conflicts, and have an agent told, once per `head`. `need.updated_at` stays: nobody changed
+    /// the entry.
+    fn note_conflict(&self, id: &str, url: &str, head: &str, conflicts: bool) -> ApiResult<()> {
+        // Before the lock: who sees to it, and whether whoever was told is still there.
+        let open = {
+            let mut needs = self.needs.lock();
+            let entry = needs.open_entry(id)?;
+            if !conflicts && entry.need.conflict.is_none() {
+                return Ok(());
+            }
+            entry.clone()
+        };
+        let told = open.conflict_told.as_ref().filter(|t| t.head == head).and_then(|t| self.present(&t.delivery.to)).map(|a| a.reference());
+        let receiver = self.receiver_of(&open.need).map(|a| a.reference());
+        self.edit_needs(|needs, now| {
+            let entry = needs.open_entry(id)?;
+            // Changed meanwhile.
+            if entry.need.pr.as_deref() != Some(url) {
+                return Ok(((), Vec::new()));
+            }
+            if !conflicts {
+                entry.need.conflict = None;
+                return Ok(((), vec![Self::changed_need(&entry.need)]));
+            }
+            let at = entry.need.conflict.as_ref().map_or(now, |c| c.at);
+            if told.is_some() {
+                // The same as before, or it is back without a new commit: the base moved.
+                if entry.need.conflict.is_some() {
+                    return Ok(((), Vec::new()));
+                }
+                entry.need.conflict = Some(NeedConflict { at, to: told });
+                return Ok(((), vec![Self::changed_need(&entry.need)]));
+            }
+            if receiver.is_none() && entry.need.conflict.as_ref().is_some_and(|c| c.to.is_none()) {
+                return Ok(((), Vec::new()));
+            }
+            entry.conflict_told = receiver.as_ref().map(|to| ConflictTold { head: head.to_owned(), delivery: Delivery { id: format!("need:{}", new_id()), to: to.id.clone(), handed: false } });
+            entry.need.conflict = Some(NeedConflict { at, to: receiver });
+            Ok(((), vec![Self::changed_need(&entry.need)]))
+        })?;
+        self.hand_conflict(id);
+        Ok(())
+    }
+
+    /// Leave the message about the conflicts of entry `id` with its agent, or the project's
+    /// coordinator, if that is still to do.
+    fn hand_conflict(&self, id: &str) {
+        let due = self.needs.lock().open_entry(id).ok().and_then(|e| Some((e.need.clone(), e.conflict_told.clone().filter(|t| !t.delivery.handed)?.delivery)));
+        let Some((need, delivery)) = due else { return };
+        let noted = |left: Option<&Arc<Agent>>| {
+            let to = left.map(|agent| agent.reference());
+            self.edit_needs(|needs, _| {
+                let entry = needs.entry(id)?;
+                match (&to, entry.conflict_told.as_mut().filter(|t| t.delivery.id == delivery.id)) {
+                    (Some(to), Some(told)) => (told.delivery.to, told.delivery.handed) = (to.id.clone(), true),
+                    // Whoever is there later is told then.
+                    (None, Some(_)) => entry.conflict_told = None,
+                    (_, None) => return Ok(((), Vec::new())),
+                }
+                if let Some(conflict) = &mut entry.need.conflict {
+                    conflict.to = to;
+                }
+                Ok(((), vec![Self::changed_need(&entry.need)]))
+            })
+        };
+        let handed = self.hand_message(&delivery.id, &delivery.to, || self.receiver_of(&need), |agent| conflict_message(&need, &agent.id), noted);
+        if let Err(err) = handed {
+            tracing::warn!(need = %id, %err, "nobody takes the conflicts of a pull request");
+        }
+    }
+
+    /// Look the pull requests of open entries up: close what is merged or closed, and see to what has
+    /// conflicts. Without `now` at most once a minute. Without `gh` nothing happens: the user ticks
+    /// them off. Returns whether GitHub did not know yet if it can merge one.
+    pub async fn check_needs(&self, now: bool) -> bool {
         let prs: Vec<(String, String)> = {
             let mut needs = self.needs.lock();
             if !now && needs.checked.is_some_and(|at| at.elapsed() < CHECK_AT_MOST) {
-                return;
+                return false;
             }
             needs.checked = Some(Instant::now());
             needs.open().filter_map(|n| Some((n.id.clone(), n.pr.clone()?))).collect()
         };
-        let Ok(orch) = self.orch() else { return };
+        let Ok(orch) = self.orch() else { return false };
+        let mut unknown = false;
         for (id, url) in prs {
-            let state = match orch.call(None, "git.prState".to_owned(), json!({ "url": url })).await {
-                Ok(state) => state,
+            let look = match orch.call(None, "git.prState".to_owned(), json!({ "url": url })).await.and_then(|v| Ok(serde_json::from_value::<PrLook>(v)?)) {
+                Ok(look) => look,
                 Err(err) => {
                     tracing::debug!(%url, %err, "cannot look the pull request of an entry up");
                     // No `gh`, or no login: neither for the others.
                     if err.code == "unavailable" {
-                        return;
+                        return false;
                     }
                     continue;
                 }
             };
-            let why = match state["state"].as_str() {
-                Some("merged") => NeedEnd::Merged,
-                Some("closed") => NeedEnd::PrClosed,
-                _ => continue,
+            let done = match (look.state, look.mergeable) {
+                (PrState::Merged, _) => self.end_need(&id, NeedEnd::Merged, None, None).map(drop),
+                (PrState::Closed, _) => self.end_need(&id, NeedEnd::PrClosed, None, None).map(drop),
+                (PrState::Open, PrMergeable::Unknown) => {
+                    unknown = true;
+                    continue;
+                }
+                (PrState::Open, mergeable) => self.note_conflict(&id, &url, &look.head, mergeable == PrMergeable::Conflicting),
             };
-            if let Err(err) = self.end_need(&id, why, None, None) {
+            if let Err(err) = done {
                 tracing::debug!(need = %id, %err, "the entry of a pull request was closed meanwhile");
             }
         }
+        unknown
     }
 }
 

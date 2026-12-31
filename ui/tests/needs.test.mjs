@@ -1,7 +1,7 @@
 // The order of “Needs you”: `npm test`.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { arrange, backLabel, dayOf, dueLabel, laterLine, laterUntil, tomorrow } from '../src/lib/needs.ts';
+import { arrange, backLabel, conflictLine, dayOf, dueLabel, laterLine, laterUntil, tomorrow } from '../src/lib/needs.ts';
 
 const NOW = new Date(2027, 0, 5, 14, 0).getTime();
 const HOUR = 3_600_000;
@@ -35,6 +35,17 @@ test('one pull request is one entry over all hosts', () => {
   const pr = 'https://github.com/o/r/pull/1';
   const a = arrange([entry('b', 1, { pr }, { host: 'two' }), entry('a', 4, { pr }), entry('c', 9)], NOW);
   assert.deepEqual(keys(a.now), ['c', 'a']);
+});
+
+test('a pull request with conflicts says so and keeps its place', () => {
+  const pr = 'https://github.com/o/r/pull/1';
+  const conflict = { at: NOW, to: { id: 'a', title: 'Search' } };
+  assert.equal(conflictLine({ pr, conflict }), 'Has conflicts, Search is told');
+  assert.equal(conflictLine({ pr, conflict: { at: NOW } }), 'Has conflicts');
+  assert.equal(conflictLine({ pr }), undefined, 'resolved, or a host that does not know');
+  assert.equal(conflictLine({ pr, conflict, closed: { at: NOW, why: 'done' } }), undefined);
+  const list = (more) => keys(arrange([entry('old', 9), entry('pr', 5, { pr, ...more }), entry('new', 1)], NOW).now);
+  assert.deepEqual(list({ conflict }), list({}));
 });
 
 test('later never goes beyond what is due, and says when it is back', () => {

@@ -162,7 +162,8 @@ upstream, ≤ 8 in parallel) and `git.prStatus` — never on watcher or turn ref
 | `git.releases` | `{ projectId }` | `{ git, remote?, github?, latest?: { version, at } }` — the latest release on GitHub that is no pre-release; an error when GitHub cannot be asked |
 | `git.prCreate` | `{ projectId, path, title, body?, draft?: bool, base? }` | `PullRequestInfo` — pushes first when the branch has no upstream (or it is gone) or unpushed commits, then `gh pr create --base <base> --head <branch>` (body via stdin); `base` defaults to the main worktree's branch. `unavailable` without a usable `gh`, `conflict` when the remote is not on GitHub, the push fails or `gh` refuses (e.g. a PR exists already) |
 | `git.prStatus` | `{ projectId, path }` | `PullRequestInfo \| null` — looks the branch's pull request up now (`gh pr list --head <branch> --state all`) and emits `project.updated` with it |
-| `git.prState` | `{ url }` | `{ state: "open" \| "closed" \| "merged" }` — of any GitHub pull request `gh` can read; `unavailable` without `gh` or its login |
+| `git.prState` | `{ url }` | `{ state: "open" \| "closed" \| "merged", mergeable: "mergeable" \| "conflicting" \| "unknown", head }` — of any GitHub pull request `gh` can read; `unknown`: GitHub is still working it out, `head`: the commit its branch is at; `unavailable` without `gh` or its login. Up to 0.32 only `state` |
+| `git.conflicts` | `{ projectId, paths? }` | `{ base, branches: { path, inBase?, uncommitted?, withBase: file[], with: { path, files }[], shares: path[], incomplete? }[] }` — how the branches of the linked worktrees (at `paths`, default all) collide when merged, replayed with `git merge-tree --write-tree`. `base` is the branch of the project's folder, or its upstream when that is only further on. `withBase`: files that conflict with it; `with`: other branches it conflicts with, without what one of them has to settle with the base; `shares`: worktrees whose branches have commits of this one that the base lacks (after a squash merge of one the other conflicts); `inBase`: everything is in there already; `uncommitted`: files with changes that are not committed and so not compared; `incomplete`: git could not compare all pairs. Two branches are compared when they change a common file. A branch git can tell nothing about is missing, with git < 2.38 all of them: that never means “no conflicts”. Computed on request only and kept by commits; `unavailable` after 25 s, the next request goes on from there. `unknown_method` up to 0.32 |
 | `git.prMerge` | `{ projectId, path, method: "squash" \| "merge" \| "rebase", deleteBranch?: bool }` | `{ ok: bool, output: String }` — `gh pr merge <n> --<method>` for the branch's open pull request (never `--admin`, `--auto` or `-d`, which would switch branches in the worktree); then optionally `git push <remote> --delete <branch>`, then `git.fetch`. A merged PR makes the worktree removable in the UI even when a squash merge left it "ahead" |
 | `git.worktreeCreate` | `{ projectId, branch?, base? }` | `WorktreeRef` — new branch (default `coocoo/<id>`) from `base` (default current branch) under `<data_dir>/worktrees/<project-name>-<project-id>/<branch-slug>` |
 | `git.worktreeRemove` | `{ projectId, path, deleteBranch?: bool }` | `{}` |
@@ -601,7 +602,7 @@ themselves, from the methods above; what is nowhere else is an entry here, a `Ne
 `<data_dir>/needs.json` on the host of the agent that added it: `{ id, hostId, kind: "decision" |
 "todo", projectId?, projectHost?, projectName?, title, reason, options?, effects?, recommended?, link?,
 linkLabel?, steps?: { text, link?, linkLabel?, copy? }[], pictures?: { name, mime, caption? }[], worked?, otherwise?,
-after?, due? (YYYY-MM-DD), dueAt?, remindAt?, remindedAt?, pr?, cardId?, urgent? (why), calmed?,
+after?, due? (YYYY-MM-DD), dueAt?, remindAt?, remindedAt?, pr?, conflict?: { at, to?: { id, title } }, cardId?, urgent? (why), calmed?,
 solved?: { at, note? }, asked?: { at, what, text?, to: { id, title }, reply?: { at, note? } }, tell?,
 author: { id, title }, snoozedUntil?, createdAt, updatedAt, closed?: { at, why, answer?, note? } }`. All
 texts are plain text: a client shows them without Markdown, and a link always with its host, whatever
@@ -659,8 +660,15 @@ itself then. Refused are a to-do without `steps`, `link`, `pr` and `cardId`, and
   at once. A host that was down makes up for it up to 12 hours after `dueAt`; so does one that was not
   linked at the time (`push.reminded`). Nothing is put off beyond its deadline: with a time it is back
   at `remindAt`, on its day at 18:00, and after that `needs.snooze` answers `conflict` until it is overdue.
+- **Conflicts.** The same lookup reads whether GitHub can merge the pull request. If not, `conflict` is
+  there until it can: `at` since when, `to` who was told to have it resolved, by the same way and to
+  the same receiver as an answer, once per commit of its branch, also over a restart; once more only
+  when that agent is gone and the coordinator takes over. Without `to` nobody is there. The entry keeps
+  its place and `updatedAt`, `needs.updated` comes without `alert`, and clients say it quietly. While
+  GitHub is still working it out (`unknown`) everything stays, and it is asked again a minute later,
+  then with the next lookup. Hosts up to 0.32 send no `conflict`.
 - **Closing by itself** (`closed.why`): `merged` or `prClosed` with the GitHub pull request, looked up
-  with the host's `gh` (`git.prState { url }` → `{ state }`) every 15 minutes while an entry waits for
+  with the host's `gh` (`git.prState { url }`) every 15 minutes while an entry waits for
   one, on `needs.check` and after `git.prMerge`; `cardDone` or `cardGone` with the card of the project's
   board, unless that is on a linked host. The agent hears of `prClosed`, and of a to-do that is done only if it set `tellWhenDone`.
 - **Order**, the same in every client and without a model: urgent entries apart; then what is due today
@@ -1693,9 +1701,13 @@ such as `ask`; via the vendored official Rust client `crates/omp-rpc`). The daem
   so. Every other agent collects results with `coocoo_wait` as before.
   `coocoo_agents` leaves archived agents out unless `archived: true` and lists per agent
   `lastActivityAt` (ISO 8601), `model`, `costUsd`, `pendingRequests`, `pinned`, `role?`, for an
-  agent in a worktree `worktree: { path, changed, baseAhead, changesInBase, safeToRemove }` (or
+  agent in a worktree `worktree: { path, changed, baseAhead, changesInBase, safeToRemove, conflicts? }` (or
   `{ path, missing: true }`), and for this host's agents `keep`: why somebody still relies on it,
   `requests`: its open requests with their content, `relayed`: requests of others it passed on.
+  `conflicts` comes only with `projectId`, from `git.conflicts` of the listed agents' worktrees:
+  `{ base, withBase: false | { files, more? }, withAgents: { agentId, title, files, more? }[],
+  moreAgents?, sharesCommitsWith?, inBase?, uncommitted?, note? }`, at most six files each and the six
+  agents that worked last; without it nothing is known.
   `coocoo_output` and `coocoo_wait` add `requests` too. All three have `paused` (`provider`, `until`, `next`)
   for an agent that a provider's limit pauses.
   `coocoo_spawn` takes `thinking` and, instead of `prompt`, `cardId`: the card is started through

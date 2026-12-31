@@ -140,6 +140,13 @@ struct FastForwardParams {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictsParams {
+    project_id: String,
+    paths: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
 struct PrStateParams {
     url: String,
 }
@@ -298,7 +305,11 @@ impl Workspace {
             }
             "git.prState" => {
                 let p: PrStateParams = params(p)?;
-                ok(json!({ "state": crate::github::pr_state(&p.url).await? }))
+                ok(crate::github::pr_state(&p.url).await?)
+            }
+            "git.conflicts" => {
+                let p: ConflictsParams = params(p)?;
+                ok(self.conflicts(&p.project_id, p.paths).await?)
             }
             "git.change" | "git.pin" | "git.releases" | "git.landed" => self.landing_method(method, p).await,
             "git.prCreate" => {

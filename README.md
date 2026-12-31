@@ -337,6 +337,11 @@ name (on phones as an icon); a dot there says that it works or needs you.
   For anything else Coocoo shows you a confirmation with the facts and acts only on *Delete*; the
   same goes for agents that are pinned, at work, prompted by a schedule, or on a card in Doing.
   Agents without a worktree are only archived.
+- **Merge conflicts.** It sees which agents' branches collide with the main branch or with one
+  another, and which build on each other, before it hands out work or offers you a pull request. What
+  collides is resolved by the agent the branch belongs to. Should GitHub find conflicts in a pull
+  request that is in *Needs you* already, the entry says so and its agent is told; you get no new
+  message. What is not committed yet is not compared, and it takes git 2.38 or newer.
 - **Daily round.** At the time you set (default 07:30) it gets a fresh omp session, looks at the
   project's agents, worktrees and board, tidies up and leaves a report in the chat and as an inbox
   card that replaces yesterday's. Nobody is there to answer then, so it asks nothing and puts

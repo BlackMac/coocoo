@@ -1162,6 +1162,8 @@ export interface Need {
   remindedAt?: number;
   /** A GitHub pull request, or a card of the project's board: settled, it closes the entry. */
   pr?: string;
+  /** GitHub cannot merge `pr` as it is; `to`: who was told to have that resolved. */
+  conflict?: { at: number; to?: AgentRef };
   cardId?: string;
   /** Why it cannot wait; absent: it can. */
   urgent?: string;

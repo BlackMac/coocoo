@@ -7,7 +7,8 @@ use crate::AgentsConfig;
 use crate::relay::tests::{add, ask, temp};
 
 /// Projects `p` (with coordinator `c`) and `q` of this host, `far` of the linked host `old`, and
-/// what GitHub says about pull requests.
+/// what GitHub says about pull requests: the state, or for an open one whether it can be merged and
+/// the commit it is at.
 #[derive(Default)]
 struct Orch {
     prs: parking_lot::Mutex<BTreeMap<String, &'static str>>,
@@ -33,7 +34,12 @@ impl Orchestrator for Orch {
                     Ok(serde_json::to_value(board)?)
                 }
                 (None, "git.prState") => match self.prs.lock().get(p["url"].as_str().unwrap()) {
-                    Some(state) => Ok(json!({ "state": state })),
+                    Some(said) => {
+                        let (first, head) = said.split_once(' ').unwrap_or((said, "h0"));
+                        let state = if ["merged", "closed"].contains(&first) { first } else { "open" };
+                        let mergeable = if state == "open" { first } else { "unknown" };
+                        Ok(json!({ "state": state, "mergeable": mergeable, "head": head }))
+                    }
                     None => Err(ApiError::unavailable("gh is not installed on this host")),
                 },
                 _ => Err(ApiError::unknown_method(&method)),
@@ -277,6 +283,114 @@ async fn pull_requests_and_cards_close_their_entries() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(why(&id), Some(NeedEnd::CardDone));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_pull_request_with_conflicts_is_told_once_per_commit() {
+    let root = temp();
+    let url = "https://github.com/o/r/pull/1";
+    let (id, on_disk, dir) = {
+        let (agents, orch) = host(&root);
+        let id = added(&agents, "a", with(todo("Merge the search"), json!({ "pr": url }))).await;
+        let changed_at = entry(&agents, &id).need.updated_at;
+        let told = || left(&agents, "a").len();
+        let hint = || entry(&agents, &id).need.conflict.map(|c| c.to.map(|to| to.title));
+        let says = async |said: &'static str| {
+            orch.prs.lock().insert(url.into(), said);
+            agents.check_needs(true).await
+        };
+        // Without gh nothing is known.
+        assert!(!agents.check_needs(true).await);
+        assert_eq!((told(), hint()), (0, None));
+        assert!(says("unknown h1").await, "asked again soon");
+        assert_eq!((told(), hint()), (0, None));
+
+        let mut events = agents.emitter.subscribe();
+        assert!(!says("conflicting h1").await);
+        assert_eq!((told(), hint()), (1, Some(Some("Agent a".into()))));
+        let text = &left(&agents, "a")[0];
+        assert!(text.starts_with("[From the user's list “Needs you”: a pull request has conflicts]") && text.contains(url) && text.contains(&id), "{text}");
+        while let Ok(event) = events.try_recv() {
+            assert!(!event.json.contains("\"alert\":true"), "the user is not disturbed: {}", event.json);
+        }
+        says("conflicting h1").await;
+        // GitHub works it out anew after each merge into the base.
+        says("unknown h1").await;
+        assert_eq!((told(), hint().is_some()), (1, true));
+        // Gone, and back with the same commit: known already.
+        says("mergeable h1").await;
+        assert_eq!((told(), hint()), (1, None));
+        says("conflicting h1").await;
+        assert_eq!((told(), hint()), (1, Some(Some("Agent a".into()))));
+        // Resolved with a commit, and the next one conflicts again.
+        says("mergeable h2").await;
+        assert_eq!(hint(), None);
+        says("conflicting h3").await;
+        assert_eq!((told(), hint().is_some()), (2, true));
+        // What its agent changes keeps the note, unless it is about another pull request.
+        by(&agents, Some("a"), "needs.update", json!({ "id": id, "reason": "Two in a row." })).await.unwrap();
+        assert!(hint().is_some());
+        assert!(entry(&agents, &id).need.closed.is_none() && entry(&agents, &id).need.updated_at >= changed_at);
+        let dir = agents.get("a").unwrap().dir.clone();
+        (id, std::fs::read(dir.join("outbox.json")).unwrap(), dir)
+    };
+    std::fs::write(dir.join("outbox.json"), on_disk).unwrap();
+    // The next daemon knows whom it told of what.
+    let (agents, orch) = host(&root);
+    orch.prs.lock().insert(url.into(), "conflicting h3");
+    agents.needs_after_restart();
+    agents.check_needs(true).await;
+    assert_eq!(left(&agents, "a").len(), 2, "no third message");
+    // It died before the message was left: made up for.
+    agents
+        .edit_needs(|needs, _| {
+            let e = needs.entry(&id)?;
+            e.conflict_told.as_mut().unwrap().delivery = Delivery { id: "need:x".into(), to: "a".into(), handed: false };
+            Ok(((), vec![Agents::changed_need(&e.need)]))
+        })
+        .unwrap();
+    agents.needs_after_restart();
+    agents.needs_after_restart();
+    assert_eq!(left(&agents, "a").len(), 3);
+    assert!(entry(&agents, &id).conflict_told.unwrap().delivery.handed);
+    // Another pull request, of which nothing is known.
+    by(&agents, Some("a"), "needs.update", json!({ "id": id, "pr": "https://github.com/o/r/pull/2" })).await.unwrap();
+    let e = entry(&agents, &id);
+    assert!(e.need.conflict.is_none() && e.conflict_told.is_none());
+    // Merged: the entry closes without a note about conflicts.
+    orch.prs.lock().insert("https://github.com/o/r/pull/2".into(), "conflicting h9");
+    agents.check_needs(true).await;
+    orch.prs.lock().insert("https://github.com/o/r/pull/2".into(), "merged");
+    agents.check_needs(true).await;
+    let need = entry(&agents, &id).need;
+    assert!(need.closed.is_some() && need.conflict.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn conflicts_go_to_the_coordinator_when_the_agent_is_gone() {
+    let root = temp();
+    let (agents, orch) = host(&root);
+    let pr = |n: u32| format!("https://github.com/o/r/pull/{n}");
+    let led = added(&agents, "a", with(todo("Led"), json!({ "pr": pr(1) }))).await;
+    let alone = added(&agents, "b", with(todo("Alone"), json!({ "pr": pr(2) }))).await;
+    orch.prs.lock().extend([(pr(1), "conflicting h1"), (pr(2), "conflicting h1")]);
+    agents.handle_method("agents.archive", json!({ "id": "b" })).await.unwrap();
+    agents.check_needs(true).await;
+    agents.check_needs(true).await;
+    let to = |id: &str| entry(&agents, id).need.conflict.unwrap().to.map(|a| a.id);
+    assert_eq!((to(&led).as_deref(), left(&agents, "a").len()), (Some("a"), 1));
+    assert_eq!(to(&alone), None, "shown, but nobody is there to be told");
+    // Whoever was told goes: the coordinator gets it, once.
+    agents.handle_method("agents.archive", json!({ "id": "a" })).await.unwrap();
+    agents.check_needs(true).await;
+    agents.check_needs(true).await;
+    assert_eq!(to(&led).as_deref(), Some("c"));
+    let sent = left(&agents, "c");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("The entry was added by “Agent a” (agentId a), which is gone."), "{sent:?}");
+    assert!(line(&entry(&agents, &led).need, now_ms()).contains("its pull request has conflicts"));
     let _ = std::fs::remove_dir_all(root);
 }
 

@@ -186,6 +186,9 @@ export function outcome(n: Need): string {
   }
 }
 
+/** What an entry says about its pull request while GitHub cannot merge it; nothing else happens to it. */
+export const conflictLine = (n: Need) => (!n.conflict || n.closed ? undefined : n.conflict.to ? `Has conflicts, ${n.conflict.to.title} is told` : 'Has conflicts');
+
 /** `#128` of a pull request's address. */
 export const prNumber = (url: string) => `#${url.split('/').pop()}`;
 /** Where a link leads, shown with it. */

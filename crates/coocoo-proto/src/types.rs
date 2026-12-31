@@ -393,6 +393,69 @@ pub enum PrState {
     Merged,
 }
 
+/// Whether GitHub could merge an open pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PrMergeable {
+    Mergeable,
+    Conflicting,
+    /// GitHub is still working it out: ask again later.
+    Unknown,
+}
+
+/// What `git.prState` finds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrLook {
+    pub state: PrState,
+    pub mergeable: PrMergeable,
+    /// The commit its branch is at (full sha).
+    pub head: String,
+}
+
+/// How a project's branches collide (`git.conflicts`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictReport {
+    /// What the branches are compared with: the branch of the project's folder, or its upstream when
+    /// that is further on.
+    pub base: String,
+    /// Branches git cannot tell anything about are missing: that does not mean “no conflicts”.
+    pub branches: Vec<BranchConflicts>,
+}
+
+/// The committed work of one worktree's branch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchConflicts {
+    /// Of the worktree.
+    pub path: String,
+    /// All its changes are in the base already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_base: bool,
+    /// Files with changes that are not committed, and so not compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncommitted: Option<u32>,
+    /// Files in which it conflicts with the base.
+    pub with_base: Vec<String>,
+    /// Branches it conflicts with.
+    pub with: Vec<BranchPair>,
+    /// Worktrees whose branches have commits of this one that the base lacks. After a squash merge
+    /// of one of them the other conflicts, though neither does now.
+    pub shares: Vec<String>,
+    /// Not all of the others could be compared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchPair {
+    /// Of the other worktree.
+    pub path: String,
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PrReview {
@@ -2108,6 +2171,18 @@ pub struct NeedAsked {
     pub reply: Option<NeedReply>,
 }
 
+/// GitHub cannot merge the pull request of an entry as it is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedConflict {
+    /// Seen since.
+    pub at: i64,
+    /// Who was told to have it resolved: the agent that added the entry, or its project's
+    /// coordinator. `None`: nobody is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<AgentRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NeedReply {
@@ -2179,6 +2254,8 @@ pub struct Need {
     /// Address of a GitHub pull request: merged or closed, it closes the entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<NeedConflict>,
     /// A card of the project's board. One of this host closes the entry when it is done or deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_id: Option<String>,

@@ -5,13 +5,13 @@
   import { ago } from '../lib/format';
   import { now } from '../lib/clock.svelte';
   import { copy, type MenuItem } from '../lib/menus';
-  import { backLabel, dueDay, dueLabel, laterUntil, linkHost, overdue, prNumber, putOff, STALE_MS, dayOf, type NeedsItem } from '../lib/needs';
+  import { backLabel, conflictLine, dueDay, dueLabel, laterUntil, linkHost, overdue, prNumber, putOff, STALE_MS, dayOf, type NeedsItem } from '../lib/needs';
   import type { Need } from '../lib/protocol';
   import { parseError } from '../lib/providerError';
   import { href, router } from '../lib/router.svelte';
   import { track } from '../lib/track';
   import { ui } from '../lib/ui.svelte';
-  import { ArrowRight, BellOff, CalendarClock, Check, CircleAlert, Clock, Copy, Ellipsis, ExternalLink, ListChecks, MessageSquareText, NotebookPen, RotateCcw, TriangleAlert, X } from '../lib/icons';
+  import { ArrowRight, BellOff, CalendarClock, Check, CircleAlert, Clock, Copy, Ellipsis, ExternalLink, GitMerge, ListChecks, MessageSquareText, NotebookPen, RotateCcw, TriangleAlert, X } from '../lib/icons';
   import { loadNeedPicture } from '../lib/files.svelte';
   import Menu from './Menu.svelte';
   import NeedCardView from './NeedCardView.svelte';
@@ -63,6 +63,7 @@
     const lead = c?.enabled ? fleet.agent(item.host, c.agentId) : undefined;
     return lead && fleet.nameOf(lead);
   });
+  const conflict = $derived(need && conflictLine(need));
   /** Nobody looks after it: ask the user whether it still matters. */
   const stale = $derived(!!need && !need.urgent && now.value - need.updatedAt > STALE_MS && !(need.projectId && !need.projectHost && fleet.coordinator(item.host, need.projectId)?.enabled));
 
@@ -182,6 +183,7 @@
     />
   {/if}
   <Pictures {pictures} />
+  {#if conflict}<p class="conflict"><GitMerge size={13} />{conflict}</p>{/if}
   {#if hasWay}
     <div class="ways">
       {#if link}
@@ -371,6 +373,7 @@
   }
   .due,
   .off,
+  .conflict,
   .waits,
   .solved {
     display: flex;
@@ -389,7 +392,8 @@
     color: var(--green);
   }
   .due,
-  .off {
+  .off,
+  .conflict {
     color: var(--text-2);
   }
   .due.now {
@@ -398,6 +402,7 @@
   }
   .due > :global(svg),
   .off > :global(svg),
+  .conflict > :global(svg),
   .waits > :global(svg),
   .solved > :global(svg) {
     flex: none;

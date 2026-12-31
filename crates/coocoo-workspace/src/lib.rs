@@ -5,6 +5,7 @@
 //! git is driven through the `git` CLI (no libgit2): smaller binary, exact user semantics.
 
 mod actions;
+mod conflicts;
 mod diff;
 mod fs;
 mod git;
