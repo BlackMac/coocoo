@@ -15,7 +15,7 @@ export const models = [
 
 // ─── Hosts ───────────────────────────────────────────────────────────────────────────────────
 
-const host = (id, name, kind, os) => ({ id, name, kind, online: true, os, arch: 'x86_64', version: '0.28.0' });
+const host = (id, name, kind, os) => ({ id, name, kind, online: true, os, arch: 'x86_64', version: '0.33.0' });
 export const hosts = [host('laptop', 'Laptop', 'local', 'linux'), host('server', 'Server', 'ssh', 'linux')];
 
 const stats = (hostId, cpu, cpuCount, memUsed, memTotal, daemon, omp) => ({
@@ -250,3 +250,85 @@ export const chats = {
     ['14:31', 'tool', { ...tool('browser', 'Pay with a test card that is declined'), status: 'running' }, { ts: NOW - 14_000 }],
   ]),
 };
+
+// ─── The board of the Photo app ──────────────────────────────────────────────────────────────
+
+const LEAD = { id: 'photo-lead', title: 'Photo app coordinator' };
+const card = (id, column, title, time, more) => ({ id, column, title, createdAt: at(time), updatedAt: at(time), ...more });
+export const board = {
+  cards: [
+    card('library', 'inbox', 'Payment library 8.2 is out', '12:00', { source: 'releases', topic: 'payment-library', url: 'https://example.com/releases/8.2' }),
+    card('covers', 'inbox', 'Album covers load slowly on old phones', '11:20', { addedBy: { id: 'accounts', title: 'Accounts and invoices' } }),
+    card('share', 'todo', 'Share an album with a link', '09:40'),
+    card('card', 'todo', 'Change the card you pay with', '09:42'),
+    card('plans', 'doing', 'A page that compares the plans', '13:41', { agentId: 'plans', agentTitle: 'Plans page', addedBy: LEAD }),
+    card('checkout', 'doing', 'Checkout for the paid plan', '13:41', { agentId: 'checkout', agentTitle: 'Checkout', addedBy: LEAD }),
+    card('invoices', 'done', 'Invoices by e-mail', '14:18', { agentId: 'accounts', agentTitle: 'Accounts and invoices', doneAt: at('14:18'), commit: { sha: '3f7a1d0', summary: 'Invoices by e-mail', author: 'Me', ts: at('14:18') } }),
+  ],
+  sources: [{ id: 'releases', kind: 'feed', target: 'https://example.com/releases.atom', name: 'Payment library', intervalMins: 1440, checkedAt: at('12:00') }],
+  doneAction: 'commit',
+};
+
+const thread = (id, kind, title, author, time, text, more) => ({
+  id, hostId: 'laptop', projectId: 'photo', projectName: 'Photo app', kind, title, post: { id: `${id}-post`, author: { agentId: author[0], title: author[1], projectId: 'photo', projectName: 'Photo app' }, at: at(time), text },
+  replyCount: 0, createdAt: at(time), updatedAt: at(time), expiresAt: NOW + 14 * DAY, ttlMins: 20_160, ...more,
+});
+/** What the agents of the Photo app tell each other. */
+export const threads = [
+  thread('port', 'claim', 'The test address on port 5173', ['plans', 'Plans page'], '14:25', 'I am trying the plans page on small screens there.', { covers: 'port:5173', expiresAt: at('15:25'), ttlMins: 60 }),
+  thread('currency', 'finding', 'The payment service wants prices in cents', ['checkout', 'Checkout'], '14:07', 'A price of 4.99 is refused, 499 works. It applies to plans and refunds alike.', { replyCount: 1, updatedAt: at('14:12') }),
+];
+
+// ─── A week of the Swarm ─────────────────────────────────────────────────────────────────────
+
+/** The same numbers every time, so that the picture stays the same. */
+function random(seed) {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Projects by host: id, name, number of agents. The first agent coordinates; the one of `hq` leads them all. */
+const BUSY = {
+  laptop: [['hq', 'HQ', 1], ['photo', 'Photo app', 15], ['website', 'Website', 10], ['recipes', 'Recipe box', 8]],
+  server: [['booking', 'Booking tool', 13], ['shop', 'Online shop', 16], ['mails', 'Newsletter', 6]],
+};
+export const fleetRole = { hostId: 'laptop', hostName: 'Laptop', projectId: 'hq', projectName: 'HQ', agentId: 'hq-0', since: NOW - 20 * DAY };
+/** Hosts as in `byHost` after a busy week, with what `insights.swarm` counted there. */
+export const week = (() => {
+  const rand = random(9);
+  const hosts = {};
+  for (const [hostId, projects] of Object.entries(BUSY)) {
+    const swarm = { from: NOW - 7 * DAY, to: NOW, logSince: NOW - 40 * DAY, logEnabled: true, agents: [], messages: [] };
+    hosts[hostId] = { ...byHost[hostId], projects: [], agents: [], needs: [], swarm };
+  }
+  const talk = (hostId, from, to, count) => hosts[hostId].swarm.messages.push({ from, to, count });
+  for (const [hostId, projects] of Object.entries(BUSY)) {
+    const { projects: list, agents, swarm } = hosts[hostId];
+    for (const [id, name, count] of projects) {
+      const known = byHost[hostId].projects.find((p) => p.id === id);
+      list.push(known ?? { ...project(hostId, id, name, `/home/me/projects/${id}`, '', '09:00'), icon: undefined });
+      for (let i = 0; i < count; i++) {
+        const own = `${id}-${i}`;
+        const leads = i === 0;
+        const roll = rand();
+        const startedBy = leads ? 'coordinator' : roll < 0.7 ? 'agent' : roll < 0.86 ? 'user' : 'schedule';
+        const parentId = startedBy === 'agent' ? `${id}-${i > 4 && rand() < 0.3 ? 1 + Math.floor(rand() * 3) : 0}` : undefined;
+        const status = leads || rand() < 0.3 ? 'running' : rand() < 0.5 ? 'hibernated' : 'idle';
+        const more = { parentId, unread: status === 'idle' && rand() < 0.35, ...(leads && { role: 'coordinator', fleet: id === 'hq' || undefined }) };
+        agents.push(agent(hostId, id, own, leads ? `${name} coordinator` : `${name} ${i}`, `/home/me/projects/${id}`, status, '14:30', more));
+        swarm.agents.push({ id: own, projectId: id, turns: id === 'hq' ? 56 : leads ? 32 : Math.round(2 * Math.exp(rand() * 2.4)), last: NOW - Math.floor(rand() * DAY), parentId, startedBy });
+        if (id === 'hq') talk(hostId, undefined, own, 24);
+        else if (leads) talk(hostId, 'hq-0', own, 9), talk('laptop', own, 'hq-0', 9);
+        if (startedBy === 'user') talk(hostId, undefined, own, 2);
+        if (parentId) talk(hostId, own, parentId, 1 + Math.floor(rand() * 8)), talk(hostId, parentId, own, 1 + Math.floor(rand() * 5));
+        if (i > 2 && rand() < 0.3) talk(hostId, own, `${id}-${1 + Math.floor(rand() * (i - 1))}`, 1 + Math.floor(rand() * 5));
+      }
+    }
+  }
+  return hosts;
+})();

@@ -14,7 +14,7 @@ public/
                    img (still pictures of the scenes, screenshots of the app)
 router.php         local php -S router that mirrors .htaccess
 world/             source of the 3D world: engine, geometry, camera and light (story.js), contents (world.js)
-shots/             takes the screenshots of the app, with invented projects (data.mjs)
+shots/             takes the screenshots of the app for the homepage and the README, with invented projects (data.mjs)
 ```
 
 ## The homepage and its 3D world
@@ -38,8 +38,8 @@ visitor. The page is one day: dawn, grey factory, noon, dusk, night, morning.
   the jump between team and fleet, so it always fills the screen.
 - **Invented projects** are marked as such.
 - **Screenshots of the app** (`assets/img/app-*.webp`) come from the built interface and a faked daemon:
-  `(cd ui && npm ci && npm run build)`, then `node website/shots/shots.mjs <Chromium binary>`. Take them again when a
-  release changes what they show.
+  `(cd ui && npm ci && npm run build)`, then `node website/shots/shots.mjs website <Chromium binary>`. Take them again when a
+  release changes what they show. With `readme` instead of `website` it takes the pictures of the repository's README.
 - **Scrolling always shows.** Every step of 100 px (a small swipe, one notch of a wheel) must visibly move
   something in its direction, at every place of the page. The first screen scrolls like any page. The others are held
   for 50svh or 120svh, and meanwhile `main.js` moves the words and the picture up (`DRIFT`), the camera turns, and belt and

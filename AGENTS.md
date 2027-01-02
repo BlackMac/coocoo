@@ -2,8 +2,11 @@
 
 - **Layout**: Rust workspace in `crates/` (`coocoo-proto` wire types, `coocoo-agents` omp
   processes/board/schedules/coordinators, `coocoo-workspace` projects/git, `coocoo-core` daemon,
-  `coocoo-cli`), Svelte 5 UI in `ui/`, wire protocol documented in `docs/PROTOCOL.md` (keep it and
-  `README.md` in step with behaviour changes). `crates/omp-rpc` is vendored: see its `VENDORED.md`.
+  `coocoo-cli`), Svelte 5 UI in `ui/`, wire protocol documented in `docs/PROTOCOL.md`. Keep it and the
+  user docs in step with behaviour changes: `docs/GUIDE.md` (features), `docs/COORDINATORS.md` (coordinators, Improver),
+  `docs/CONFIGURATION.md` (setup, config, actions, personas, known limitations), `docs/DEVELOPMENT.md`. `README.md` stays
+  short: change it only when what it says is no longer true; its pictures come from `website/shots/`.
+  `crates/omp-rpc` is vendored: see its `VENDORED.md`.
 - **Checks**: `cargo test -p <crate> -j 4`, `cargo clippy --workspace --exclude coocoo-desktop
   --all-targets -j 4` (one known warning in `coocoo-core/src/push.rs`), `cd ui && npm run check`, `npm test` (Swarm view, Improver examples, what texts of agents may load),
   `npm run test:browser` after changes to HTML drafts, to comments in the Feed or to how chats scroll (Chrome and Playwright's WebKit; on homebase

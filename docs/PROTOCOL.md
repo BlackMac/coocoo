@@ -195,7 +195,7 @@ restarted or closed. Opening and ending are broadcast (`terminal.updated` / `ter
 
 ### actions — `coocoo-workspace`
 A project declares actions in `.coocoo/actions.toml` in its directory (the main checkout, also for
-agents in worktrees; format in the README). The daemon parses the file when the project is added or
+agents in worktrees; format in `CONFIGURATION.md`). The daemon parses the file when the project is added or
 refreshed and when the file changes (watched non-recursively: the project directory filtered to
 `.coocoo`, and `.coocoo/` filtered to `actions.toml`, ~0.4 s debounce), and publishes the result as
 `Project.actions: ProjectAction[]` (file order) and `Project.actionErrors: String[]`
@@ -211,8 +211,8 @@ Clients carry out `prompt` and `url` actions themselves (`agents.prompt`/`agents
 | `actions.run` | `{ projectId, actionId, cwd, cols?, rows? }` | `TerminalInfo` — starts the `run` action's command in a new terminal in `cwd` (the project directory, or an agent's directory inside it or one of its worktrees; else `invalid_params`) joined with the action's `cwd` (must exist there and stay inside). Env: `COOCOO_PROJECT_DIR` (main checkout), `COOCOO_WORKDIR` (`cwd`), `COOCOO_ACTION` (id). An earlier run of the same action for the same `cwd` is stopped first (SIGHUP, SIGKILL after 5 s) and removed; other directories run alongside. `TerminalInfo.action.base` is `cwd` as given |
 
 ### personas — `coocoo-workspace`
-A project can be the home of an assistant: `.coocoo/persona.toml` in its directory (format in the
-README) names it. Coocoo treats it as metadata — it shows the persona in the project and agent
+A project can be the home of an assistant: `.coocoo/persona.toml` in its directory (format in
+`CONFIGURATION.md`) names it. Coocoo treats it as metadata — it shows the persona in the project and agent
 lists and honors `keepAwake`, nothing else. The file is read and watched exactly like
 `actions.toml` (same name-filtered watch on `.coocoo/`) and published as runtime state, not stored
 in `projects.json`:

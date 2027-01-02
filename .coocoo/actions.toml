@@ -55,7 +55,7 @@ icon   = "message"
 scope  = "agent"
 prompt = """
 Review the changes on {branch}: everything not yet on master plus uncommitted work.
-List real bugs first (with file:line), then risks and missing docs (README, docs/PROTOCOL.md).
+List real bugs first (with file:line), then risks and missing docs (docs/, README).
 Do not change anything yet.
 """
 
