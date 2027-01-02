@@ -10,11 +10,13 @@
   import type { FeedEntry, FeedImage, Project } from '../lib/protocol';
   import Dialog from '../components/Dialog.svelte';
   import PostFrame from '../components/PostFrame.svelte';
+  import { ChevronDown } from '../lib/icons';
   import ProjectMark from './ProjectMark.svelte';
 
   // One finished thing. Its texts are an agent's: shown as text only. Its pictures come from the
   // host that keeps the post, never from another address.
-  let { post, project, name, isNew, comments }: { post: FeedEntry; project: Project | undefined; name: string; isNew?: boolean; comments?: Snippet } = $props();
+  // `onmove`: asks which project it is about; without it the host cannot move it.
+  let { post, project, name, isNew, onmove, comments }: { post: FeedEntry; project: Project | undefined; name: string; isNew?: boolean; onmove?: () => void; comments?: Snippet } = $props();
 
   const time = $derived(new Date(post.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }));
   const there = $derived([THERE[post.by], post.ref].filter(Boolean).join(post.by === 'released' ? ' in ' : ' · '));
@@ -39,7 +41,9 @@
   <header>
     <ProjectMark {project} size={32} />
     <div class="who">
-      <b>{name}</b>
+      {#if onmove}
+        <button class="whose" type="button" aria-label="{name}: move to another project" title="Move to another project" onclick={onmove}><b>{name}</b><ChevronDown size={13} /></button>
+      {:else}<b>{name}</b>{/if}
       <span class="meta">
         <time datetime={new Date(post.at).toISOString()}>{time}</time>
         · {#if post.url}<a href={post.url} target="_blank" rel="noopener noreferrer">{there}</a>{:else}{there}{/if}
@@ -91,6 +95,38 @@
     flex-direction: column;
     min-width: 0;
     line-height: 1.35;
+  }
+  .whose {
+    position: relative;
+    display: flex;
+    align-items: center;
+    align-self: flex-start;
+    gap: 3px;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .whose b {
+    min-width: 0;
+  }
+  .whose > :global(svg) {
+    flex: none;
+    color: var(--text-3);
+  }
+  /* A finger finds it, the project's mark before it included. */
+  .whose::after {
+    position: absolute;
+    inset: -12px -14px -2px -46px;
+    content: '';
+  }
+  .whose:hover b {
+    text-decoration: underline;
   }
   .meta {
     color: var(--text-2);

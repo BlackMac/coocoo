@@ -11,6 +11,7 @@
   import CommentButton from '../feed/CommentButton.svelte';
   import Comments from '../feed/Comments.svelte';
   import FeedPost from '../feed/FeedPost.svelte';
+  import MoveDialog from '../feed/MoveDialog.svelte';
   import ProjectMark from '../feed/ProjectMark.svelte';
   import SmallChanges from '../feed/SmallChanges.svelte';
   import RunningPages from '../feed/RunningPages.svelte';
@@ -131,7 +132,11 @@
   const repliedAt = (e: FeedEntry) => Math.max(0, ...(e.comments ?? []).flatMap((c) => (c.replies ?? []).filter((r) => news.has(r.id)).map((r) => r.at)));
   /** Entries with such a reply, the latest reply first. */
   const answered = $derived(entries.filter(repliedAt).sort((a, b) => repliedAt(b) - repliedAt(a)));
-  function sent(e: FeedEntry) {
+  /** The entry whose project is being chosen. */
+  let moving = $state.raw<FeedEntry>();
+  const mover = (e: FeedEntry) => (feeds[e.hostId]?.moves && fleet.host(e.hostId)?.online ? () => (moving = e) : undefined);
+  /** An entry as it is now. */
+  function changed(e: FeedEntry) {
     const list = feeds[e.hostId]?.entries;
     const i = list?.findIndex((x) => x.id === e.id) ?? -1;
     if (i >= 0) list[i] = e;
@@ -179,7 +184,7 @@
 {/snippet}
 {#snippet thread(e: FeedEntry)}
   {#if opened[e.id]}
-    <div class="comments"><Comments entry={e} to={feeds[e.hostId]?.to?.[e.id]} able={takesComments(e)} {news} onsent={sent} /></div>
+    <div class="comments"><Comments entry={e} to={feeds[e.hostId]?.to?.[e.id]} able={takesComments(e)} {news} onsent={changed} /></div>
   {/if}
 {/snippet}
 
@@ -220,7 +225,7 @@
         {#each byDay(posts) as { day, entries } (day)}
           <h2>{dayName(day, now.value)}</h2>
           {#each entries as e (e.id)}
-            <FeedPost post={e} project={projectOf(e)} name={nameOf(e)} isNew={news.has(e.id)}>
+            <FeedPost post={e} project={projectOf(e)} name={nameOf(e)} isNew={news.has(e.id)} onmove={mover(e)}>
               {#snippet comments()}{@render button(e)}{@render thread(e)}{/snippet}
             </FeedPost>
           {/each}
@@ -240,13 +245,17 @@
         </aside>
         <aside class="small" aria-label="Small changes">
           <h2>Small changes</h2>
-          <SmallChanges entries={small} {projectOf} {nameOf} isNew={(e) => news.has(e.id)} {button} comments={thread} />
+          <SmallChanges entries={small} {projectOf} {nameOf} isNew={(e) => news.has(e.id)} onmove={mover} {button} comments={thread} />
         </aside>
       </div>
     </div>
     {#if more}<button class="btn older" type="button" onclick={() => (limit += PAGE)}>Show earlier</button>{/if}
   </div>
 </div>
+
+{#if moving}
+  <MoveDialog entry={moving} onmoved={changed} onclose={() => (moving = undefined)} />
+{/if}
 
 <style>
   .scroll {

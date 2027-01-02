@@ -28,6 +28,13 @@ test('checkouts of one repository are one project, others with the same words ar
   assert.equal(merged([entry('a', 'orders', at(5, 9)), other], key).length, 2);
 });
 
+test('moved to another project, it does not bring out what another host told about the same change', () => {
+  const pr = { change: 'https://github.com/acme/shop/pull/1' };
+  const moved = { ...pr, projectId: 'q', projectName: 'Garden' };
+  const list = [entry('a', 'orders', at(5, 8), moved), entry('b', 'all-orders', at(5, 9), pr), entry('a', 'typo', at(5, 8), { ...moved, kind: 'small' }), entry('b', 'Typo', at(5, 9), { ...pr, kind: 'small' })];
+  assert.deepEqual(ids(merged(list, key)).sort(), ['orders', 'typo']);
+});
+
 test('days', () => {
   const now = at(6, 12);
   const days = byDay([entry('a', '1', at(6, 1)), entry('a', '2', at(5, 23)), entry('a', '3', at(5, 1))]);

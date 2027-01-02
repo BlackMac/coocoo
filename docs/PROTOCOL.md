@@ -686,7 +686,9 @@ itself then. Refused are a to-do without `steps`, `link`, `pr` and `cardId`, and
 ### feed — `coocoo-agents` (what is finished in the projects)
 Agents tell in an entry what their finished work changes for the user. It waits, seen by nobody, until
 the change is there by the project's rule; the daemon finds that out by itself, without a model and also
-when the agent is gone. Each host keeps the entries of its own projects in `<data_dir>/feed/`
+when the agent is gone. An entry belongs to the project in whose folder its agent works, the folders of
+its linked worktrees included; of folders inside each other the closest counts, and without one the
+project the agent is listed under. Each host keeps the entries of its own projects in `<data_dir>/feed/`
 (`entries/<id>.json`, `images/<id>/`, `settings.json`); a client reads every host and shows one list.
 
 `FeedEntry` = `{ id, hostId, projectId, projectName, kind: "feature" | "small", title, text?, table?: {
@@ -694,7 +696,7 @@ head, rows }, images?: { name, alt, width, height }[], at, by: FeedRule, ref? ("
 change?, seenAt?, takenBackAt?, comments?: FeedComment[] }`. A `feature` is a post, a `small` change one line (`title` only). All
 texts are plain text. `at` is since when it is there. `change` is the change itself, the same on every
 host (address of its pull request, else the commit that brought it): of several hosts' posts about one
-change of a project a client shows the earliest, of lines the same words once.
+change a client shows the earliest, of lines the same words once.
 
 `FeedRule`, per project:
 
@@ -711,17 +713,18 @@ seen, so it is never suggested. While GitHub cannot be asked and nothing is chos
 
 | Method | Who | Params | Result |
 |---|---|---|---|
-| `feed.list` | user | `{ limit? (100, ≤ 1000) }` | `{ entries (the latest first; also earlier ones with a reply that is new), older: n, new: id[] (entries and replies new in this visit, as in the Improver's feed), unseen: n (posts, not lines), replies: n (not seen yet), to: { [entryId]: AgentRef } (who gets a comment) }` |
+| `feed.list` | user | `{ limit? (100, ≤ 1000) }` | `{ entries (the latest first; also earlier ones with a reply that is new), older: n, new: id[] (entries and replies new in this visit, as in the Improver's feed), unseen: n (posts, not lines), replies: n (not seen yet), to: { [entryId]: AgentRef } (who gets a comment), moves: bool (`feed.move` is known; missing up to 0.33) }` |
 | `feed.image` | user | `{ id, name }` | `{ mime, data (base64) }` — PNG, JPEG, WebP or SVG |
 | `feed.seen` | user | `{ ids }` | `{}` — the user has these on the screen, with their replies |
 | `feed.comment` | user | `{ id, text (≤ 4000), key? (8–64 letters, digits, hyphens) }` | the `FeedEntry` with it; `conflict` when nobody is there to take it. Sent again with the same `key` it stays one comment |
+| `feed.move` | user | `{ id, projectId }` | the `FeedEntry`, from now on of that project of the same host; `not_found` while it waits. Everything else of it stays |
 | `feed.check` | user | `{}` | `{}` — looks at what waits, at most once a minute |
 | `feed.projects` | user | – | `{ projectId, rule, suggested: FeedRule, why }[]` |
 | `feed.setRule` | user | `{ projectId, rule }` | the changed one; what waits is looked at again |
 | `feed.add` | agents | `{ kind, title (≤ 80 characters; small: 140), text? (≤ 600; a feature needs it), table? (2–4 columns, ≤ 8 rows), images?: { path, alt }[] (≤ 3, ≤ 5 MiB each), commit?, pr?, cardId?, another? }`, or `{ id, … }` with what changes | `{ id, shown, rule }` |
 | `feed.withdraw` | agents | `{ id }` | `{ id }` — what waits goes, what is shown is marked `takenBackAt` |
 | `feed.live` | agents | `{ commit?, checked }` | `{ rule, shown: title[], waiting: title[] }` |
-| `feed.reply` | agents | `{ id, comment, text (≤ 600) }` | `{ id, comment }` — only the agent that got the comment or the project's coordinator, at most five times per comment |
+| `feed.reply` | agents | `{ id, comment, text (≤ 600) }` | `{ id, comment }` — only the agent that got the comment or the coordinator of the entry's project, at most five times per comment |
 | `feed.mine` | agents | – | `{ rule, waiting, shown }` of the agent's project, with comments nobody answered |
 
 - **When it is looked at**: after `feed.add`, `feed.setRule`, `feed.live`, `feed.check` and `git.prMerge`, 20 s after a
@@ -736,6 +739,10 @@ seen, so it is never suggested. While GitHub cannot be asked and nothing is chos
 - **One matter, one entry**: `conflict`, naming the entry there is, for the same title, and for a second
   post about the same card, pull request or branch unless `another` is set. Changing an entry that waits
   ties it to the commit of now; one that is shown stays where it is and is not new again.
+- **Moved** (`feed.move`): only by the user, and only what is shown. It stays shown whatever the rule of the new project, a
+  comment goes to the new project's coordinator, and `feed.changed` tells every client. What is known of its commit stays
+  with the project it was made in: there reverts are looked for, and only its author and the agents of that project change
+  it or take it back. Texts lose the secret values of the new project too.
 - **Refused**: work with changes that are not committed (unless `commit` names it) and addresses of
   private networks (IPv4). Values of secrets that the project or the agent's process knows are masked, in SVG too; EXIF,
   XMP and comments are taken out of pictures. What a picture shows is not checked.
@@ -754,7 +761,7 @@ seen, so it is never suggested. While GitHub cannot be asked and nothing is chos
   keep refs of their own in the repository: `refs/coocoo/feed/<id>` (the commit of what waits, so that it
   outlives its branch) and `refs/coocoo/releases/<tag>`.
 - Tool: `coocoo_feed` (`action`: post, reply, withdraw, live, list), and `feed` in `kanban_done`; not for the
-  Improver. No pushes, nothing in “Needs you”. Usage log: `feed.add`, `feed.shown`, `feed.comment` (`meta.kind`), `feed.reply`, without any text.
+  Improver. No pushes, nothing in “Needs you”. Usage log: `feed.add`, `feed.shown`, `feed.comment` (`meta.kind`), `feed.reply`, `feed.move`, without any text.
 
 ### pages — `coocoo-agents` (what runs and can be looked at in a browser)
 Beside the Feed a client shows what runs right now on every host: what agents put there to be looked

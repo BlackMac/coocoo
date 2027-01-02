@@ -9,6 +9,7 @@ const page = `
   import '/src/app.css';
   import { fleet, key } from '/src/lib/fleet.svelte.ts';
   import FeedView from '/src/views/FeedView.svelte';
+  import Toasts from '/src/components/Toasts.svelte';
   const at = (min) => Date.now() - min * 60_000;
   const ada = { id: 'ada', title: 'Ada' };
   const entry = (id, min, more) => ({ id, hostId: 'h', projectId: 'shop', projectName: 'Shop', kind: 'feature', title: id, text: 'You see all orders of a customer on one page, with what is paid and what is not.', at: at(min), by: 'released', ref: 'v1.2.0', seenAt: at(1), ...more });
@@ -24,7 +25,7 @@ const page = `
           entry('Umlauts are printed in the names of customers', 30, { kind: 'small' }),
           entry('The list no longer jumps', 35, { kind: 'small', comments: [{ id: 'c2-long-enough', at: at(5), text: 'Which list?', to: ada }] }),
         ],
-        older: 0, new: ['r1'], unseen: 0, replies: 1, to: { 'Orders on one page': ada, 'Invoices as PDF': ada, 'Umlauts are printed in the names of customers': ada, 'The list no longer jumps': ada },
+        moves: true, older: 0, new: ['r1'], unseen: 0, replies: 1, to: { 'Orders on one page': ada, 'Invoices as PDF': ada, 'Umlauts are printed in the names of customers': ada, 'The list no longer jumps': ada },
       },
       old: { entries: [entry('From an older Coocoo', 120, { hostId: 'old', projectId: 'far', projectName: 'Far' })], older: 0, new: [], unseen: 0 },
     },
@@ -32,6 +33,12 @@ const page = `
   fleet.call = async (method, p, host) => {
     if (method === 'feed.list') return structuredClone(state.pages[host]);
     if (method === 'pages.list') return [];
+    if (method === 'feed.move') {
+      if (state.mode === 'down') throw new Error('homebase does not answer');
+      const e = state.pages[host].entries.find((e) => e.id === p.id);
+      Object.assign(e, { projectId: p.projectId, projectName: fleet.project(host, p.projectId).name });
+      return structuredClone(e);
+    }
     if (method !== 'feed.comment') return {};
     state.sent.push(p);
     if (state.mode === 'down') throw new Error('homebase does not answer');
@@ -48,7 +55,8 @@ const page = `
   fleet.conn = 'open';
   const app = document.getElementById('app');
   app.style = 'display: flex; height: 100vh';
-  mount(FeedView, { target: app });`;
+  mount(FeedView, { target: app });
+  mount(Toasts, { target: document.body });`;
 const APP = await serve(page);
 
 for (const [engine, start] of ENGINES) {
@@ -80,6 +88,43 @@ for (const [engine, start] of ENGINES) {
         assert.equal((await p.evaluate(() => feed.sent))[0].text, 'Like it.\nCan it print?');
         await orders.getByRole('button', { name: '1 comment' }).waitFor();
         await p.context().close();
+      });
+
+      await t.test(`${size}: two taps show an entry under another project, a third one takes it back`, async () => {
+        for (const theme of ['light', 'dark']) {
+          const p = await open(theme);
+          const orders = post(p, 'Orders on one page');
+          const whose = (name) => orders.getByRole('button', { name: `${name}: move to another project` });
+          // A finger hits it, on the mark beside the name too.
+          const box = await whose('Shop').boundingBox();
+          await p.mouse.click(box.x - 25, box.y + 12);
+          const dialog = p.getByRole('dialog');
+          assert.deepEqual((await dialog.getByRole('listitem').allInnerTexts()).map((s) => s.trim()), ['Garden', 'Shop'], 'those of its host');
+          await p.waitForTimeout(200);
+          await shot(p, `move-${theme}`);
+          await p.evaluate(() => (feed.mode = 'down'));
+          await dialog.getByRole('button', { name: 'Garden' }).click();
+          await p.getByText('homebase does not answer').waitFor();
+          await p.evaluate(() => (feed.mode = 'ok'));
+          await p.getByRole('button', { name: 'Dismiss' }).click();
+          await dialog.getByRole('button', { name: 'Garden' }).click();
+          await whose('Garden').waitFor();
+          await p.getByText('Moved to Garden').waitFor();
+          await p.waitForTimeout(200);
+          await shot(p, `moved-${theme}`);
+          await p.getByRole('button', { name: 'Garden', exact: true }).click();
+          assert.equal(await orders.count(), 1, 'the filter follows');
+          await p.getByRole('button', { name: 'All projects' }).click();
+          await p.getByRole('button', { name: 'Undo' }).click();
+          await whose('Shop').waitFor();
+          // An older Coocoo cannot, so it is not offered.
+          assert.equal(await post(p, 'From an older Coocoo').getByRole('button', { name: /move to/ }).count(), 0);
+          if (phone) await p.getByRole('tab', { name: 'Small changes' }).click();
+          await post(p, 'The list no longer jumps').getByRole('button', { name: 'Shop: move to another project' }).click();
+          await dialog.getByRole('button', { name: 'Garden' }).click();
+          await post(p, 'The list no longer jumps').getByRole('button', { name: 'Garden: move to another project' }).waitFor();
+          await p.context().close();
+        }
       });
 
       if (phone) {
@@ -138,7 +183,7 @@ for (const [engine, start] of ENGINES) {
           await p.evaluate(() => document.querySelector('[id="post-Invoices as PDF"]').scrollIntoView());
           await shot(p, `open-${theme}`);
           if (phone) await p.getByRole('tab', { name: 'Small changes' }).click();
-          await post(p, 'The list no longer jumps').getByRole('button').click();
+          await post(p, 'The list no longer jumps').getByRole('button', { name: /comment/ }).click();
           await post(p, 'The list no longer jumps').getByText('Sent to Ada').waitFor();
           assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'nothing sticks out');
           await shot(p, `small-${theme}`);

@@ -113,6 +113,14 @@ pub struct FeedEntry {
     pub comments: Vec<FeedComment>,
 }
 
+impl FeedEntry {
+    /// Title, text and table.
+    pub fn each_text(&mut self, change: impl FnMut(&mut String)) {
+        let cells = self.table.iter_mut().flat_map(|t| t.head.iter_mut().chain(t.rows.iter_mut().flatten()));
+        [&mut self.title].into_iter().chain(&mut self.text).chain(cells).for_each(change);
+    }
+}
+
 /// Result of `feed.list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedPage {
@@ -131,6 +139,9 @@ pub struct FeedPage {
     /// 0.31 send none of this and take no comments.
     #[serde(default)]
     pub to: BTreeMap<String, AgentRef>,
+    /// Entries can be moved to another project (`feed.move`); hosts up to 0.33 cannot.
+    #[serde(default)]
+    pub moves: bool,
 }
 
 /// The rule of a project (`feed.projects`).

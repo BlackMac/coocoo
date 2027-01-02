@@ -8,10 +8,12 @@
 //! - Each host keeps the entries of its own projects in `<data_dir>/feed/`: `entries/<id>.json`,
 //!   `images/<id>/`, and `settings.json` (rules, the user's latest visit). Clients put the hosts
 //!   side by side.
+//! - It belongs to the project in whose folder it was made; the user can move it ([`place`]).
 //! - The user comments on what is shown, and the project's coordinator answers there ([`comments`]).
 
 mod comments;
 mod picture;
+mod place;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +35,7 @@ use tokio::task::JoinSet;
 use crate::Agents;
 use crate::improver::{limit, load_all};
 use crate::needs::{clean_pr, one_line};
+use self::place::Writer;
 use crate::state::Agent;
 
 const DAY_MS: i64 = 86_400_000;
@@ -88,6 +91,9 @@ struct Source {
     /// What brought it into the main branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     landed: Option<String>,
+    /// The project it was made in, when the user moved it to another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
     /// Taken back because it was reverted, not by an agent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     reverted: bool,
@@ -107,6 +113,13 @@ struct Stored {
     /// Comments that are not in an agent's outbox yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     handing: Vec<String>,
+}
+
+impl Stored {
+    /// The project whose repository has its commit, and whose agents may change it besides its author.
+    fn made_in(&self) -> &str {
+        self.source.project.as_deref().unwrap_or(&self.entry.project_id)
+    }
 }
 
 /// What Coocoo takes for a project by itself.
@@ -207,12 +220,20 @@ impl Feed {
         let answered = |e: &FeedEntry| replies(e).any(|r| is_new(r.seen_at));
         let entries: Vec<FeedEntry> = all.iter().enumerate().filter(|(i, e)| *i < limit || answered(e)).map(|(_, e)| (*e).clone()).collect();
         let new = entries.iter().flat_map(|e| [(&e.id, e.seen_at)].into_iter().chain(replies(e).map(|r| (&r.id, r.seen_at)))).filter(|(_, seen_at)| is_new(*seen_at)).map(|(id, _)| id.clone()).collect();
-        FeedPage { older: all.len() - entries.len(), entries, new, unseen: self.unseen(), replies: self.unseen_replies(), to: BTreeMap::new() }
+        FeedPage { older: all.len() - entries.len(), entries, new, unseen: self.unseen(), replies: self.unseen_replies(), to: BTreeMap::new(), moves: true }
     }
 
-    fn entry_of(&self, project_id: &str, id: &str) -> ApiResult<Stored> {
-        let stored = self.entries.get(id).filter(|s| s.entry.project_id == project_id);
-        stored.cloned().ok_or_else(|| ApiError::not_found(format_args!("entry {id} of your project's Feed")))
+    /// An entry `writer` may change: its own, or one made in the project it works in or is listed under.
+    /// That the user moved one to a project gives nobody there that right.
+    fn entry_of(&self, writer: &Writer, id: &str) -> ApiResult<Stored> {
+        let stored = self.entries.get(id).ok_or_else(|| ApiError::not_found(format_args!("entry {id} of your project's Feed")))?;
+        if writer.wrote(stored) || [&writer.project, &writer.listed].iter().any(|p| *p == stored.made_in()) {
+            return Ok(stored.clone());
+        }
+        if stored.entry.project_id == writer.project {
+            return Err(ApiError::new("forbidden", "the user moved that entry here from another project: only the agent that wrote it and those of that project change it"));
+        }
+        Err(ApiError::not_found(format_args!("entry {id} of your project's Feed")))
     }
 
     fn see(&mut self, ids: &[String], now: i64) -> ApiResult<bool> {
@@ -239,7 +260,8 @@ impl Feed {
     /// request or branch.
     fn like(&self, new: &Stored) -> Option<(&Stored, bool)> {
         let title = new.entry.title.to_lowercase();
-        let ours = || self.entries.values().filter(|s| s.entry.project_id == new.entry.project_id && s.entry.taken_back_at.is_none());
+        // One the user moved away is still the same matter.
+        let ours = || self.entries.values().filter(|s| (s.entry.project_id == new.entry.project_id || s.made_in() == new.entry.project_id) && s.entry.taken_back_at.is_none());
         let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
         let recent = |s: &&Stored| s.waiting || new.entry.at - s.entry.at < REVERT_MS;
         let words = ours().filter(recent).find(|s| s.entry.title.to_lowercase() == title);
@@ -377,13 +399,15 @@ impl Agents {
     async fn feed_call(self: &Arc<Self>, method: &str, p: Value) -> ApiResult<Value> {
         if let "feed.add" | "feed.withdraw" | "feed.live" | "feed.mine" | "feed.reply" = method {
             let agent = self.feed_agent()?;
-            let project = agent.summary().project_id.ok_or_else(|| ApiError::invalid("not stored: you belong to no project, and the Feed is about projects"))?;
+            if method == "feed.reply" {
+                return self.feed_reply(&agent, params(p)?);
+            }
+            let writer = self.writer(&agent).await?;
             return match method {
-                "feed.add" => self.feed_add(&agent, project, params(p)?).await,
-                "feed.withdraw" => self.feed_withdraw(&project, &params::<IdParams>(p)?.id).await,
-                "feed.live" => self.feed_live(&agent, &project, params(p)?).await,
-                "feed.reply" => self.feed_reply(&agent, &project, params(p)?),
-                _ => Ok(self.feed_of(&project)),
+                "feed.add" => self.feed_add(&agent, writer, params(p)?).await,
+                "feed.withdraw" => self.feed_withdraw(&writer, &params::<IdParams>(p)?.id).await,
+                "feed.live" => self.feed_live(&agent, &writer.project, params(p)?).await,
+                _ => Ok(self.feed_of(&writer)),
             };
         }
         self.refuse_agent("reading and setting up the Feed")?;
@@ -395,6 +419,7 @@ impl Agents {
                 ok(page)
             }
             "feed.comment" => self.feed_comment(params(p)?),
+            "feed.move" => self.feed_move(params(p)?).await,
             "feed.image" => {
                 let p: ImageParams = params(p)?;
                 let path = {
@@ -459,14 +484,16 @@ impl Agents {
 
     // ─── what agents write ────────────────────────────────────────────────────────────────
 
-    async fn feed_add(self: &Arc<Self>, agent: &Arc<Agent>, project_id: String, p: AddParams) -> ApiResult<Value> {
+    async fn feed_add(self: &Arc<Self>, agent: &Arc<Agent>, writer: Writer, p: AddParams) -> ApiResult<Value> {
         let me = agent.summary();
-        let project = self.project(&project_id).await?;
         let now = now_ms();
         let before = match &p.id {
-            Some(id) => Some(self.feed.lock().entry_of(&project_id, id)?),
+            Some(id) => Some(self.feed.lock().entry_of(&writer, id)?),
             None => None,
         };
+        // It stays where it is.
+        let project_id = before.as_ref().map_or(writer.project, |b| b.entry.project_id.clone());
+        let project = self.project(&project_id).await?;
         let kind = p.kind.or(before.as_ref().map(|b| b.entry.kind)).ok_or_else(|| ApiError::invalid("not stored: `kind` is missing (feature or small)"))?;
         let post = kind == FeedKind::Feature;
         if !post && (p.text.is_some() || p.table.is_some() || p.images.is_some()) {
@@ -532,10 +559,13 @@ impl Agents {
             }
             None => None,
         };
-        let cells = entry.table.iter_mut().flat_map(|t| t.head.iter_mut().chain(t.rows.iter_mut().flatten()));
-        for text in [&mut entry.title].into_iter().chain(&mut entry.text).chain(cells) {
-            clean(text)?;
-        }
+        let mut refused = Ok(());
+        entry.each_text(|text| {
+            if let Err(err) = clean(text) {
+                refused = Err(err);
+            }
+        });
+        refused?;
 
         // Where it comes from. What is shown already stays as it is there.
         let waiting = before.as_ref().is_none_or(|b| b.waiting);
@@ -560,15 +590,20 @@ impl Agents {
                 source.pr = Some(clean_pr(url)?);
             }
             if source.card.is_none() {
-                source.card = p.card_id.filter(|c| !c.trim().is_empty()).or_else(|| self.card_of(&project_id, &me.id));
+                // On the board of the project it is listed under.
+                source.card = p.card_id.filter(|c| !c.trim().is_empty()).or_else(|| self.card_of(&writer.listed, &me.id));
             }
         }
         let mut stored = Stored { entry, waiting, source, handing: Vec::new() };
         {
             let mut feed = self.feed.lock();
-            // Not from `before`: the user may have commented meanwhile.
+            // Not from `before`: the user may have commented or moved it meanwhile.
             if let Some(now) = feed.entries.get(&stored.entry.id) {
                 (stored.entry.comments, stored.entry.seen_at, stored.handing) = (now.entry.comments.clone(), now.entry.seen_at, now.handing.clone());
+                (stored.entry.project_id, stored.source.project) = (now.entry.project_id.clone(), now.source.project.clone());
+                if stored.entry.project_id != project_id {
+                    stored.entry.project_name = now.entry.project_name.clone();
+                }
             }
             if p.id.is_none()
                 && let Some((there, words)) = feed.like(&stored).filter(|(_, words)| *words || !p.another)
@@ -629,16 +664,21 @@ impl Agents {
         self.edit_board(project_id, |b| Ok((b.cards.iter().find(doing).map(|c| c.id.clone()), false))).ok()?
     }
 
+    /// What hides the secrets `agent` may know and those of the project it writes about.
     pub(crate) fn feed_redactors(&self, agent: &Agent, project_id: &str) -> Vec<Arc<crate::secret::Redactor>> {
-        let process = agent.state.lock().proc.as_ref().map(|p| p.redactor.clone());
-        [self.project_redactor(Some(project_id))].into_iter().chain(process).collect()
+        let (process, listed) = {
+            let state = agent.state.lock();
+            (state.proc.as_ref().map(|p| p.redactor.clone()), state.summary.project_id.clone().filter(|id| id != project_id))
+        };
+        let listed = listed.map(|id| self.project_redactor(Some(&id)));
+        [self.project_redactor(Some(project_id))].into_iter().chain(listed).chain(process).collect()
     }
 
-    async fn feed_withdraw(self: &Arc<Self>, project_id: &str, id: &str) -> ApiResult<Value> {
-        let waiting = {
+    async fn feed_withdraw(self: &Arc<Self>, writer: &Writer, id: &str) -> ApiResult<Value> {
+        let (waiting, project_id) = {
             let mut feed = self.feed.lock();
-            let mut stored = feed.entry_of(project_id, id)?;
-            let waiting = stored.waiting;
+            let mut stored = feed.entry_of(writer, id)?;
+            let (waiting, project_id) = (stored.waiting, stored.made_in().to_owned());
             if waiting {
                 feed.remove(id)?;
             } else {
@@ -646,10 +686,10 @@ impl Agents {
                 stored.source.reverted = false;
                 feed.put(stored)?;
             }
-            waiting
+            (waiting, project_id)
         };
         if waiting {
-            self.pin(project_id, id, None).await;
+            self.pin(&project_id, id, None).await;
         } else {
             self.feed_changed();
         }
@@ -678,8 +718,9 @@ impl Agents {
         Ok(json!({ "rule": feed.rule(project_id), "shown": titles(before.difference(&after).collect()), "waiting": titles(after.iter().collect()) }))
     }
 
-    /// The entries of a project, for its agents: those that wait, and the latest that are shown.
-    fn feed_of(&self, project_id: &str) -> Value {
+    /// The entries of a project, and those `writer` wrote: those that wait, and the latest that are shown.
+    fn feed_of(&self, writer: &Writer) -> Value {
+        let project_id = writer.project.as_str();
         let feed = self.feed.lock();
         let view = |s: &Stored| {
             let mut view = json!({ "id": s.entry.id, "kind": s.entry.kind, "title": s.entry.title, "at": s.entry.at, "by": s.source.agent.as_ref().map(|a| &a.title), "takenBack": s.entry.taken_back_at.is_some() });
@@ -687,9 +728,12 @@ impl Agents {
             if !open.is_empty() {
                 view["commentsWithoutAnswer"] = json!(open);
             }
+            if s.entry.project_id != project_id {
+                view["project"] = json!(s.entry.project_name);
+            }
             view
         };
-        let mut ours: Vec<&Stored> = feed.entries.values().filter(|s| s.entry.project_id == project_id).collect();
+        let mut ours: Vec<&Stored> = feed.entries.values().filter(|s| s.entry.project_id == project_id || writer.wrote(s)).collect();
         ours.sort_by_key(|s| std::cmp::Reverse(s.entry.at));
         let (waiting, shown): (Vec<&Stored>, Vec<&Stored>) = ours.into_iter().partition(|s| s.waiting);
         json!({ "rule": feed.rule(project_id), "waiting": waiting.into_iter().map(view).collect::<Vec<_>>(), "shown": shown.into_iter().take(20).map(view).collect::<Vec<_>>() })
@@ -789,14 +833,14 @@ impl Agents {
     async fn check_all(self: &Arc<Self>, reverts: bool) {
         let projects: BTreeSet<String> = {
             let (feed, now) = (self.feed.lock(), now_ms());
-            feed.entries.values().filter(|s| s.waiting || (reverts && may_be_reverted(s, now))).map(|s| s.entry.project_id.clone()).collect()
+            feed.entries.values().filter(|s| s.waiting || (reverts && may_be_reverted(s, now))).map(|s| s.made_in().to_owned()).collect()
         };
         for project in projects {
             self.check_project(&project, reverts).await;
         }
     }
 
-    /// Show the entries of a project that are there by its rule; with `reverts` also mark those that
+    /// Show the entries made in a project that are there by its rule; with `reverts` also mark those that
     /// were taken out again.
     async fn check_project(self: &Arc<Self>, project_id: &str, reverts: bool) {
         let _one = self.feed_check.lock().await;
@@ -809,7 +853,7 @@ impl Agents {
         let now = now_ms();
         let looked: Vec<Stored> = {
             let feed = self.feed.lock();
-            feed.entries.values().filter(|s| s.entry.project_id == project_id && (s.waiting || (reverts && may_be_reverted(s, now)))).cloned().collect()
+            feed.entries.values().filter(|s| s.made_in() == project_id && (s.waiting || (reverts && may_be_reverted(s, now)))).cloned().collect()
         };
         if looked.is_empty() {
             return Ok(());
@@ -933,7 +977,7 @@ impl Agents {
             }
         }
         for gone in let_go.into_iter().filter(|s| s.source.commit.is_some()) {
-            self.pin(&gone.entry.project_id, &gone.entry.id, None).await;
+            self.pin(gone.made_in(), &gone.entry.id, None).await;
         }
         if changed {
             self.feed_changed();

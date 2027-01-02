@@ -192,6 +192,8 @@ clearly different, with pictures or a small table, and fixes as a list beside it
   a published release (pre-releases do not count), live (whoever delivers it says so and how it was checked), or when
   its agent says so. Coocoo suggests a rule and then watches git and GitHub by itself, without a model. A closed pull
   request shows nothing. What is reverted within 30 days is marked. What has not arrived after 90 days is dropped.
+- **Wrong project?** An entry belongs to the project in whose folder the work was done. Tap the project's name on a post, or
+  its icon on a small change, and choose another one of the same host. Comments go to that project's coordinator then.
 - **Comment** on a post or a fix: the project's coordinator answers right there, or the agent that wrote it.
 - **Privacy.** Known secrets are masked, addresses of your home network refused, and places and names taken out of
   picture files. What a picture shows, only the agent checks.

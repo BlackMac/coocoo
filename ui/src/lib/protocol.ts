@@ -902,6 +902,8 @@ export interface FeedPage {
   /** Who gets a comment, by entry; an entry without one has nobody to take it. Missing: the host
    *  takes no comments (up to 0.31). */
   to?: Record<string, AgentRef>;
+  /** Its entries can be moved to another project; missing up to 0.33. */
+  moves?: boolean;
 }
 
 export interface FeedProject {
@@ -2156,6 +2158,7 @@ export interface Methods {
   'feed.image': [{ id: string; name: string }, { mime: string; data: string }];
   /** Goes to `FeedPage.to`. Sent twice with one `key`, it is one comment. */
   'feed.comment': [{ id: string; text: string; key?: string }, FeedEntry];
+  'feed.move': [{ id: string; projectId: string }, FeedEntry];
   'feed.seen': [{ ids: string[] }, Empty];
   'feed.check': [Empty | undefined, Empty];
   'feed.projects': [Empty | undefined, FeedProject[]];

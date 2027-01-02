@@ -91,6 +91,44 @@ async fn every_host_has_the_entries_of_its_projects() {
     f.stop().await;
 }
 
+/// An agent listed under one project works in the folder of another: its entry belongs there. The user
+/// moves it on a linked host, and every client hears of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_belongs_to_the_folder_it_was_made_in_and_can_be_moved() {
+    let mut f = Fleet::new("feed-place").await;
+    let (b, p) = (f.b_id.clone(), f.p.clone());
+    let b = Some(b.as_str());
+    let (q, _) = f.ui.project(b, &f.home_b, "q").await;
+    let dir = f.home_b.0.join("q");
+    repository(&mut f.ui, b, &q, &dir).await;
+    let copy = f.home_b.0.join("q-copy");
+    git(&dir, &["worktree", "add", "-q", "-b", "copy", copy.to_str().unwrap()]);
+    commit(&copy, "model");
+    f.ui.ok(b, "projects.refresh", json!({ "id": q })).await;
+    for project in [&p, &q] {
+        f.ui.ok(b, "feed.setRule", json!({ "projectId": project, "rule": "done" })).await;
+    }
+    let worker = f.ui.ok(b, "agents.create", json!({ "projectId": p, "cwd": copy, "prompt": "RUN []" })).await["id"].as_str().unwrap().to_owned();
+    f.ui.idle(b, &worker).await;
+    let said = f.ui.result(b, &worker, json!([post("A model of the boiler")])).await;
+    assert!(said.contains("in the user's Feed"), "{said}");
+    let entry = f.ui.ok(b, "feed.list", json!({})).await["entries"][0].clone();
+    assert_eq!((&entry["projectId"], &entry["projectName"]), (&json!(q), &json!("q")), "{entry}");
+
+    let mut other = Client::connect(&f.a).await;
+    other.ok(None, "system.subscribe", json!({ "scope": "all" })).await;
+    let moved = f.ui.ok(b, "feed.move", json!({ "id": entry["id"], "projectId": p })).await;
+    assert_eq!((&moved["projectId"], &moved["at"]), (&json!(p), &entry["at"]));
+    other.event("feed.changed", |_| true).await;
+    assert_eq!(other.ok(b, "feed.list", json!({})).await["entries"][0]["projectId"], json!(p));
+    // Its agent goes on with it where it is now.
+    let id = entry["id"].as_str().unwrap();
+    f.ui.result(b, &worker, json!([{ "tool": "coocoo_feed", "args": { "id": id, "title": "The boiler as a model" } }])).await;
+    let after = f.ui.ok(b, "feed.list", json!({})).await;
+    assert_eq!((titles(&after), &after["entries"][0]["projectId"]), (vec!["The boiler as a model"], &json!(p)));
+    f.stop().await;
+}
+
 /// A comment on what a linked host shows: its coordinator, at work, gets it after its turn and
 /// answers beside it. Asleep, it is woken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

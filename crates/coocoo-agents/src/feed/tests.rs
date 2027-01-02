@@ -9,7 +9,7 @@ use crate::AgentsConfig;
 use crate::relay::tests::{add, temp};
 use crate::state::Life;
 
-/// Project `p` in git, `n` without. What git and GitHub say is set by the test.
+/// Projects `p` and `q` in git, `n` without, each with a folder of its name below `folders`. What git and GitHub say is set by the test.
 #[derive(Default)]
 struct Orch {
     here: parking_lot::Mutex<Value>,
@@ -17,17 +17,23 @@ struct Orch {
     landed: parking_lot::Mutex<HashMap<String, Value>>,
     releases: parking_lot::Mutex<Option<Value>>,
     asked: parking_lot::Mutex<Vec<String>>,
+    /// The project git and GitHub were asked about, with each method.
+    about: parking_lot::Mutex<Vec<(String, String)>>,
+    folders: PathBuf,
 }
 
 impl Orchestrator for Orch {
     fn call(&self, _: Option<String>, method: String, p: Value) -> BoxFuture<'_, ApiResult<Value>> {
         Box::pin(async move {
             self.asked.lock().push(method.clone());
-            let project = |id: &str| json!({ "id": id, "hostId": "h", "name": format!("Project {id}"), "path": "/tmp", "addedAt": 0, "git": (id != "n").then(|| json!({ "ahead": 0, "behind": 0, "changed": 0, "worktrees": [] })) });
+            if let Some(project) = p["projectId"].as_str() {
+                self.about.lock().push((method.clone(), project.to_owned()));
+            }
+            let project = |id: &str| json!({ "id": id, "hostId": "h", "name": format!("Project {id}"), "path": self.folders.join(id), "addedAt": 0, "git": (id != "n").then(|| json!({ "ahead": 0, "behind": 0, "changed": 0, "worktrees": [] })) });
             match method.as_str() {
                 "projects.get" if p["id"] == "gone" => Err(ApiError::not_found("project")),
                 "projects.get" => Ok(project(p["id"].as_str().unwrap())),
-                "projects.list" => Ok(json!([project("p"), project("n")])),
+                "projects.list" => Ok(json!([project("p"), project("n"), project("q")])),
                 "git.releases" if p["projectId"] == "n" => Ok(json!({ "git": false })),
                 "git.releases" => self.releases.lock().clone().ok_or_else(|| ApiError::unavailable("gh is not logged in")),
                 "git.change" => {
@@ -70,7 +76,7 @@ impl Orch {
 
 fn host(root: &Path) -> (Arc<Agents>, Arc<Orch>) {
     let agents = Agents::new(Emitter::new("h", 4096), &Paths::under(root.to_path_buf()), AgentsConfig::default());
-    let orch = Arc::new(Orch::default());
+    let orch = Arc::new(Orch { folders: root.to_path_buf(), ..Orch::default() });
     *orch.releases.lock() = Some(json!({ "git": true, "remote": true, "github": true, "latest": null }));
     orch.at("c1", "one");
     let _ = agents.orchestrator.set(orch.clone());
@@ -482,5 +488,138 @@ async fn a_comment_survives_a_crash_and_arrives_once() {
     by(&agents, None, "feed.comment", with(comment(&id, "Two"), json!({ "key": "device-1-2" }))).await.unwrap();
     let there = page(&agents).await.entries.remove(0).comments.remove(1);
     assert_eq!((there.undelivered, there.to.id.as_str(), left(&agents, "c").len()), (false, "c", 1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `a` is listed under `p` and works in the folder of `q`.
+fn elsewhere(agents: &Agents, root: &Path) {
+    std::fs::create_dir_all(root.join("q/src")).unwrap();
+    agents.get("a").unwrap().state.lock().summary.cwd = root.join("q/src").to_string_lossy().into_owned();
+}
+
+fn project_of(agents: &Agents, id: &str) -> (String, String) {
+    let entry = agents.feed.lock().entries[id].entry.clone();
+    (entry.project_id, entry.project_name)
+}
+
+fn to(id: &str, project: &str) -> Value {
+    json!({ "id": id, "projectId": project })
+}
+
+#[tokio::test]
+async fn work_in_the_folder_of_another_project_belongs_there() {
+    let dir = temp();
+    let (agents, orch) = host(&dir);
+    elsewhere(&agents, &dir);
+    by(&agents, None, "feed.setRule", json!({ "projectId": "p", "rule": "done" })).await.unwrap();
+    orch.about.lock().clear();
+    let id = added(&agents, "a", post("A model of the boiler")).await;
+    assert_eq!(project_of(&agents, &id), ("q".into(), "Project q".into()));
+    // Commit, pin and rule are of that project: `p` would have shown it at once.
+    assert!(titles(&agents).await.is_empty());
+    assert!(orch.about.lock().iter().all(|(_, project)| project == "q"), "{:?}", orch.about.lock());
+    // Its agent finds it, changes it and takes it back; the others of `p` have nothing to do with it.
+    let mine = by(&agents, Some("a"), "feed.mine", json!({})).await.unwrap();
+    assert_eq!(mine["waiting"][0]["id"], json!(id));
+    by(&agents, Some("a"), "feed.add", json!({ "id": id, "title": "The boiler as a model" })).await.unwrap();
+    assert_eq!(by(&agents, Some("b"), "feed.withdraw", json!({ "id": id })).await.unwrap_err().code, "not_found");
+    orch.lands("c1", merged(1, "m1"));
+    agents.check_all(false).await;
+    assert_eq!(titles(&agents).await, ["The boiler as a model"]);
+    by(&agents, Some("a"), "feed.withdraw", json!({ "id": id })).await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn what_the_user_moves_stays_as_it_is_under_the_other_project() {
+    let dir = temp();
+    let (agents, orch) = host(&dir);
+    led(&agents);
+    agents.coordinators.lock()[0].project_id = "q".into();
+    agents.get("c").unwrap().state.lock().summary.project_id = Some("q".into());
+    std::fs::write(dir.join("a.svg"), "<svg viewBox='0 0 40 20'></svg>").unwrap();
+    // Lately: older ones are not looked at for a revert.
+    orch.lands("c1", with(merged(12, "m1"), json!({ "mergedAt": now_ms() })));
+    let id = added(&agents, "a", with(post("A model of the boiler"), json!({ "images": [{ "path": "a.svg", "alt": "The model" }] }))).await;
+    agents.check_all(true).await;
+    by(&agents, None, "feed.seen", json!({ "ids": [id] })).await.unwrap();
+    by(&agents, None, "feed.comment", with(comment(&id, "Nice"), json!({ "key": "device-1-1" }))).await.unwrap();
+    // Nothing of it waits for the rule of the new project.
+    by(&agents, None, "feed.setRule", json!({ "projectId": "q", "rule": "live" })).await.unwrap();
+    let before = page(&agents).await.entries.remove(0);
+    let moved: FeedEntry = serde_json::from_value(by(&agents, None, "feed.move", to(&id, "q")).await.unwrap()).unwrap();
+    assert_eq!(moved, FeedEntry { project_id: "q".into(), project_name: "Project q".into(), ..before });
+    drop((agents, orch));
+
+    let (agents, orch) = host(&dir);
+    led(&agents);
+    agents.coordinators.lock()[0].project_id = "q".into();
+    agents.get("c").unwrap().state.lock().summary.project_id = Some("q".into());
+    let seen = page(&agents).await;
+    assert_eq!((&seen.entries[0], seen.unseen, seen.moves, seen.to[&id].id.as_str()), (&moved, 0, true, "c"), "also after a restart");
+    // A comment goes to who leads it now, and that one answers.
+    by(&agents, None, "feed.comment", with(comment(&id, "Can it turn?"), json!({ "key": "device-1-2" }))).await.unwrap();
+    let sent = left(&agents, "c").remove(0);
+    assert!(sent.contains("project Project q") && sent.contains("by “Agent a” in another project"), "{sent}");
+    let reply = |comment: &str| json!({ "id": id, "comment": comment, "text": "Soon." });
+    by(&agents, Some("c"), "feed.reply", reply("device-1-2")).await.unwrap();
+    // The first comment went to its author, who still answers it, but not the other one.
+    by(&agents, Some("a"), "feed.reply", reply("device-1-1")).await.unwrap();
+    assert_eq!(by(&agents, Some("a"), "feed.reply", reply("device-1-2")).await.unwrap_err().code, "forbidden");
+
+    // Who leads the project gets no hand on the entry itself; its author and those of `p` keep theirs.
+    let change = |title: &str| json!({ "id": id, "title": title });
+    for p in [("feed.add", change("Mine now")), ("feed.withdraw", json!({ "id": id }))] {
+        assert_eq!(by(&agents, Some("c"), p.0, p.1).await.unwrap_err().code, "forbidden");
+    }
+    by(&agents, Some("a"), "feed.add", change("The boiler as a model")).await.unwrap();
+    assert_eq!(project_of(&agents, &id).0, "q", "changing it does not take it back");
+    assert_eq!(by(&agents, Some("a"), "feed.mine", json!({})).await.unwrap()["shown"][0]["project"], "Project q");
+    assert_eq!(by(&agents, Some("b"), "feed.add", post("The boiler as a model")).await.unwrap_err().code, "conflict", "told already");
+
+    // Whether it was reverted is asked where it was made.
+    orch.lands("c1", with(merged(12, "m1"), json!({ "reverted": true })));
+    orch.about.lock().clear();
+    agents.check_all(true).await;
+    assert!(page(&agents).await.entries[0].taken_back_at.is_some());
+    assert!(orch.about.lock().iter().all(|(_, project)| project == "p"), "{:?}", orch.about.lock());
+    by(&agents, None, "feed.move", to(&id, "p")).await.unwrap();
+    assert!(agents.feed.lock().entries[&id].source.project.is_none(), "back where it was made");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn only_the_user_moves_and_only_what_is_there() {
+    let dir = temp();
+    let (agents, orch) = host(&dir);
+    let id = added(&agents, "a", post("Orders")).await;
+    assert_eq!(by(&agents, None, "feed.move", to(&id, "q")).await.unwrap_err().code, "not_found", "it still waits");
+    orch.lands("c1", merged(1, "m1"));
+    agents.check_all(false).await;
+    assert_eq!(by(&agents, Some("a"), "feed.move", to(&id, "q")).await.unwrap_err().code, "forbidden");
+    assert_eq!(agents.feed_method("feed.move", to(&id, "q")).await.unwrap_err().code, "forbidden");
+    assert_eq!(by(&agents, None, "feed.move", to(&id, "gone")).await.unwrap_err().code, "not_found");
+    assert_eq!(project_of(&agents, &id).0, "p");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_value_of_the_new_project_is_hidden() {
+    let dir = temp();
+    let (agents, orch) = host(&dir);
+    for (project, name, value) in [("q", "API_KEY", "hunter2-hunter2"), ("p", "OLD_KEY", "swordfish-123")] {
+        agents.handle_method("secrets.set", json!({ "projectId": project, "name": name, "value": value })).await.unwrap();
+    }
+    elsewhere(&agents, &dir);
+    // Written in `q` by an agent of `p`: nothing of either.
+    let id = added(&agents, "a", with(post("Orders"), json!({ "text": "hunter2-hunter2 and swordfish-123" }))).await;
+    let text = agents.feed.lock().entries[&id].entry.text.clone().unwrap();
+    assert!(!text.contains("hunter2") && !text.contains("swordfish"), "{text}");
+    // Written before, for `p` alone.
+    let of_p = added(&agents, "b", with(post("Invoices"), json!({ "text": "hunter2-hunter2", "another": true }))).await;
+    orch.lands("c1", merged(1, "m1"));
+    agents.check_all(false).await;
+    let entry: FeedEntry = serde_json::from_value(by(&agents, None, "feed.move", to(&of_p, "q")).await.unwrap()).unwrap();
+    assert!(!entry.text.unwrap().contains("hunter2"));
     let _ = std::fs::remove_dir_all(dir);
 }

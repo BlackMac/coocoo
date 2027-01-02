@@ -24,7 +24,11 @@ function from(hostId: string, c: FeedComment): FeedComment {
 export function merged(entries: FeedEntry[], key: (e: FeedEntry) => string): FeedEntry[] {
   const told = new Map<string, FeedEntry>();
   const comments = new Map<FeedEntry, FeedComment[]>();
-  const ids = (e: FeedEntry) => [`${key(e)} ${e.kind} ${e.title.toLowerCase()}`, ...(e.change && e.kind === 'feature' ? [`${key(e)} ${e.change}`] : [])];
+  const ids = (e: FeedEntry) => {
+    const words = `${e.kind} ${e.title.toLowerCase()}`;
+    // The change says it also when the user moved one of them to another project.
+    return [`${key(e)} ${words}`, ...(e.change ? [e.kind === 'feature' ? e.change : `${e.change} ${words}`] : [])];
+  };
   return [...entries]
     .sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
     .filter((e) => {

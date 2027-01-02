@@ -48,7 +48,8 @@ fn short(text: &str) -> String {
 }
 
 /// The message that brings `comment` to its receiver.
-fn message(entry: &FeedEntry, comment: &FeedComment, leads: bool) -> String {
+fn message(stored: &Stored, comment: &FeedComment, leads: bool) -> String {
+    let entry = &stored.entry;
     let clock = crate::forum::clock;
     let mut text = format!("{HEADER}\n\nThe entry (id {}, project {}, in the Feed since {}", entry.id, entry.project_name, clock(entry.at));
     for value in [&entry.reference, &entry.url].into_iter().flatten() {
@@ -60,6 +61,10 @@ fn message(entry: &FeedEntry, comment: &FeedComment, leads: bool) -> String {
     }
     if let Some(at) = entry.taken_back_at {
         text.push_str(&format!("\nIt was taken back {}.", clock(at)));
+    }
+    if stored.source.project.is_some() {
+        let by = stored.source.agent.as_ref().map(|a| format!(" by “{}”", crate::report::title(&a.title))).unwrap_or_default();
+        text.push_str(&format!("\nIt was written{by} in another project; the user moved it to this one, which is the right one for it."));
     }
     let earlier: Vec<&FeedComment> = entry.comments.iter().take_while(|c| c.id != comment.id).collect();
     if !earlier.is_empty() {
@@ -166,7 +171,7 @@ impl Agents {
             &format!("feed:{id}"),
             &comment.to.id,
             || self.comment_receiver(project, stored.source.agent.as_ref()),
-            |agent| message(&stored.entry, comment, self.leading(project).is_some_and(|c| c.agent_id == agent.id)),
+            |agent| message(&stored, comment, self.leading(project).is_some_and(|c| c.agent_id == agent.id)),
             noted,
         );
         if let Err(err) = handed {
@@ -182,18 +187,21 @@ impl Agents {
         }
     }
 
-    /// `agent` answers a comment on an entry of its project.
-    pub(super) fn feed_reply(&self, agent: &Agent, project_id: &str, p: ReplyParams) -> ApiResult<Value> {
+    /// `agent` answers a comment it got, or one on an entry of the project it leads.
+    pub(super) fn feed_reply(&self, agent: &Agent, p: ReplyParams) -> ApiResult<Value> {
         let mut text = field("text", Some(&p.text), MAX_REPLY)?;
-        for redactor in self.feed_redactors(agent, project_id) {
+        let unknown = || ApiError::not_found(format_args!("entry {} of the Feed", p.id));
+        let project_id = self.feed.lock().entries.get(&p.id).map(|s| s.entry.project_id.clone()).ok_or_else(unknown)?;
+        for redactor in self.feed_redactors(agent, &project_id) {
             redactor.redact_string(&mut text);
         }
         refuse_address(private_address(&text))?;
-        let leads = self.coordinator_of(&agent.id).is_some_and(|c| c.project_id == project_id);
+        let leads = self.coordinator_of(&agent.id).map(|c| c.project_id);
         let by = agent.reference();
         {
             let mut feed = self.feed.lock();
-            let mut stored = feed.entry_of(project_id, &p.id)?;
+            let mut stored = feed.entries.get(&p.id).cloned().ok_or_else(unknown)?;
+            let leads = leads.as_deref() == Some(stored.entry.project_id.as_str());
             let comment = stored.entry.comments.iter_mut().find(|c| c.id == p.comment).ok_or_else(|| no_comment(&p.comment))?;
             if comment.to.id != agent.id && !leads {
                 return Err(ApiError::new("forbidden", "that comment went to another agent: only it or the project's coordinator answers"));
@@ -204,7 +212,7 @@ impl Agents {
             comment.replies.push(FeedReply { id: new_id(), at: now_ms(), text, by, seen_at: None });
             feed.put(stored)?;
         }
-        self.record(|| InsightEvent::new("feed.reply").agent(agent.id.as_str()).project(Some(project_id.to_owned())));
+        self.record(|| InsightEvent::new("feed.reply").agent(agent.id.as_str()).project(Some(project_id)));
         self.feed_changed();
         Ok(json!({ "id": p.id, "comment": p.comment }))
     }

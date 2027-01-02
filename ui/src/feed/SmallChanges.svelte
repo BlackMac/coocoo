@@ -11,6 +11,7 @@
     projectOf,
     nameOf,
     isNew,
+    onmove,
     button,
     comments,
   }: {
@@ -18,6 +19,8 @@
     projectOf: (e: FeedEntry) => Project | undefined;
     nameOf: (e: FeedEntry) => string;
     isNew: (e: FeedEntry) => boolean;
+    /** What asks which project it is about; `undefined`: its host cannot move it. */
+    onmove: (e: FeedEntry) => (() => void) | undefined;
     /** At the end of a line. */
     button: Snippet<[FeedEntry]>;
     /** Below it. */
@@ -30,7 +33,9 @@
   <ul>
     {#each list as e (e.id)}
       <li id="post-{e.id}">
-        <span class="icon" title={nameOf(e)}><ProjectMark project={projectOf(e)} size={16} /></span>
+        {#if onmove(e)}
+          <button class="icon" type="button" title="{nameOf(e)}. Move to another project" aria-label="{nameOf(e)}: move to another project" onclick={onmove(e)}><ProjectMark project={projectOf(e)} size={16} /></button>
+        {:else}<span class="icon" title={nameOf(e)}><ProjectMark project={projectOf(e)} size={16} /></span>{/if}
         <span class="what" class:back={e.takenBackAt}>
           <span class="sr">{nameOf(e)}: </span>{#if e.url}<a href={e.url} target="_blank" rel="noopener noreferrer">{e.title}</a>{:else}{e.title}{/if}
         </span>
@@ -75,6 +80,19 @@
     flex: none;
     height: 18px;
     align-items: center;
+  }
+  button.icon {
+    position: relative;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    cursor: pointer;
+  }
+  button.icon::after {
+    position: absolute;
+    inset: -11px -9px -11px -14px;
+    content: '';
   }
   .what {
     flex: 1;
