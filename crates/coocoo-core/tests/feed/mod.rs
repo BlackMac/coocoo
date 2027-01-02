@@ -129,6 +129,56 @@ async fn an_entry_belongs_to_the_folder_it_was_made_in_and_can_be_moved() {
     f.stop().await;
 }
 
+/// `GET path` with `token`: status, head and body.
+fn picture(addr: std::net::SocketAddr, query: &str, token: &str) -> (u16, String, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(STEP)).unwrap();
+    write!(stream, "GET /api/picture?{query} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(answer[..end].to_vec()).unwrap().to_ascii_lowercase();
+    (head[9..12].parse().unwrap(), head, answer[end + 4..].to_vec())
+}
+
+/// The pictures of every host come from the daemon the browser is connected to, beside the WebSocket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pictures_of_a_linked_host_come_over_http_and_small() {
+    let mut f = Fleet::new("feed-pictures").await;
+    let (b, project, c, dir) = (f.b_id.clone(), f.p.clone(), f.c.clone(), f.home_b.0.join("p"));
+    f.ui.ok(Some(&b), "feed.setRule", json!({ "projectId": project, "rule": "done" })).await;
+    repository(&mut f.ui, Some(&b), &project, &dir).await;
+    let mut n = 1u32;
+    let noise = image::RgbImage::from_fn(1200, 400, |_, _| {
+        n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgb([(n >> 24) as u8, 90, 200])
+    });
+    noise.save(dir.join(".shot.png")).unwrap();
+    let post = json!([{ "tool": "coocoo_feed", "args": { "kind": "feature", "title": "Orders", "text": "All on one page.", "images": [{ "path": ".shot.png", "alt": "Orders" }] } }]);
+    f.ui.result(Some(&b), &c, post).await;
+    let entry = f.ui.until(Some(&b), "feed.list", json!({}), |p| p["entries"][0]["id"].is_string()).await["entries"][0].clone();
+    let (id, name) = (entry["id"].as_str().unwrap(), entry["images"][0]["name"].as_str().unwrap());
+    let (addr, token) = (f.a.local_addr(), f.a.token.clone());
+    let ask = async |query: String, token: &str| {
+        let token = token.to_owned();
+        tokio::task::spawn_blocking(move || picture(addr, &query, &token)).await.unwrap()
+    };
+    let of = |method: &str, name: &str| format!("host={b}&method={method}&params=%7B%22id%22:%22{id}%22,%22name%22:%22{name}%22%7D");
+
+    let (status, head, whole) = ask(of("feed.image", name), &token).await;
+    assert_eq!((status, whole.starts_with(b"\x89PNG")), (200, true), "{head}");
+    assert!(head.contains("cache-control: private") && head.contains("vary: authorization"), "{head}");
+    let (status, head, small) = ask(of("feed.image", name) + "&width=480", &token).await;
+    assert!(status == 200 && head.contains("content-type: image/jpeg") && small.len() * 4 < whole.len(), "{head}: {} of {}", small.len(), whole.len());
+    assert_eq!(image::load_from_memory(&small).unwrap().width(), 480);
+
+    assert_eq!(ask(of("feed.image", name) + "&width=480", "wrong").await.0, 401, "also what is kept");
+    assert_eq!(ask(of("feed.image", "none.png"), &token).await.0, 404);
+    assert_eq!(ask(of("agents.delete", name), &token).await.0, 400, "nothing but pictures");
+    f.stop().await;
+}
+
 /// A comment on what a linked host shows: its coordinator, at work, gets it after its turn and
 /// answers beside it. Asleep, it is woken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -44,6 +44,7 @@ pub(crate) struct App {
     /// Web Push sender (subscriptions, VAPID).
     pub push: Arc<crate::push::Push>,
     pub browser: Arc<Browser>,
+    pub pictures: crate::pictures::Pictures,
     /// Listen address and the `system.network` switch.
     pub listen: crate::network::ListenState,
     pub peers: RwLock<Vec<Arc<PeerLink>>>,
@@ -165,6 +166,7 @@ impl App {
             insights: subsystems.insights,
             browser: subsystems.browser,
             push,
+            pictures: Default::default(),
             listen,
             peers: RwLock::new(Vec::new()),
             linked_from: Mutex::default(),

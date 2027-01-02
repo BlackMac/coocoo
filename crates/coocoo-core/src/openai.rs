@@ -53,7 +53,7 @@ pub(crate) fn routes() -> Router<Arc<App>> {
 // ─── Errors ───────────────────────────────────────────────────────────────────────────────────
 
 /// An error in OpenAI's shape: `{ "error": { "message", "type", "code" } }`.
-struct Fail(StatusCode, String);
+pub(crate) struct Fail(StatusCode, String);
 
 impl From<ApiError> for Fail {
     fn from(e: ApiError) -> Self {
@@ -87,7 +87,7 @@ fn bad(message: impl Into<String>) -> Fail {
     Fail(StatusCode::BAD_REQUEST, message.into())
 }
 
-fn authorize(app: &App, headers: &HeaderMap) -> Result<(), Fail> {
+pub(crate) fn authorize(app: &App, headers: &HeaderMap) -> Result<(), Fail> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -104,7 +104,7 @@ fn authorize(app: &App, headers: &HeaderMap) -> Result<(), Fail> {
 // ─── Routing into the daemon ──────────────────────────────────────────────────────────────────
 
 /// Calls a method as a user would from a client, on this daemon (`host` = `None`) or a peer.
-async fn call(app: &Arc<App>, host: Option<&str>, method: &str, params: Value) -> ApiResult<Value> {
+pub(crate) async fn call(app: &Arc<App>, host: Option<&str>, method: &str, params: Value) -> ApiResult<Value> {
     let caller = Caller {
         origin: Some(Origin { actor: Actor::User, device: None, client_id: None, agent_id: None, fleet: false, improver: None }),
         ..app.detached_caller()

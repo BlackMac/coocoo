@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fleet, key } from '../lib/fleet.svelte';
-  import { loadCardFile } from '../lib/files.svelte';
+  import { cardFile } from '../lib/files.svelte';
   import { foreignImages } from '../lib/foreignImages';
   import { renderMarkdown } from '../lib/markdown';
   import { href } from '../lib/router.svelte';
@@ -22,7 +22,7 @@
   });
   const card = $derived(fleet.boards[key(host, projectId)]?.cards.find((c) => c.id === cardId));
   const html = $derived(card?.body ? renderMarkdown(card.body, `card:${card.id}:${card.updatedAt}`) : '');
-  const pictures = $derived((card?.images ?? []).map((a) => ({ key: loadCardFile(host, projectId, cardId, 'image', a, a.size), name: a.name, html: false })));
+  const pictures = $derived((card?.images ?? []).map((a) => ({ source: cardFile(host, projectId, cardId, 'image', a, a.size), name: a.name })));
 </script>
 
 <Dialog title={card?.title ?? 'Card'} width={760} {onclose}>

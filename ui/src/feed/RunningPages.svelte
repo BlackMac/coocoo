@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import { now } from '../lib/clock.svelte';
   import { fleet, key } from '../lib/fleet.svelte';
+  import { files, pageImage, whenNear } from '../lib/files.svelte';
   import { ago } from '../lib/format';
   import { copy, type MenuItem } from '../lib/menus';
   import { Ban, Bot, ChevronRight, Copy, Ellipsis, Globe, Monitor, Wifi } from '../lib/icons';
@@ -29,20 +30,13 @@
   const nameOf = (p: RunningPage) => projectOf(p)?.name ?? p.projectName;
   const agentOf = (p: RunningPage) => (p.agent ? fleet.agent(p.hostId, p.agent.id) : undefined);
 
-  /** By page; again when a new one was taken. They stay on the host that took them. */
-  let pictures = $state<Record<string, { at: number; src?: string }>>({});
+  /** By page, the picture shown last: it stays until a newer one is there. */
+  let shown = $state<Record<string, string>>({});
   $effect(() => {
-    const wanted = previews.flatMap((p) => (p.picture ? [{ k: key(p.hostId, p.id), at: p.picture, id: p.id, host: p.hostId }] : []));
-    untrack(() => {
-      for (const { k, at, id, host } of wanted) {
-        if (pictures[k]?.at === at) continue;
-        pictures[k] = { at, src: pictures[k]?.src };
-        fleet.call('pages.image', { id }, host).then(
-          ({ mime, data }) => (pictures[k] = { at, src: `data:${mime};base64,${data}` }),
-          () => {},
-        );
-      }
-    });
+    for (const p of previews) {
+      const src = files[pageImage(p).key];
+      if (src) untrack(() => (shown[key(p.hostId, p.id)] = src));
+    }
   });
 
   /** Who can stop it: its agent, else the coordinator of its project. */
@@ -95,12 +89,12 @@
   <ul class:all>
     {#each previews as p (key(p.hostId, p.id))}
       {@const Reach = REACH[p.reach]}
-      {@const src = pictures[key(p.hostId, p.id)]?.src}
+      {@const src = shown[key(p.hostId, p.id)]}
       {@const there = opens(p, own)}
       {@const who = stopper(p)}
       <li class:later={later.has(p)}>
         <div class="row" class:off={!there}>
-          <span class="pic">{#if src}<img {src} alt="" />{:else}<ProjectMark project={projectOf(p)} size={26} />{/if}</span>
+          <span class="pic" {@attach !!p.picture && whenNear(pageImage(p))}>{#if src}<img {src} alt="" />{:else}<ProjectMark project={projectOf(p)} size={26} />{/if}</span>
           <div class="what">
             <b>{p.name}</b>
             <span class="meta" title={p.agent && `Agent: ${p.agent.title}`}><ProjectMark project={projectOf(p)} size={13} /><span class="cut">{nameOf(p)} · {hostOf(p)} · {ago(p.since, now.value)}</span></span>

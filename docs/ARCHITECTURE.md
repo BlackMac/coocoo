@@ -129,8 +129,10 @@ driven by the official Rust client (vendored in `crates/omp-rpc`):
     base is asked once per pair of commits. Processes are started on threads that may block, never on
     those that answer requests.
   - The UI shows each host's answers as they come and keeps asking a host that gave none. When a
-    request takes long it asks for a sign of life (`system.ping`); if that is late too, a bar names
-    the host, its load and the busiest programs.
+    request takes long it asks for a sign of life (`system.ping`); if that is late too, a bar says so.
+    It blames a host only when that is busy, with its load and the busiest programs, else the
+    connection. Pictures come over HTTP beside the WebSocket (`GET /api/picture`), so that they hold
+    up nothing, small and only what is about to be seen (`ui/src/lib/files.svelte.ts`).
 
 ## Resource discipline
 

@@ -5,8 +5,8 @@
 </script>
 
 <script lang="ts">
-  import { untrack, type Snippet } from 'svelte';
-  import { fleet } from '../lib/fleet.svelte';
+  import type { Snippet } from 'svelte';
+  import { again, feedImage, files, small, want, whenNear } from '../lib/files.svelte';
   import type { FeedEntry, FeedImage, Project } from '../lib/protocol';
   import Dialog from '../components/Dialog.svelte';
   import PostFrame from '../components/PostFrame.svelte';
@@ -20,20 +20,11 @@
 
   const time = $derived(new Date(post.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }));
   const there = $derived([THERE[post.by], post.ref].filter(Boolean).join(post.by === 'released' ? ' in ' : ' · '));
-  /** Data URLs by name; `''`: cannot be loaded. */
-  let pictures = $state<Record<string, string>>({});
   let large = $state<FeedImage>();
-
-  $effect(() => {
-    for (const { name } of post.images ?? []) {
-      // The list was loaded again, for a comment or another post.
-      if (untrack(() => pictures[name])) continue;
-      fleet.call('feed.image', { id: post.id, name }, post.hostId).then(
-        ({ mime, data }) => (pictures[name] = `data:${mime};base64,${data}`),
-        () => (pictures[name] = ''),
-      );
-    }
-  });
+  const full = $derived(large && feedImage(post.hostId, post.id, large));
+  // As in the list until the whole picture is there.
+  const fitting = (image: FeedImage) => small(feedImage(post.hostId, post.id, image), 960);
+  $effect(() => full && want(full, true));
 </script>
 
 <PostFrame id={post.id} title={post.title} text={post.text}>
@@ -67,9 +58,19 @@
   {#if post.images?.length}
     <div class="pictures" class:several={post.images.length > 1} class:odd={post.images.length === 3}>
       {#each post.images as image (image.name)}
-        {@const src = pictures[image.name]}
-        <button type="button" class:tall={image.height > image.width} style:--ratio="{image.width} / {image.height}" disabled={!src} aria-label="Enlarge: {image.alt}" onclick={() => (large = image)}>
-          {#if src}<img {src} alt={image.alt} />{:else if src === ''}<span class="faint">{image.alt} (cannot be loaded)</span>{/if}
+        {@const source = fitting(image)}
+        {@const src = files[source.key]}
+        <button
+          type="button"
+          class:tall={image.height > image.width}
+          class:failed={src === ''}
+          style:--ratio="{image.width} / {image.height}"
+          disabled={src === undefined}
+          aria-label="{src === '' ? 'Load again' : 'Enlarge'}: {image.alt}"
+          onclick={() => (src ? (large = image) : again(source))}
+          {@attach whenNear(source)}
+        >
+          {#if src}<img {src} alt={image.alt} />{:else if src === ''}<span class="faint">{image.alt}<br />Not loaded. Tap to try again.</span>{:else}<span class="spinner"></span>{/if}
         </button>
       {/each}
     </div>
@@ -77,9 +78,10 @@
   {@render comments?.()}
 </PostFrame>
 
-{#if large}
+{#if large && full}
   <Dialog title={large.alt} fill onclose={() => (large = undefined)}>
-    <img class="large" src={pictures[large.name]} alt={large.alt} />
+    {#snippet actions()}{#if !files[full.key]}<span class="spinner" title="Loading the whole picture"></span>{/if}{/snippet}
+    <img class="large" src={files[full.key] || files[fitting(large).key]} width={large.width} height={large.height} alt={large.alt} />
   </Dialog>
 {/if}
 
@@ -205,6 +207,13 @@
     background: var(--bg-3);
     cursor: zoom-in;
   }
+  .pictures button:disabled {
+    cursor: default;
+  }
+  .pictures .failed {
+    padding: 12px;
+    cursor: pointer;
+  }
   .pictures img {
     width: 100%;
     height: 100%;
@@ -219,6 +228,7 @@
     max-width: 100%;
     max-height: 100%;
     margin: auto;
+    object-fit: contain;
   }
   @media (max-width: 640px) {
     /* Two would be too small beside each other. */

@@ -12,7 +12,7 @@
   import { track } from '../lib/track';
   import { ui } from '../lib/ui.svelte';
   import { ArrowRight, BellOff, CalendarClock, Check, CircleAlert, Clock, Copy, Ellipsis, ExternalLink, GitMerge, ListChecks, MessageSquareText, NotebookPen, RotateCcw, TriangleAlert, X } from '../lib/icons';
-  import { loadNeedPicture } from '../lib/files.svelte';
+  import { needPicture } from '../lib/files.svelte';
   import Menu from './Menu.svelte';
   import NeedCardView from './NeedCardView.svelte';
   import Pictures from './Pictures.svelte';
@@ -72,7 +72,7 @@
   let allSteps = $state(false);
   const steps = $derived(need?.steps ?? []);
   const shownSteps = $derived(allSteps || steps.length <= FEW ? steps : steps.slice(0, FEW - 1));
-  const pictures = $derived(need && !item.offline ? (need.pictures ?? []).map((f, i) => ({ key: loadNeedPicture(item.host, need.id, f.name), name: f.caption ?? `Picture ${i + 1}`, html: f.mime === 'text/html' })) : []);
+  const pictures = $derived(need && !item.offline ? (need.pictures ?? []).map((f, i) => ({ source: needPicture(item.host, need.id, f), name: f.caption ?? `Picture ${i + 1}` })) : []);
   const cardHost = $derived(need?.projectHost ?? item.host);
   const hasCard = $derived(!!need?.cardId && !!need.projectId && !item.offline && !!fleet.host(cardHost)?.online);
   let cardOpen = $state(false);

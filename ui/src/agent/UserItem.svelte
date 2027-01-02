@@ -2,7 +2,7 @@
   import type { TimelineImage, TimelineItem } from '../lib/protocol';
   import { ChevronLeft, ChevronRight, Image as ImageIcon, MousePointerClick } from '../lib/icons';
   import { bytes } from '../lib/format';
-  import { files, loadAgentImage } from '../lib/files.svelte';
+  import { again, agentImage, files, small, want, whenNear } from '../lib/files.svelte';
   import { splitAttached, type Attached } from '../lib/attached';
   import Dialog from '../components/Dialog.svelte';
   import FileChip from '../components/FileChip.svelte';
@@ -39,14 +39,19 @@
   const legacyCount = $derived(legacy ? Number(legacy[1]) : 0);
   const text = $derived(legacy ? (item.text ?? '').slice(0, legacy.index) : (item.text ?? ''));
 
-  const keys = $derived(local || !host || !agentId ? [] : images.map((img) => loadAgentImage(host, agentId, img)));
-  /** Data URL of image `i`: `undefined` while loading, `''` when it could not be loaded. */
-  const src = (i: number): string | undefined => (local ? local[i] : i < keys.length ? files[keys[i]] : '');
+  const sources = $derived(local || !host || !agentId ? [] : images.map((img) => agentImage(host, agentId, img)));
+  /** Address of image `i` for its tile: `undefined` while loading, `''` when it could not be loaded. */
+  const src = (i: number): string | undefined => (local ? local[i] : i < sources.length ? files[small(sources[i]).key] : '');
   const size = (img: TimelineImage) => (img.width && img.height ? `${img.width} × ${img.height} · ` : '') + bytes(img.size);
   const format = (img: TimelineImage) => img.mime.replace(/^image\//, '').toUpperCase();
 
   /** Image open in the dialog. */
   let view = $state<number | null>(null);
+  $effect(() => (view !== null && sources[view] ? want(sources[view], true) : undefined));
+  function open(i: number) {
+    if (sources[i] && src(i) === '') again(small(sources[i]));
+    view = i;
+  }
   const step = (d: number) => view !== null && (view = (view + d + images.length) % images.length);
   function onkeydown(e: KeyboardEvent) {
     if (view === null || images.length < 2 || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
@@ -89,14 +94,14 @@
       <div class="imgs" class:many={images.length > 1}>
         {#each images as img, i (img.name)}
           {@const s = src(i)}
-          <button class="tile" onclick={() => (view = i)} title="Open image">
-            <span class="th">
+          <button class="tile" onclick={() => open(i)} title="Open image">
+            <span class="th" {@attach sources[i] && whenNear(small(sources[i]))}>
               {#if s}
                 <img src={s} alt="Image {i + 1}" />
               {:else if s === undefined}
                 <span class="spinner"></span>
               {:else}
-                <span class="faint">Not available</span>
+                <span class="faint">{sources[i] ? 'Not loaded. Tap to try again.' : 'Not available'}</span>
               {/if}
             </span>
             <span class="info"><ImageIcon size={12} /><span class="ellipsis">{size(img)}</span><span class="fmt">{format(img)}</span></span>
@@ -139,7 +144,8 @@
 
 {#if view !== null && images[view]}
   {@const img = images[view]}
-  {@const s = src(view)}
+  {@const whole = sources[view] && files[sources[view].key]}
+  {@const s = whole || src(view) || whole}
   <Dialog title={images.length > 1 ? `Image ${view + 1} of ${images.length}` : 'Image'} width={1200} onclose={() => (view = null)}>
     {#if s}
       <img class="full" src={s} alt="Image {view + 1}" />

@@ -16,6 +16,7 @@ mod ece_backend;
 mod openai;
 mod push;
 mod peer;
+mod pictures;
 pub mod runtime;
 mod server;
 mod ssh;

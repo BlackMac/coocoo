@@ -1,15 +1,16 @@
 <script lang="ts" module>
-  /** `key` into `files`; `name` is shown below it. */
+  import type { Source } from '../lib/files.svelte';
+
+  /** `name` is shown below it. */
   export interface Picture {
-    key: string;
+    source: Source;
     name: string;
-    html: boolean;
   }
 </script>
 
 <script lang="ts">
   import { ChevronLeft, ChevronRight, Maximize, ZoomIn, ZoomOut } from '../lib/icons';
-  import { files as loaded } from '../lib/files.svelte';
+  import { again, files, small, want, whenNear } from '../lib/files.svelte';
   import Dialog from './Dialog.svelte';
   import DraftFrame from './DraftFrame.svelte';
 
@@ -20,10 +21,15 @@
   // own size (scrolling) after a click on them or Zoom; Full screen hands the picture the screen.
   let view = $state<number | null>(null);
   const shown = $derived(view === null ? undefined : pictures[view]);
+  $effect(() => shown && want(shown.source, true));
+  /** As in the thumbnail until the whole picture is there. */
+  const src = $derived(shown && (files[shown.source.key] || files[small(shown.source).key]));
   let actual = $state(false);
   let stage = $state<HTMLDivElement>();
   const canFullscreen = typeof document !== 'undefined' && document.fullscreenEnabled;
   function open(i: number) {
+    const source = small(pictures[i].source);
+    if (files[source.key] === '') again(source);
     view = i;
     actual = false;
   }
@@ -42,17 +48,19 @@
 
 {#if pictures.length}
   <div class="atts">
-    {#each pictures as p, i (p.key)}
+    {#each pictures as p, i (p.source.key)}
+      {@const source = small(p.source)}
+      {@const thumb = files[source.key]}
       <button class="att" onclick={() => open(i)} title="Open {p.name}">
-        <span class="thumb">
-          {#if !(p.key in loaded)}
+        <span class="thumb" {@attach whenNear(source)}>
+          {#if thumb === undefined}
             <span class="spinner"></span>
-          {:else if !loaded[p.key]}
-            <span class="faint">Not available</span>
-          {:else if p.html}
-            <DraftFrame html={loaded[p.key]} title={p.name} scale={0.2} />
+          {:else if !thumb}
+            <span class="faint">Not loaded. Tap to try again.</span>
+          {:else if source.html}
+            <DraftFrame html={thumb} title={p.name} scale={0.2} />
           {:else}
-            <img src={loaded[p.key]} alt={p.name} />
+            <img src={thumb} alt={p.name} />
           {/if}
         </span>
         <span class="aname">{p.name}</span>
@@ -71,25 +79,26 @@
         <button class="btn ghost icon sm" onclick={() => step(-1)} aria-label="Previous picture" title="Previous (←)"><ChevronLeft size={15} /></button>
         <button class="btn ghost icon sm" onclick={() => step(1)} aria-label="Next picture" title="Next (→)"><ChevronRight size={15} /></button>
       {/if}
-      {#if !p.html && loaded[p.key]}
+      {#if src && !files[p.source.key]}<span class="spinner" title="Loading the whole picture"></span>{/if}
+      {#if !p.source.html && src}
         <button class="btn ghost icon sm" onclick={() => (actual = !actual)} aria-label={actual ? 'Fit to window' : 'Actual size'} title={actual ? 'Fit to window' : 'Actual size'}>
           {#if actual}<ZoomOut size={15} />{:else}<ZoomIn size={15} />{/if}
         </button>
       {/if}
-      {#if canFullscreen && loaded[p.key]}
+      {#if canFullscreen && src}
         <button class="btn ghost icon sm" onclick={fullscreen} aria-label="Full screen" title="Full screen (Esc to leave)"><Maximize size={15} /></button>
       {/if}
     {/snippet}
     <div class="stage" class:actual tabindex="-1" bind:this={stage}>
-      {#if !(p.key in loaded)}
+      {#if !src && files[p.source.key] === ''}
+        <button class="btn" onclick={() => again(p.source)}>Not loaded. Try again</button>
+      {:else if !src}
         <span class="spinner"></span>
-      {:else if !loaded[p.key]}
-        <span class="faint">Not available</span>
-      {:else if p.html}
-        <DraftFrame html={loaded[p.key]} title={p.name} />
+      {:else if p.source.html}
+        <DraftFrame html={src} title={p.name} />
       {:else}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-        <img src={loaded[p.key]} alt={p.name} onclick={() => (actual = !actual)} />
+        <img {src} alt={p.name} onclick={() => (actual = !actual)} />
       {/if}
     </div>
   </Dialog>

@@ -16,7 +16,7 @@
   import { base64Bytes, isModelImage, MODEL_IMAGES, readImage } from '../lib/images';
   import { pasted, pickedFiles, type Picked } from '../lib/upload';
   import { fileDrop } from '../lib/drop';
-  import { files, loadCardFile } from '../lib/files.svelte';
+  import { cardFile, files, load } from '../lib/files.svelte';
   import { ChevronRight } from '../lib/icons';
   import DropHint from '../components/DropHint.svelte';
   import ImageThumbs from '../components/ImageThumbs.svelte';
@@ -96,7 +96,7 @@
     'picked' in im
       ? `data:${im.picked.image.mimeType};base64,${im.picked.image.data}`
       : cardId
-        ? files[loadCardFile(host, projectId, cardId, 'image', im.stored, im.stored.size)]
+        ? files[load(cardFile(host, projectId, cardId, 'image', im.stored, im.stored.size))]
         : undefined;
   const keyOf = (im: EditImage) => ('picked' in im ? `p${im.id}` : `s${im.stored.name}`);
   const thumbs = $derived(images.map((im) => ({ key: keyOf(im), name: 'picked' in im ? im.picked.name : im.stored.name, src: src(im) })));

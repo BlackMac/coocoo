@@ -31,9 +31,17 @@ daemon → client   {"event": "agent.updated", "host": "<origin hostId>", "data"
 - Error codes: `invalid_params`, `not_found`, `unknown_method`, `conflict`, `nothing_to_commit`
   (`git.commit` only), `unauthorized`, `unavailable`, `forbidden`, `internal`. `conflict` covers many
   causes (every failed git command among them), so never read one particular cause into it.
-- HTTP (same port): `GET /api/health` (no auth, CORS `*`) → `{ok, hostId, name, version}`; static
-  UI at `/` (web/phone access, SPA fallback to `index.html`); the OpenAI-compatible agent API
-  (below).
+- HTTP (same port): `GET /api/health` (no auth, CORS `*`) → `{ok, hostId, name, version}`; `GET /api/picture`
+  (next point); static UI at `/` (web/phone access, SPA fallback to `index.html`); the
+  OpenAI-compatible agent API (below).
+- `GET /api/picture?host=&method=&params=&width=&version=` with `Authorization: Bearer <token>` → the bytes of a picture.
+  `method` is one of `feed.image`, `pages.image`, `needs.picture`, `agents.image`, `boards.cardImage`,
+  `boards.attachment` (pictures only), `params` its parameters as JSON, `host` as on the WebSocket: the daemon asks that
+  host with the same method, so an older one works too. `width`: a copy at most so many pixels wide, as JPEG (PNG when it
+  is see-through), made by the daemon asked; the picture as it is when that is smaller, moves or is a drawing. `version`
+  only tells apart what has the same name one after the other: answers may be kept for good (`private, immutable`).
+  Errors are shaped as those of the OpenAI-compatible API: 400, 401, 404, 503 (host offline). No CORS: a client of another
+  origin (the desktop app) uses the methods. Why not the WebSocket: there one large answer holds up all after it.
 - CDP discovery: each browser profile gets its own loopback listener (`browser.cdpEndpoint`), whose
   root serves `GET /json/version`, `/json/list`, `/json`, `/json/protocol` (loopback `Host` header
   only, else 403; no token) → Chrome's discovery JSON unchanged, launching that profile's Chromium
@@ -50,7 +58,7 @@ Params marked `?` are optional. Return types refer to `types.rs`.
 | `system.hello` | `{ client?: { id, device: "desktop" \| "phone" \| "browser" } }` | `{ protocol: u32, host: HostInfo, hosts: HostInfo[] }` (`hosts` = local + peers). `client` names the client installation (random id) and device kind for the usage log's actor of this connection's requests |
 | `system.subscribe` | `{ scope: "all" \| "local", host? }` | `{}` — peer links use `local` (only events originating on this daemon) and name their own daemon's id in `host`: whatever the link asks for counts as coming from that host (see `fleet`). `invalid_params` when it is this daemon's own id |
 | `system.network` | `{ allowNetwork?: bool, force?: bool }` (per host) | `NetworkInfo`: `{ bound, configured, allowNetwork, overridden?: "commandLine" \| "fallback", connection: "local" \| "network" \| "fleetLink", networkLinks, links: { host, kind: "lan" \| "tailscale" \| "other", interface?, proven, url, qrSvg? }[] }`. Without params it only reports. `allowNetwork` moves the listener to `0.0.0.0:<port>` (`[::]` for IPv6) or back to loopback at once, same port, keeping open connections that the new address still accepts (others are closed), and stores `listen` in `config.toml`. `conflict` when `--listen` set the address (`overridden: "commandLine"`), the port is taken, or switching off would cut the asking client's connection or `networkLinks` fleet links of other daemons that came over the network (repeat with `force: true`); `forbidden` when the request arrives over a fleet link that came over the network (switching off would cut it). In the desktop app's fallback (configured port busy, temporary loopback port) only `listen` is stored. `links`: pairing links for other devices, empty while loopback-only; the address the asking client used first (`proven`), then private LAN IPv4 (default route first), Tailscale (MagicDNS name, then addresses), other; bridges and link-local addresses only when nothing else exists. `qrSvg` is a QR code of `url` |
-| `system.ping` | – | `{}` — a sign of life that takes no work. A client whose request waits long asks it to tell a slow host from a slow request (older daemons: `unknown_method`, which is an answer too) |
+| `system.ping` | – | `{}` — a sign of life that takes no work. A client whose request waits long asks it to tell slow answers from a slow request (older daemons: `unknown_method`, which is an answer too), and whether a connection on which nothing comes is still there |
 | `hosts.list` | – | `HostInfo[]` |
 | `hosts.add` | `{ kind: "direct", url, token?, name? }` or `{ kind: "ssh", target: "user@host", sshPort?, remotePort? (7421), token?, install?: bool, name? }` | `HostInfo` — connects first and fails (`unavailable`, with the reason) if the host cannot be reached; `conflict` if already in the fleet. `url`: `ws://host:port`, `host[:port]`, or a pairing link `http://host:port/#token=…` (then `token` may be omitted). SSH without `token` runs `coocoo token` remotely; `install` copies this `coocoo` binary to `~/.local/bin` when missing (same OS/arch) and starts it (lingering systemd user unit, else `nohup`) |
 | `hosts.remove` | `{ id }` | `{}` |

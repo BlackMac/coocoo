@@ -2,7 +2,7 @@
   import { untrack } from 'svelte';
   import { fleet, key } from '../lib/fleet.svelte';
   import { RpcError } from '../lib/client';
-  import { files, loadAgentImage, loadCardFile } from '../lib/files.svelte';
+  import { again, agentImage, cardFile, files, small, want, whenNear, type Source } from '../lib/files.svelte';
   import { ui } from '../lib/ui.svelte';
   import { router } from '../lib/router.svelte';
   import { ago, bytes } from '../lib/format';
@@ -27,8 +27,7 @@
     size: number;
     width?: number;
     height?: number;
-    /** Starts loading it; returns its key into `files`. */
-    load: () => string;
+    file: Source;
     /** A timeline item's time, for "Show in chat". */
     at?: number;
   }
@@ -42,15 +41,12 @@
   let error = $state<string | null>(null);
   /** The picked visual; `null` follows the newest. */
   let picked = $state<string | null>(null);
-  /** Thumbnails scrolled into view (only those load). */
-  let seen = $state<Record<string, true>>({});
   // Per agent (`k`, not the summary object, which changes on every update).
   $effect(() => {
     void k;
     untrack(() => {
       error = null;
       picked = null;
-      seen = {};
       fleet.loadImages(agent.hostId, agent.id).catch((err) => {
         // A host on an older Coocoo has no `agents.images` (and stores no tool images).
         const old = err instanceof RpcError && err.code === 'unknown_method';
@@ -78,7 +74,7 @@
           size: img.size,
           width: img.width,
           height: img.height,
-          load: () => loadAgentImage(host, id, img),
+          file: agentImage(host, id, img),
           at: item.ts,
         });
       }
@@ -88,15 +84,15 @@
       const r = card.refinement;
       if (r?.agentId === id) {
         for (const a of r.attachments ?? []) {
-          const load = () => loadCardFile(host, pid!, card.id, 'attachment', a, r.at);
-          out.push({ key: `r:${card.id}:${r.at}:${a.name}`, ts: r.at, title: a.name, source: `Refinement · ${card.title}`, mime: a.mime, size: a.size, load });
+          const file = cardFile(host, pid!, card.id, 'attachment', a, r.at);
+          out.push({ key: `r:${card.id}:${r.at}:${a.name}`, ts: r.at, title: a.name, source: `Refinement · ${card.title}`, mime: a.mime, size: a.size, file });
         }
       }
       if (card.agentId === id) {
         for (const a of card.images ?? []) {
           // Same version as the card editor, so both share the loaded file.
-          const load = () => loadCardFile(host, pid!, card.id, 'image', a, a.size);
-          out.push({ key: `c:${card.id}:${a.name}`, ts: card.createdAt, title: a.name, source: `Card · ${card.title}`, mime: a.mime, size: a.size, load });
+          const file = cardFile(host, pid!, card.id, 'image', a, a.size);
+          out.push({ key: `c:${card.id}:${a.name}`, ts: card.createdAt, title: a.name, source: `Card · ${card.title}`, mime: a.mime, size: a.size, file });
         }
       }
     }
@@ -108,7 +104,11 @@
     return i >= 0 ? i : visuals.length - 1;
   });
   const current = $derived(visuals[index] as Visual | undefined);
-  const src = $derived(current ? files[current.load()] : undefined);
+  // `visuals` is made anew whenever the agent does something: what counts is which one is shown.
+  const shown = $derived(current?.file.key);
+  $effect(() => (shown ? untrack(() => want(current!.file, true)) : undefined));
+  /** As in its thumbnail until the whole picture is there. */
+  const src = $derived(current && (files[current.file.key] || files[small(current.file, 320).key] || files[current.file.key]));
   const isHtml = (v: Visual) => v.mime === 'text/html';
 
   // A requested picture is taken once, also when it arrived before this panel was shown.
@@ -128,19 +128,6 @@
   $effect(() => {
     strip?.children[index]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
-
-  function lazy(node: HTMLElement, vkey: string) {
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((e) => e.isIntersecting)) return;
-        seen[vkey] = true;
-        io.disconnect();
-      },
-      { root: strip, rootMargin: '0px 240px' },
-    );
-    io.observe(node);
-    return { destroy: () => io.disconnect() };
-  }
 
   const when = (ts: number) => {
     const t = ago(ts, now.value);
@@ -181,7 +168,7 @@
       {#if src === undefined}
         <span class="spinner"></span>
       {:else if !src}
-        <span class="faint">Not available</span>
+        <button class="btn" onclick={() => again(current.file)}>Not loaded. Try again</button>
       {:else if isHtml(current)}
         <div class="draft"><DraftFrame html={src} title={current.title} /></div>
       {:else}
@@ -203,8 +190,9 @@
     </div>
     <div class="strip" bind:this={strip}>
       {#each visuals as v, i (v.key)}
-        {@const s = seen[v.key] ? files[v.load()] : undefined}
-        <button class="th" class:on={i === index} onclick={() => pick(i)} title="{v.title} · {v.source}" use:lazy={v.key}>
+        {@const thumb = small(v.file, 320)}
+        {@const s = files[thumb.key]}
+        <button class="th" class:on={i === index} onclick={() => pick(i)} title="{v.title} · {v.source}" {@attach whenNear(thumb)}>
           {#if !s}
             <span class="faint">{s === '' ? '?' : ''}</span>
           {:else if isHtml(v)}
@@ -235,7 +223,7 @@
       {#if src === undefined}
         <span class="spinner"></span>
       {:else if !src}
-        <span class="faint">Not available</span>
+        <button class="btn" onclick={() => again(current.file)}>Not loaded. Try again</button>
       {:else if isHtml(current)}
         <DraftFrame html={src} title={current.title} />
       {:else}

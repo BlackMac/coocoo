@@ -1,6 +1,7 @@
-// Notices when a host is slow to answer. Nothing is polled: a request that waits too long makes it
-// ask the host for a sign of life, which needs no work there. Only when that is late too the host is
-// slow, and not just the request.
+// Notices when answers are slow to arrive. Nothing is polled: a request that waits too long makes it
+// ask the host for a sign of life, which needs no work there. Only when that is late too it is not
+// just the request. Then it is the host or the way to it: what the host is busy with tells which, and
+// a linked host is timed from when the home daemon, which passes its answers on, has answered.
 
 import type { HostStats } from './protocol';
 
@@ -11,6 +12,8 @@ const WHY_MS = 10_000;
 export interface PulseHooks {
   /** Asks the host for a sign of life. */
   ping: (host: string) => Promise<unknown>;
+  /** The daemon the connection goes to. */
+  home: () => string;
   /** What the host is busy with; asked while it is slow. */
   why: (host: string) => Promise<HostStats>;
   slow: (host: string, stats?: HostStats) => void;
@@ -47,13 +50,26 @@ export class Pulse {
     this.#asking.add(host);
     let slow = false;
     let asked = -Infinity;
-    const late = () => {
-      if (!slow) this.#hooks.slow(host);
-      slow = true;
-    };
     for (;;) {
-      const start = Date.now();
-      const timer = setTimeout(late, LATE_MS);
+      const linked = host !== this.#hooks.home();
+      let [start, done, slept] = [Date.now(), false, false];
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const time = () => {
+        if (done) return;
+        start = Date.now();
+        timer = setTimeout(() => {
+          // The page itself was asleep, as in the pocket: that says nothing.
+          slept = Date.now() - start > 2 * LATE_MS;
+          if (slept) return;
+          if (!slow) this.#hooks.slow(host);
+          slow = true;
+        }, LATE_MS);
+      };
+      if (linked) {
+        const first = this.#hooks.ping(this.#hooks.home());
+        this.watch(this.#hooks.home(), first);
+        first.then(time, time);
+      } else time();
       let gone = false;
       try {
         await this.#hooks.ping(host);
@@ -61,8 +77,13 @@ export class Pulse {
         // An older Coocoo does not know the method, which is an answer.
         gone = codeOf(err) === 'unavailable';
       }
+      const took = Date.now() - start;
+      // It was not timed yet: what was late is the way home, and that is told there.
+      const timed = !linked || timer !== undefined;
+      done = true;
       clearTimeout(timer);
-      if (gone || Date.now() - start < (slow ? LATE_MS / 3 : LATE_MS)) break;
+      if (gone || (!slept && (!timed || took < (slow ? LATE_MS / 3 : LATE_MS)))) break;
+      if (slept) continue;
       if (Date.now() - asked > WHY_MS) {
         asked = Date.now();
         this.#hooks.why(host).then(
@@ -70,7 +91,7 @@ export class Pulse {
           () => {},
         );
       }
-      await new Promise((done) => setTimeout(done, AGAIN_MS));
+      await new Promise((next) => setTimeout(next, AGAIN_MS));
     }
     this.#asking.delete(host);
     this.#watched.delete(host);
@@ -81,12 +102,14 @@ export class Pulse {
   }
 }
 
-/** Why `name` answers slowly, in words. `owner`: what a process tree of Coocoo's is called. */
-export function slowNotice(name: string, stats: HostStats | undefined, owner: (key: string) => string | undefined): string {
-  const load = stats?.load[0] ?? 0;
+/** Why `name` answers slowly, in words. `home`: what the home daemon is called when `name` is linked to
+ *  it. `owner`: what a process tree of Coocoo's is called. */
+export function slowNotice(name: string, home: string | undefined, stats: HostStats | undefined, owner: (key: string) => string | undefined): string {
+  // Nobody knows yet why.
+  if (!stats) return home ? `${name} is slow to answer.` : 'Coocoo is slow to answer.';
+  const load = stats.load[0] ?? 0;
   // Windows has no load average.
-  const busy = !!stats && (load > stats.cpuCount * 1.5 || stats.cpu > 90);
-  if (!stats || !busy) return `${name} is slow to answer.`;
+  if (load <= stats.cpuCount * 1.5 && stats.cpu <= 90) return home ? `The connection between ${home} and ${name} is slow.` : 'Your connection to Coocoo is slow.';
   const measure = load ? `load ${Math.round(load)} on ${stats.cpuCount} cores` : `CPU ${Math.round(stats.cpu)}%`;
   const top = (stats.top ?? []).slice(0, 3).map((p) => {
     const by = p.key && owner(p.key);

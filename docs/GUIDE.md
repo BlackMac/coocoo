@@ -197,6 +197,8 @@ clearly different, with pictures or a small table, and fixes as a list beside it
 - **Comment** on a post or a fix: the project's coordinator answers right there, or the agent that wrote it.
 - **Privacy.** Known secrets are masked, addresses of your home network refused, and places and names taken out of
   picture files. What a picture shows, only the agent checks.
+- **On a slow connection** pictures load when you get to them, in a small version; a tap opens the whole one. One that did
+  not load is tried again by itself or with a tap.
 
 There are no notifications for the Feed.
 
@@ -246,7 +248,8 @@ once per message (off at first). Coocoo never rewords or hides anything to get p
 
 **A busy computer.** Chats open and messages go out also when builds load every CPU, because the daemon gets its little
 time first. On Linux this needs Coocoo as a systemd service with `Delegate=yes`, which the installation over SSH sets
-up; on macOS it works by itself. When a host answers late, a bar says so and names what keeps it busy.
+up; on macOS it works by itself. When answers arrive late, a bar says
+so and names what keeps the host busy, or that it is the connection.
 
 ## Stats and Workflows
 

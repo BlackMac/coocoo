@@ -200,6 +200,7 @@ export class Fleet {
   slow = $state<Record<string, { stats?: HostStats }>>({});
   #pulse = new Pulse({
     ping: (host) => this.#ask('system.ping', undefined, host),
+    home: () => this.homeId,
     why: (host) => this.#ask('stats.get', undefined, host),
     slow: (host, stats) => (this.slow[host] = { stats: stats ?? this.slow[host]?.stats }),
     fine: (host) => {
@@ -382,11 +383,11 @@ export class Fleet {
     return this.client.call(method, params, { host: host && host !== this.homeId ? host : undefined, timeout });
   }
 
-  /** What to say about hosts that are slow to answer; a linked one seems so too while this one is. */
+  /** What to say about slow answers; those of linked hosts come over the home daemon. */
   slowNotices = $derived.by(() => {
     const hosts = this.slow[this.homeId] ? [this.homeId] : Object.keys(this.slow).filter((h) => this.hosts[h]?.online);
     return hosts.map((h) =>
-      slowNotice(this.hosts[h]?.name ?? 'Coocoo', this.slow[h].stats, (k) => (k === 'daemon' ? 'Coocoo' : k.startsWith('browser:') ? 'browser' : this.agents[key(h, k)] && this.nameOf(this.agents[key(h, k)]))),
+      slowNotice(this.hosts[h]?.name ?? 'Coocoo', h === this.homeId ? undefined : this.hosts[this.homeId]?.name, this.slow[h].stats, (k) => (k === 'daemon' ? 'Coocoo' : k.startsWith('browser:') ? 'browser' : this.agents[key(h, k)] && this.nameOf(this.agents[key(h, k)]))),
     );
   });
 

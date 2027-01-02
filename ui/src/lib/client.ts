@@ -35,6 +35,11 @@ interface Pending {
 const DEFAULT_TIMEOUT = 20_000;
 const BACKOFF_MIN = 400;
 const BACKOFF_MAX = 10_000;
+/** Something was asked and nothing at all came for so long: is the connection still there? */
+const SILENCE_MS = 30_000;
+/** Without a sign of life for so long it is not. Longer where one large answer may be under way. */
+const GIVE_UP_MS = 15_000;
+const GIVE_UP_AWAKE_MS = 6000;
 
 export class Client {
   readonly url: string;
@@ -51,16 +56,23 @@ export class Client {
   #retryTimer: number | undefined;
   #everOpened = false;
   #stopped = false;
+  /** How many frames came. */
+  #heard = 0;
+  #silence: number | undefined;
+  #probe: number | undefined;
 
   constructor(url: string, token: string) {
     this.url = url;
     this.token = token;
     if (typeof window !== 'undefined') {
+      // A phone that slept or changed its network may hold a connection that is gone without a word.
       const wake = () => {
-        if (this.state === 'reconnecting' && document.visibilityState === 'visible') this.#reconnectNow();
+        if (document.visibilityState !== 'visible') return;
+        if (this.state === 'reconnecting') this.#reconnectNow();
+        else this.#check(GIVE_UP_AWAKE_MS);
       };
       document.addEventListener('visibilitychange', wake);
-      window.addEventListener('online', () => this.#reconnectNow());
+      window.addEventListener('online', wake);
     }
   }
 
@@ -83,8 +95,7 @@ export class Client {
     ws.onmessage = (ev) => this.#onFrame(ev.data);
     ws.onclose = (ev) => {
       if (this.#ws !== ws) return;
-      this.#ws = null;
-      this.#failPending(new RpcError('unavailable', 'connection lost'));
+      this.#lost();
       if (this.#stopped) return this.#setState('closed');
       if (ev.code === 4401 || ev.code === 1008) return this.#setState('unauthorized');
       if (!opened) {
@@ -124,6 +135,7 @@ export class Client {
       }, opts.timeout ?? DEFAULT_TIMEOUT);
       this.#pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       ws.send(JSON.stringify(frame));
+      this.#listen();
     });
   }
 
@@ -151,7 +163,46 @@ export class Client {
     return `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`;
   }
 
+  #lost() {
+    this.#ws = null;
+    clearTimeout(this.#silence);
+    clearTimeout(this.#probe);
+    this.#silence = this.#probe = undefined;
+    this.#failPending(new RpcError('unavailable', 'connection lost'));
+  }
+
+  /** Checks the connection when nothing comes while something is asked for. */
+  #listen() {
+    if (this.#silence !== undefined) return;
+    const heard = this.#heard;
+    this.#silence = setTimeout(() => {
+      this.#silence = undefined;
+      if (!this.#pending.size) return;
+      if (this.#heard === heard) this.#check(GIVE_UP_MS);
+      this.#listen();
+    }, SILENCE_MS);
+  }
+
+  /** Asks for a sign of life and connects anew when nothing at all comes within `patience` ms. */
+  #check(patience: number) {
+    const ws = this.#ws;
+    if (this.state !== 'open' || ws?.readyState !== WebSocket.OPEN) return;
+    clearTimeout(this.#probe);
+    const heard = this.#heard;
+    ws.send(JSON.stringify({ id: this.#nextId++, method: 'system.ping' }));
+    this.#probe = setTimeout(() => {
+      this.#probe = undefined;
+      if (this.#ws !== ws || this.#heard !== heard) return;
+      // Its `onclose` may take a minute where nobody answers.
+      this.#lost();
+      ws.close();
+      this.#setState('reconnecting');
+      this.#reconnectNow();
+    }, patience);
+  }
+
   #onFrame(raw: unknown) {
+    this.#heard++;
     if (typeof raw !== 'string') return;
     let msg: ResponseFrame & Partial<EventFrame>;
     try {

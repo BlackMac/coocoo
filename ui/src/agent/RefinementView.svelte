@@ -6,7 +6,7 @@
   import type { Card } from '../lib/protocol';
   import { NotebookPen } from '../lib/icons';
   import Pictures from '../components/Pictures.svelte';
-  import { loadCardFile } from '../lib/files.svelte';
+  import { cardFile } from '../lib/files.svelte';
 
   // A card's refinement: the agent's Markdown plan and its mocks (images, HTML).
   // `clamp`: show the text cut to a few lines with "Show all" (cards on the board are narrow).
@@ -21,7 +21,7 @@
 
   const r = $derived(card.refinement!);
   const html = $derived(renderMarkdown(r.text, `refinement:${card.id}:${r.at}`));
-  const pictures = $derived((r.attachments ?? []).map((a) => ({ key: loadCardFile(host, projectId, card.id, 'attachment', a, r.at), name: a.name, html: a.mime === 'text/html' })));
+  const pictures = $derived((r.attachments ?? []).map((a) => ({ source: cardFile(host, projectId, card.id, 'attachment', a, r.at), name: a.name })));
 </script>
 
 <div class="refinement">
